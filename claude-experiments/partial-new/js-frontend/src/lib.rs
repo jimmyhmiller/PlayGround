@@ -1658,6 +1658,67 @@ mod tests {
     }
 
     #[test]
+    fn register_array_vm_generalizes_heap_fields() {
+        // A VM whose registers live in an array updated in place, with a dynamic
+        // loop count. The array's primitive fields change every iteration, which
+        // used to block the growth whistle (it required identical heaps), so the
+        // loop unrolled until the budget. Each changed field now generalizes to
+        // its own stable variable, and the residual is a plain loop.
+        let src = r#"
+            function run(code, n) {
+                const r = [n, 0, 0];
+                let pc = 0;
+                while (pc >= 0) {
+                    const ins = code[pc];
+                    const op = ins[0];
+                    if (op === "add") { r[ins[1]] = r[ins[2]] + r[ins[3]]; pc = pc + 1; }
+                    else if (op === "addi") { r[ins[1]] = r[ins[2]] + ins[3]; pc = pc + 1; }
+                    else if (op === "jz") { if (r[ins[1]] === 0) { pc = ins[2]; } else { pc = pc + 1; } }
+                    else if (op === "jmp") { pc = ins[1]; }
+                    else { pc = -1; }
+                }
+                return r[1];
+            }
+            function main(n) {
+                return run([["jz", 0, 4], ["add", 1, 1, 0], ["addi", 0, 0, -1], ["jmp", 0], ["halt"]], n);
+            }"#;
+        let js = to_js(src).unwrap();
+        assert!(js.contains("while (") && !js.contains("\"add\""), "dispatch should fold to a loop:\n{js}");
+        let (_, prog) = specialize(src).unwrap();
+        assert!(prog.blocks.len() <= 4, "expected at most 4 blocks, got {}:\n{js}", prog.blocks.len());
+        assert_node_equiv(src, &[0, 1, 2, 5, 10]);
+    }
+
+    #[test]
+    fn dynamic_depth_recursion_becomes_a_residual_function() {
+        // Recursion whose depth depends on the dynamic input used to be refused
+        // with a panic. It now residualizes as a recursive residual function,
+        // while a call with a static argument still unfolds to a constant.
+        let src = "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
+                   function main(x) { return fib(x) + fib(10); }";
+        let js = to_js(src).unwrap();
+        assert!(js.contains("function __rf0(") && js.contains("+ 55)"), "expected a residual fib plus fib(10) = 55:\n{js}");
+        assert_node_equiv(src, &[0, 1, 2, 7, 12]);
+    }
+
+    #[test]
+    fn static_integer_mod_and_exact_div_fold() {
+        assert_folds_to("function main(input) { return 13 % 2; }", "return 1;");
+        assert_folds_to("function main(input) { return 12 / 4; }", "return 3;");
+        // Not folded: fractional quotient, -0 results, division by zero.
+        for src in [
+            "function main(input) { return 13 / 2; }",
+            "function main(input) { return -4 % 2; }",
+            "function main(input) { return 0 / -5; }",
+            "function main(input) { return 1 % 0; }",
+        ] {
+            let js = to_js(src).unwrap();
+            assert!(js.contains('%') || js.contains('/'), "should stay residual:\n{js}");
+            assert_node_equiv(src, &[0]);
+        }
+    }
+
+    #[test]
     fn if_without_else_inside_loop_terminates() {
         // An `if` with no `else` whose then-arm assigns a slot (`d`) differently
         // from the fall-through, INSIDE a dynamic loop. The else path enters the

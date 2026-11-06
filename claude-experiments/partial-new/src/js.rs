@@ -1672,6 +1672,11 @@ pub struct Js {
     /// the duplication profiler to map a duplicated abstract object back to the
     /// single creation site that dominates all of its uses.
     creation_pc: std::cell::RefCell<HashMap<usize, usize>>,
+    /// Stable residual variable per (creation pc, field index) of a heap object
+    /// whose primitive field is generalized at a loop head (see
+    /// `heap_field_changes`). Interned so every iteration's state names the field
+    /// the same way and the loop memo-ties.
+    heap_field_ids: std::cell::RefCell<HashMap<(usize, usize), usize>>,
     /// Per heap address, how many DISTINCT `materialize` calls reconstructed it
     /// (a fresh `NewArray`/`NewObject` each). Filled during specialization. An
     /// address reconstructed by >= 2 materialize calls is realized as that many
@@ -1951,6 +1956,7 @@ impl Js {
                 .unwrap_or(SPEC_WEIGHT_BUDGET),
             eager_stores: std::cell::Cell::new(false),
             creation_pc: std::cell::RefCell::new(HashMap::new()),
+            heap_field_ids: std::cell::RefCell::new(HashMap::new()),
             dup_counts: std::cell::RefCell::new(HashMap::new()),
             escape_at_creation: std::cell::RefCell::new(std::collections::HashSet::new()),
             force_escape_all: std::cell::Cell::new(std::env::var_os("FORCE_ESCAPE_ALL").is_some()),
@@ -2421,8 +2427,27 @@ fn fold_opaque(op: &str, xs: &[Abs]) -> Option<Abs> {
         },
         ("==", [a, b]) => loose_eq_static(a, b).map(Bool),
         ("!=", [a, b]) => loose_eq_static(a, b).map(|e| Bool(!e)),
+        // Integer `%` and exact `/` fold when JS gives the same integer. Not
+        // folded: a zero divisor (NaN/Infinity), a `-0` result (`-4 % 2`,
+        // `0 / -5`), a fractional quotient, or operands past 2^53 (where JS
+        // numbers stop being exact integers).
+        ("%", [Num(a), Num(b)]) if js_exact_int(*a) && js_exact_int(*b) && *b != 0 => {
+            let r = a.checked_rem(*b)?;
+            if r == 0 && *a < 0 { None } else { Some(Num(r)) }
+        }
+        ("/", [Num(a), Num(b)]) if js_exact_int(*a) && js_exact_int(*b) && *b != 0 => {
+            if a.checked_rem(*b)? != 0 || (*a == 0 && *b < 0) {
+                return None;
+            }
+            Some(Num(a.checked_div(*b)?))
+        }
         _ => None,
     }
+}
+
+/// Is `n` an integer a JS number represents exactly (|n| <= 2^53)?
+fn js_exact_int(n: i64) -> bool {
+    n.unsigned_abs() <= 1u64 << 53
 }
 
 /// Backward liveness of local slots over each function's bytecode. Slots are
@@ -3308,7 +3333,17 @@ impl Client for Js {
         // condition — an interpreter whose `pc` stays static while the tape/acc
         // grows — residualize (stabilizing the data) while keeping the dispatch
         // static, instead of unrolling forever.
-        seen != cand && (self.dynamically_controlled(cand) || self.loop_diverges(seen, cand))
+        let fired = seen != cand && (self.dynamically_controlled(cand) || self.loop_diverges(seen, cand));
+        if fired && std::env::var_os("WHISTLE_DEBUG").is_some() {
+            eprintln!(
+                "[WHISTLE] pc={} dyn_ctl={} diverges={} instr={:?}",
+                cand.top().pc,
+                self.dynamically_controlled(cand),
+                self.loop_diverges(seen, cand),
+                self.code.get(cand.top().pc)
+            );
+        }
+        fired
     }
 
     fn generalize(&self, seen: &State, from: &State, out: &mut Vec<Op>) -> State {
@@ -3360,7 +3395,29 @@ impl Client for Js {
                 }
             }
         }
-        self.materialize(&mut g, &slots, out);
+        // Primitive fields of heap objects updated in place (an array of
+        // registers) generalize alongside the locals, in the same simultaneous
+        // assignment. Skipped when a heap ref slot is itself being materialized.
+        let fields = if slots.iter().any(|&sl| matches!(g.frames[fi].locals[sl], Abs::Ref(_)))
+            || seen.frames.len() != from.frames.len()
+            || seen.frames[..fi] != from.frames[..fi]
+        {
+            Vec::new()
+        } else {
+            self.heap_field_changes(&seen.heap, &from.heap).map(|(c, _)| c).unwrap_or_default()
+        };
+        if std::env::var_os("GEN_DEBUG").is_some() && !fields.is_empty() {
+            for &(addr, idx) in &fields {
+                let get = |h: &Heap| match h.get(&addr) {
+                    Some(HeapObj::Array(xs)) => format!("{:?}", xs.get(idx)),
+                    Some(HeapObj::Object(fs)) => format!("{:?}", fs.get(idx)),
+                    _ => "?".into(),
+                };
+                let callers_equal = seen.frames[..fi] == from.frames[..fi];
+                eprintln!("[GEN-FIELD] @{addr}[{idx}] seen={} from={} frames={}/{} callers_equal={callers_equal}", get(&seen.heap), get(&from.heap), seen.frames.len(), from.frames.len());
+            }
+        }
+        self.materialize_with_fields(&mut g, &slots, &fields, out);
         g
     }
 }
@@ -3461,7 +3518,85 @@ impl Js {
                 return false;
             }
         }
-        grew && seen.heap == cand.heap
+        if seen.heap == cand.heap {
+            return grew;
+        }
+        // Heap growth only counts between two iterations of the same loop in the
+        // same calling context. With different caller frames (a recursive walk
+        // reaching this point for a different node), a field that changed once
+        // in between (a Brainfuck `add` on a tape cell) is not loop growth.
+        if seen.frames[..fi] != cand.frames[..fi] {
+            return false;
+        }
+        match self.heap_field_changes(&seen.heap, &cand.heap) {
+            Some((_, heap_grew)) => grew || heap_grew,
+            None => false,
+        }
+    }
+
+    /// Compare two heaps that should hold the SAME objects (same addresses, same
+    /// kinds, same array lengths / object keys) and differ only in PRIMITIVE
+    /// fields, as when a loop updates an array of registers in place. Returns the
+    /// changed `(addr, field index)` pairs and whether any changed field grew as
+    /// a `Dyn` superterm (the growth signal, as for locals), or `None` when the
+    /// heaps differ in structure (an added/removed object, a changed length, a
+    /// changed reference), which is left to the existing materialization rules.
+    fn heap_field_changes(
+        &self,
+        seen: &Heap,
+        cand: &Heap,
+    ) -> Option<(Vec<(usize, usize)>, bool)> {
+        if seen.len() != cand.len() {
+            return None;
+        }
+        let creation = self.creation_pc.borrow();
+        let mut changes = Vec::new();
+        let mut grew = false;
+        for (addr, c) in cand.iter() {
+            let s = seen.get(addr)?;
+            if s == c {
+                continue;
+            }
+            let pairs: Vec<(&Abs, &Abs)> = match (s, c) {
+                (HeapObj::Array(a), HeapObj::Array(b)) if a.len() == b.len() => a.iter().zip(b).collect(),
+                (HeapObj::Object(a), HeapObj::Object(b))
+                    if a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.0 == y.0) =>
+                {
+                    a.iter().zip(b).map(|(x, y)| (&x.1, &y.1)).collect()
+                }
+                _ => return None,
+            };
+            // The field's residual name is keyed by the object's creation site.
+            creation.get(addr)?;
+            for (idx, (a, b)) in pairs.into_iter().enumerate() {
+                if a == b {
+                    continue;
+                }
+                if matches!(a, Abs::Ref(_)) || matches!(b, Abs::Ref(_)) {
+                    return None;
+                }
+                // A field moving between two STATIC values may be what bounds the
+                // loop (a Brainfuck tape cell counted down by `while (tape[p])`),
+                // the heap analogue of a loop guard; which fields the condition
+                // reads isn't tracked, so keep unrolling, as before.
+                if !a.is_dynamic() && !b.is_dynamic() {
+                    return None;
+                }
+                if let (Abs::Dyn(x), Abs::Dyn(y)) = (a, b) {
+                    if rexpr_subterm(x, y) {
+                        grew = true;
+                    }
+                }
+                changes.push((*addr, idx));
+            }
+        }
+        Some((changes, grew))
+    }
+
+    fn heap_field_id(&self, cpc: usize, idx: usize) -> usize {
+        let mut ids = self.heap_field_ids.borrow_mut();
+        let n = ids.len();
+        *ids.entry((cpc, idx)).or_insert(3_000_000_000 + 2 * n)
     }
 
     fn push(&self, s: &mut State, v: Abs) -> Step<Js> {
@@ -4172,8 +4307,15 @@ impl Js {
         // returns from *it*, not from whatever inlined it. (Inlining it and
         // residualizing the inner `try` would turn its `return` into a return
         // from the caller, exiting the caller early.)
-        if self.has_try[fid] {
-            self.forbid_residual_in_try(s, "a call to a try-containing function");
+        //
+        // A recursive function called with every argument dynamic can't be
+        // unfolded (its depth depends on runtime data), so it is residualized the
+        // same way: one residual function specialized with dynamic parameters,
+        // whose own recursive calls then call itself.
+        let dynamic_recursion =
+            self.is_recursive[fid] && args.iter().all(|a| a.is_dynamic()) && !args.is_empty();
+        if self.has_try[fid] || dynamic_recursion {
+            self.forbid_residual_in_try(s, "a call to a residual function");
             self.freeze_before_opaque_call(s, pc, out);
             let mut escaped = std::collections::HashSet::new();
             // The residual function holds its captures *by reference* and may
@@ -4200,13 +4342,6 @@ impl Js {
             return Step::Continue;
         }
 
-        // Dynamic-depth recursion is out of scope for this subset.
-        if self.is_recursive[fid] && args.iter().all(|a| a.is_dynamic()) && !args.is_empty() {
-            panic!(
-                "dynamic-depth recursion in the JS subset is unsupported; the \
-                 `fun` client demonstrates residual function generation"
-            );
-        }
         if s.frames.len() >= MAX_DEPTH {
             panic!("inlining depth exceeded (non-terminating static recursion?)");
         }
@@ -5052,6 +5187,19 @@ impl Js {
     }
 
     fn materialize(&self, ns: &mut State, slots: &[usize], out: &mut Vec<Op>) {
+        self.materialize_with_fields(ns, slots, &[], out);
+    }
+
+    /// `materialize`, plus lifting the given primitive heap fields `(addr,
+    /// field index)` to their stable per-field variables in the same
+    /// simultaneous update.
+    fn materialize_with_fields(
+        &self,
+        ns: &mut State,
+        slots: &[usize],
+        fields: &[(usize, usize)],
+        out: &mut Vec<Op>,
+    ) {
         // A loop/branch merge emits variable-assignments and literal constructions
         // over already-committed values — throw-free. It must therefore NOT force
         // an enclosing `try` to residualize merely for having dynamic control flow:
@@ -5116,7 +5264,7 @@ impl Js {
         // through a temp only when a LATER value in this batch reads the slot's
         // stable var, which must still see the old value; otherwise it is
         // assigned to the stable var directly.
-        let mut updates: Vec<(usize, usize, RExpr)> = Vec::new(); // (slot, stable_id, new value)
+        let mut updates: Vec<(usize, usize, RExpr)> = Vec::new(); // (temp id, stable id, new value)
         for &slot in slots {
             let cur = ns.frames[fi].locals[slot].clone();
             if matches!(cur, Abs::Ref(_)) {
@@ -5124,17 +5272,33 @@ impl Js {
             }
             let id = self.stable_id(func, slot);
             if cur != Abs::Dyn(RExpr::Var(id)) {
-                updates.push((slot, id, cur.to_rexpr()));
+                updates.push((self.loop_tmp(func, slot), id, cur.to_rexpr()));
             }
             ns.frames[fi].locals[slot] = Abs::Dyn(RExpr::Var(id));
         }
+        for &(addr, idx) in fields {
+            let Some(&cpc) = self.creation_pc.borrow().get(&addr) else { continue };
+            let id = self.heap_field_id(cpc, idx);
+            let cell: Option<&mut Abs> = match ns.heap.get_mut(&addr) {
+                Some(HeapObj::Array(xs)) => xs.get_mut(idx),
+                Some(HeapObj::Object(fs)) => fs.get_mut(idx).map(|f| &mut f.1),
+                _ => None,
+            };
+            let Some(cell) = cell else { continue };
+            if matches!(cell, Abs::Ref(_)) {
+                continue;
+            }
+            if *cell != Abs::Dyn(RExpr::Var(id)) {
+                updates.push((id + 1, id, cell.to_rexpr()));
+            }
+            *cell = Abs::Dyn(RExpr::Var(id));
+        }
         for i in 0..updates.len() {
-            let (slot, id, expr) = updates[i].clone();
+            let (tmp, id, expr) = updates[i].clone();
             let read_later = updates[i + 1..]
                 .iter()
                 .any(|(_, _, e)| rexpr_contains(e, &|x| matches!(x, RExpr::Var(v) if *v == id)));
             if read_later {
-                let tmp = self.loop_tmp(func, slot);
                 out.push(Op::Assign { var: tmp, expr });
                 copies.push((id, tmp));
             } else {
