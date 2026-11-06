@@ -3736,7 +3736,7 @@ impl Js {
     fn heap_field_id(&self, cpc: usize, idx: usize) -> usize {
         let mut ids = self.heap_field_ids.borrow_mut();
         let n = ids.len();
-        *ids.entry((cpc, idx)).or_insert(3_000_000_000 + 2 * n)
+        *ids.entry((cpc, idx)).or_insert(3_200_000_000 + 2 * n)
     }
 
     fn push(&self, s: &mut State, v: Abs) -> Step<Js> {
@@ -5082,13 +5082,13 @@ impl Js {
             let interned = {
                 let mut m = self.clobber_ids.borrow_mut();
                 let n = m.len();
-                *m.entry(key).or_insert(30_000_000_000 + 2 * n)
+                *m.entry(key).or_insert(3_500_000_000 + 2 * n)
             };
             let dst = if state_reads_var(s, interned) {
                 let mut m = self.clobber_ids.borrow_mut();
                 let n = m.len();
                 m.insert((usize::MAX - n, 3, 0, 0), 0);
-                30_000_000_001 + 2 * n
+                3_500_000_001 + 2 * n
             } else {
                 interned
             };
