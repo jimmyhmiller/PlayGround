@@ -12,7 +12,7 @@ export const P1_EXAMPLES = [
   { id: "brainfuck", title: "Brainfuck", src: brainfuck, input: "59",
     blurb: "A Brainfuck interpreter specialized to a fixed program. The tape, the loop and the dispatch all fold away." },
   { id: "vm", title: "Bytecode VM", src: vm, input: "10",
-    blurb: "A VM loop with a program counter and jumps. The residual loop is the bytecode program itself, with no dispatch left." },
+    blurb: "A VM loop with a program counter and jumps. The dispatch folds away into a plain loop, though not a minimal one: see the comment at the top." },
   { id: "power", title: "power(x, 5)", src: power, input: "3",
     blurb: "The textbook example. Recursion on the static exponent unrolls into multiplications." },
   { id: "horner", title: "Polynomial", src: horner, input: "2",
