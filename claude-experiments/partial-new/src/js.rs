@@ -1575,6 +1575,13 @@ const MAX_DEPTH: usize = 512;
 /// enough that short arithmetic still prints as one expression.
 const LET_WEIGHT: u64 = 32;
 
+/// A function inlined under dynamic control into more contexts than this is
+/// called as a shared residual function from then on (see `do_call`). Well
+/// above what interpreters specialized by the second projection reach (a
+/// 9-opcode interpreter's walk peaks at 92), low enough to bound a
+/// specializer-over-an-unknown-program, such as the third projection.
+const OUTLINE_AFTER: usize = 128;
+
 /// Upper bound on accumulated `State::weight` (residual-expression nodes summed
 /// over residual block entries) in one specialization. This is the
 /// memory-proportional bound: each memoized block clones its state, and the
@@ -1712,6 +1719,12 @@ pub struct Js {
     /// Residual temp per (pc, location) for `freeze_refs_to`, interned so the
     /// same freeze in every iteration of a loop names the same variable.
     clobber_ids: std::cell::RefCell<HashMap<(usize, u8, usize, usize), usize>>,
+    /// BUDGET_DEBUG: block entries per (function, pc), to see where a runaway
+    /// specialization spends its blocks.
+    block_hist: std::cell::RefCell<HashMap<(usize, usize), usize>>,
+    /// Inlinings per function under dynamic control in this specialization
+    /// (see `OUTLINE_AFTER`).
+    inline_count: std::cell::RefCell<HashMap<usize, usize>>,
     /// Per heap address, how many DISTINCT `materialize` calls reconstructed it
     /// (a fresh `NewArray`/`NewObject` each). Filled during specialization. An
     /// address reconstructed by >= 2 materialize calls is realized as that many
@@ -1993,6 +2006,8 @@ impl Js {
             creation_pc: std::cell::RefCell::new(HashMap::new()),
             heap_field_ids: std::cell::RefCell::new(HashMap::new()),
             clobber_ids: std::cell::RefCell::new(HashMap::new()),
+            block_hist: std::cell::RefCell::new(HashMap::new()),
+            inline_count: std::cell::RefCell::new(HashMap::new()),
             dup_counts: std::cell::RefCell::new(HashMap::new()),
             escape_at_creation: std::cell::RefCell::new(std::collections::HashSet::new()),
             force_escape_all: std::cell::Cell::new(std::env::var_os("FORCE_ESCAPE_ALL").is_some()),
@@ -2216,6 +2231,7 @@ impl Js {
         self.spec_weight.set(0);
         self.creation_pc.borrow_mut().clear();
         self.dup_counts.borrow_mut().clear();
+        self.inline_count.borrow_mut().clear();
     }
 
     /// Fold a binary operator over abstract operands. Total: any combination it
@@ -2565,11 +2581,16 @@ fn skel_list_instance(old: &[Skel], new: &[Skel]) -> bool {
 
 /// Does a recursive call with argument skeletons `new` make static progress
 /// over an activation entered with `old`: some argument moved to a different
-/// static value (neither skeleton an instance of the other)? Different
-/// argument counts count as progress (not the same kind of call).
+/// static STRUCTURE (both arrays/objects/closures, neither an instance of the
+/// other), like a walk into another AST node? A changed primitive (a flag, a
+/// name) is not progress. Different argument counts count as progress (not the
+/// same kind of call).
 fn skel_progress(old: &[Skel], new: &[Skel]) -> bool {
+    let structured = |k: &Skel| matches!(k, Skel::Arr(..) | Skel::Obj(..) | Skel::Clo(..));
     old.len() != new.len()
-        || old.iter().zip(new).any(|(o, n)| !skel_instance(o, n) && !skel_instance(n, o))
+        || old.iter().zip(new).any(|(o, n)| {
+            structured(o) && structured(n) && !skel_instance(o, n) && !skel_instance(n, o)
+        })
 }
 
 /// Does any value in the state (frames' locals and operand stacks, heap
@@ -2710,6 +2731,9 @@ impl Client for Js {
         self.spec_steps.set(self.spec_steps.get() + 1);
         if at_entry {
             self.spec_blocks.set(self.spec_blocks.get() + 1);
+            if std::env::var_os("BUDGET_DEBUG").is_some() {
+                *self.block_hist.borrow_mut().entry((s.top().func, s.top().pc)).or_insert(0) += 1;
+            }
             let accum = self.spec_weight.get() + s.weight();
             self.spec_weight.set(accum);
             if accum > self.spec_budget {
@@ -2718,6 +2742,13 @@ impl Client for Js {
                     eprintln!("[BUDGET] depth={} frames: {}", s.frames.len(), names.join(" > "));
                     for f in s.frames.iter().rev().take(6) {
                         eprintln!("  {} skel: {:?}", self.names[f.func], f.entry_skel);
+                    }
+                    let h = self.block_hist.borrow();
+                    let mut v: Vec<_> = h.iter().collect();
+                    v.sort_by(|a, b| b.1.cmp(a.1));
+                    eprintln!("  blocks={} weight-per-block={}", self.spec_blocks.get(), accum / self.spec_blocks.get().max(1));
+                    for ((f, pc), n) in v.iter().take(12) {
+                        eprintln!("  {n:>7} entries at {}:pc{} {:?}", self.names[*f], pc, self.code.get(*pc));
                     }
                 }
                 let budget = self.spec_budget;
@@ -4474,6 +4505,22 @@ impl Js {
                         let now = skeleton_of(&s.heap, &args);
                         s.frames.iter().any(|f| f.func == fid && !skel_progress(&f.entry_skel, &now))
                     }));
+        //
+        // Resource bound on breadth: a function inlined under dynamic control
+        // into more than OUTLINE_AFTER contexts is specialized once more as a
+        // shared residual function, and later calls (with some non-static
+        // argument) call it. Each inlining re-specializes the whole callee for
+        // that context; when contexts multiply (a specializer running over an
+        // unknown program inlines its small helpers into every one), that
+        // grows without bound. Sound like any residual call; it only gives up
+        // specializing those later calls.
+        let dynamic_recursion = dynamic_recursion
+            || (s.top().dyn_ctl && !args.is_empty() && args.iter().any(|a| a.is_dynamic() || matches!(a, Abs::Ref(_))) && {
+                let mut m = self.inline_count.borrow_mut();
+                let c = m.entry(fid).or_insert(0);
+                *c += 1;
+                *c > OUTLINE_AFTER
+            });
         if dynamic_recursion && std::env::var_os("RESID_DEBUG").is_some() {
             eprintln!("[RESID] {} depth={}", self.names[fid], s.frames.len());
         }
