@@ -379,21 +379,29 @@ function p3Stale() {
   s.textContent = "The interpreter changed. Make the compiler again.";
 }
 
-async function p3MakeCogen() {
+async function p3MakeCogen(which = "self") {
   const s = $("p3-cogen-status");
   s.className = "status inline busy";
-  s.textContent = "running mix(mix, mix)…";
+  s.textContent = which === "self" ? "running mix(mix, mix) with jsmix2…" : "the Rust evaluator is specializing jsmix2 to itself (several seconds)…";
+  for (const id of ["p3-cogen-btn", "p3-cogen-rust-btn"]) $(id).disabled = true;
   try {
-    const r = await jsmix2("cogen");
+    const r = await jsmix2("cogen", { which }, 180000);
     show("p3-cogen", p3Cogen, r.src);
     s.className = "status inline";
-    s.replaceChildren(el("span", { class: "verdict good" }, "✓ cogen"),
+    s.replaceChildren(el("span", { class: "verdict good" }, which === "self" ? "✓ cogen by jsmix2" : "✓ cogen by the Rust evaluator"),
+      ...(r.blocks ? [stat(r.blocks, "blocks")] : []),
       stat(r.functions, "functions"), stat(fmtNum(r.src.length / 1024), "KB"), stat(fmtNum(r.ms), "ms"));
+    if (p3State.compilerSrc) {
+      // A different cogen: make the compiler again with it.
+      if (await p3MakeCompiler()) await p3Run();
+    }
     return true;
   } catch (err) {
     s.className = "status inline error";
     s.textContent = err.message;
     return false;
+  } finally {
+    for (const id of ["p3-cogen-btn", "p3-cogen-rust-btn"]) $(id).disabled = false;
   }
 }
 
@@ -408,6 +416,7 @@ async function p3MakeCompiler() {
     s.className = "status inline";
     s.replaceChildren(
       el("span", { class: `verdict ${r.identical ? "good" : "bad"}` }, r.identical ? "✓ identical to mix(mix, interpreter)" : "✗ differs from mix(mix, interpreter)"),
+      el("span", { class: "muted" }, r.which === "self" ? "cogen: jsmix2" : "cogen: Rust evaluator"),
       stat(r.functions, "functions"), stat(fmtNum(r.src.length / 1024), "KB"), stat(r.ms < 10 ? r.ms.toFixed(1) : fmtNum(r.ms), "ms"),
       el("span", { class: "muted" }, "entry: " + r.entry));
     return true;
@@ -463,7 +472,8 @@ P3_INTERPRETERS.forEach((it, i) => {
   } }, it.title));
 });
 p3SelectInterpreter(0);
-$("p3-cogen-btn").addEventListener("click", p3MakeCogen);
+$("p3-cogen-btn").addEventListener("click", () => p3MakeCogen("self"));
+$("p3-cogen-rust-btn").addEventListener("click", () => p3MakeCogen("rust"));
 $("p3-compiler-btn").addEventListener("click", async () => { if (await p3MakeCompiler()) await p3Run(); });
 $("p3-run").addEventListener("click", p3Run);
 for (const id of ["p3-prog", "p3-x"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") p3Run(); });

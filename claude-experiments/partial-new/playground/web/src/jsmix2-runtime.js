@@ -19,16 +19,31 @@ const mix = load(jsmix2Src, "mix");
 const MIX = parse(jsmix2Src);
 const countFns = (src) => (src.match(/^function /gm) || []).length;
 
-// The cogen is generated once per worker and reused across steps.
-let cogen = null;
+// Two ways to get the cogen, each generated once per worker:
+//   self: cogen = mix(mix, mix), jsmix2 applied to itself;
+//   rust: cogen = RustPE(main(input) = mix(MIX, "mix", [input[0], input[1]])),
+//         the Rust evaluator (wasm) specializing jsmix2 to its own AST.
+const cogens = { self: null, rust: null };
+let current = "self";
 
-function getCogen() {
-  if (!cogen) {
+function getCogen(which, specialize) {
+  if (!cogens[which]) {
     const t0 = performance.now();
-    const src = mix(MIX, "mix", [MIX, "mix"]);
-    cogen = { src, fn: load(src, "main"), ms: performance.now() - t0 };
+    let src, blocks = null;
+    if (which === "self") {
+      src = mix(MIX, "mix", [MIX, "mix"]);
+    } else {
+      const input = prelude + "\n" + jsmix2Src +
+        `\nfunction main(input) {\n  var MIX = ${JSON.stringify(MIX)};\n  return mix(MIX, "mix", [input[0], input[1]]);\n}\n`;
+      const r = specialize(input, 100000000);
+      src = r.js;
+      blocks = r.blocks;
+      r.free();
+    }
+    cogens[which] = { src, fn: load(src, "main"), ms: performance.now() - t0, blocks };
   }
-  return cogen;
+  current = which;
+  return cogens[which];
 }
 
 // The entry point: the interpreter's first function.
@@ -37,20 +52,20 @@ function entryOf(ast) {
   return ast[0][1];
 }
 
-export function p3(op, args) {
+export function p3(op, args, specialize) {
   if (op === "cogen") {
-    const c = getCogen();
-    return { src: c.src, ms: c.ms, functions: countFns(c.src) };
+    const c = getCogen(args.which || "self", specialize);
+    return { src: c.src, ms: c.ms, functions: countFns(c.src), blocks: c.blocks, which: current };
   }
   if (op === "compiler") {
-    const c = getCogen();
+    const c = getCogen(current, specialize);
     const INT = parse(args.intSrc);
     const entry = entryOf(INT);
     const t0 = performance.now();
     const src = c.fn([INT, entry]);
     const ms = performance.now() - t0;
     const direct = mix(MIX, "mix", [INT, entry]);
-    return { src, ms, entry, functions: countFns(src), identical: src === direct };
+    return { src, ms, entry, functions: countFns(src), identical: src === direct, which: current };
   }
   if (op === "target") {
     const INT = parse(args.intSrc);

@@ -141,13 +141,14 @@
       <div class="steps">
         <div class="step">
           <div class="step-head"><span class="num">1</span><h2>Generate the cogen</h2></div>
-          <p class="hint"><code>cogen = mix(mix, mix)</code>: <code>jsmix2</code> specialized to itself, with the interpreter it will be given left unknown.</p>
+          <p class="hint"><code>cogen = mix(mix, mix)</code>: <code>jsmix2</code> specialized to itself, with the interpreter it will be given left unknown. The outer <code>mix</code> can be <code>jsmix2</code> itself, or the Rust evaluator from the other tabs (running here as wasm), specializing <code>jsmix2</code> to its own source.</p>
           <details class="viewer">
             <summary><code>jsmix2.js</code>: the partial evaluator (read-only)</summary>
             <div class="editor tall" id="p3-jsmix2"></div>
           </details>
           <div class="actions">
-            <button class="btn primary" id="p3-cogen-btn">Generate the cogen</button>
+            <button class="btn primary" id="p3-cogen-btn">Generate with jsmix2</button>
+            <button class="btn" id="p3-cogen-rust-btn">Generate with the Rust evaluator</button>
             <span class="status inline" id="p3-cogen-status"></span>
           </div>
           <div class="editor tall hidden-until" id="p3-cogen"></div>

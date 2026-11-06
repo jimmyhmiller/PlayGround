@@ -6,6 +6,7 @@
 //! real-JavaScript frontend) can build on the engine and the `js` client.
 
 pub mod bf;
+pub mod coalesce;
 pub mod engine;
 pub mod fun;
 pub mod imp;

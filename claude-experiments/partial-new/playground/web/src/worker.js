@@ -37,7 +37,19 @@ self.onmessage = async (e) => {
       r.free();
       self.postMessage({ id, ok: true, result: out });
     } else if (kind === "p3") {
-      self.postMessage({ id, ok: true, result: p3(e.data.op, e.data.args) });
+      await ready;
+      lastPanic = null;
+      let result;
+      try {
+        result = p3(e.data.op, e.data.args, specialize);
+      } catch (err) {
+        if (lastPanic !== null) {
+          self.postMessage({ id, ok: false, error: lastPanic, fatal: true });
+          return;
+        }
+        throw err;
+      }
+      self.postMessage({ id, ok: true, result });
     } else if (kind === "eval") {
       // `body` is a function body that returns a value; `show` formats it.
       const value = Function(e.data.body)();

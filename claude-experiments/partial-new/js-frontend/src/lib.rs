@@ -29,6 +29,7 @@ pub fn to_js(src: &str) -> Result<String, String> {
         );
     }
     partial::residual::simplify(&mut prog);
+    vm.coalesce(&mut prog);
     Ok(codegen::program_to_js(&vm, &prog, vm.input_var()))
 }
 
@@ -39,6 +40,7 @@ pub fn specialize(src: &str) -> Result<(Js, Program<Op, Cond>), String> {
     let vm = Js::new(&funcs);
     let mut prog = vm.specialize_program();
     partial::residual::simplify(&mut prog);
+    vm.coalesce(&mut prog);
     Ok((vm, prog))
 }
 
@@ -56,6 +58,7 @@ pub fn specialize_with_budget(
     }
     let mut prog = vm.specialize_program();
     partial::residual::simplify(&mut prog);
+    vm.coalesce(&mut prog);
     Ok((vm, prog))
 }
 

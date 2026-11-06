@@ -2026,6 +2026,27 @@ impl Js {
         self.residual_fns.borrow()
     }
 
+    /// Coalesce residual variables (see `coalesce`) in the specialized `main`
+    /// program and in every generated residual function, keeping each one's
+    /// parameters (and the input) as they are.
+    pub fn coalesce(&self, main: &mut Program<Op, Cond>) {
+        let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        keep.insert(self.input_var());
+        keep.insert(ARGUMENTS_VAR_ID);
+        crate::coalesce::coalesce_vars(main, &keep);
+        for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
+            let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            keep.insert(ARGUMENTS_VAR_ID);
+            for i in 0..rf.ncaptured {
+                keep.insert(residual_cap_var_id(rfid, i));
+            }
+            for j in 0..rf.nparams {
+                keep.insert(residual_param_var_id(rfid, j));
+            }
+            crate::coalesce::coalesce_vars(&mut rf.body, &keep);
+        }
+    }
+
     /// Stable residual var for a residual function's i-th captured param / j-th
     /// real param. Disjoint id bands so distinct residual functions don't clash.
     fn residual_cap_var(rfid: usize, i: usize) -> usize {
