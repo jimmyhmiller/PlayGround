@@ -2,9 +2,9 @@
 //!
 //! A fully-specialized residual is a single straight-line block, emitted as a
 //! clean `function main(v0) { ...; return ...; }`. A residual with control flow
-//! (loops / branches) is emitted as a `switch`-on-program-counter trampoline,
-//! which is unambiguously correct for any (even irreducible) control-flow graph.
-//! Both forms are real JavaScript that runs under any JS engine.
+//! (loops / branches) is emitted as structured `while`/`if`/labeled-block code
+//! when its graph is reducible (see `structured`), and otherwise as a
+//! `switch`-on-program-counter trampoline, which is correct for any graph.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -112,11 +112,12 @@ fn render_blocks(prog: &Program<Op, Cond>, ind: &str, in_try: bool) -> String {
         }
         return s;
     }
-    let label = if in_try {
-        Some(format!("__t{}", LABEL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
-    } else {
-        None
-    };
+    let tag = LABEL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(structured) = crate::structured::render_structured(prog, ind, in_try, tag) {
+        return structured;
+    }
+    // Irreducible control flow: fall back to the trampoline.
+    let label = if in_try { Some(format!("__t{tag}")) } else { None };
     let halt_stmt = match &label {
         Some(l) => format!("break {l};"),
         None => "return undefined;".to_string(),
@@ -187,7 +188,7 @@ fn ends_with_return(b: &partial::residual::Block<Op, Cond>) -> bool {
     matches!(b.ops.last(), Some(Op::Return(_) | Op::Throw(_)))
 }
 
-fn op_to_js(op: &Op, ind: &str) -> String {
+pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
     match op {
         Op::Assign { var, expr } => format!("v{var} = {};", rexpr_to_js(expr)),
         Op::Return(e) => format!("return {};", rexpr_to_js(e)),
@@ -230,7 +231,7 @@ fn op_to_js(op: &Op, ind: &str) -> String {
     }
 }
 
-fn rexpr_to_js(e: &RExpr) -> String {
+pub(crate) fn rexpr_to_js(e: &RExpr) -> String {
     match e {
         RExpr::Num(n) => n.to_string(),
         RExpr::Str(s) => js_string(s),

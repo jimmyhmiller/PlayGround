@@ -12,6 +12,7 @@ use partial::residual::Program;
 
 mod codegen;
 mod lower;
+mod structured;
 pub use lower::compile;
 
 /// Parse + lower + specialize `src`, then emit the residual as JavaScript text.
@@ -1648,7 +1649,8 @@ mod tests {
                 return run([["jz", 4], ["add"], ["dec"], ["jmp", 0], ["ret"]], n);
             }"#;
         let js = to_js(src).unwrap();
-        assert_eq!(js.matches("=== 0").count(), 1, "one loop test, no peeled copy:\n{js}");
+        assert_eq!(js.matches("== 0").count(), 1, "one loop test, no peeled copy:\n{js}");
+        assert!(js.contains("while (") && !js.contains("switch"), "a structured loop, not a trampoline:\n{js}");
         assert!(!js.contains("(0 + "), "the first iteration should not be peeled:\n{js}");
         let (_, prog) = specialize(src).unwrap();
         assert!(prog.blocks.len() <= 4, "expected at most 4 blocks, got {}:\n{js}", prog.blocks.len());
