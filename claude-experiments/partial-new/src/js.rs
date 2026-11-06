@@ -1706,6 +1706,12 @@ impl Js {
     pub fn spec_weight_used(&self) -> u64 {
         self.spec_weight.get()
     }
+    /// Override the specialization weight budget for this client (the embedder's
+    /// equivalent of the `SPEC_WEIGHT_BUDGET` env var, for hosts without an
+    /// environment such as wasm).
+    pub fn set_spec_budget(&mut self, budget: u64) {
+        self.spec_budget = budget;
+    }
 }
 
 /// A generated residual function: `function __rf{id}(cap.., param..) { body }`.

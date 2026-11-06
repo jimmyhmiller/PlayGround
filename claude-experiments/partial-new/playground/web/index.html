@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Futamura Playground</title>
+  <meta name="description" content="An online partial evaluator for JavaScript, running in your browser. Specialize interpreters into compiled code, and derive a compiler from an interpreter." />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23c2410c'/><text x='16' y='23' font-size='19' text-anchor='middle' fill='white' font-family='Georgia,serif' font-style='italic'>&#955;</text></svg>" />
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo">λ</span>
+      <div>
+        <h1>Futamura Playground</h1>
+        <p class="tag">A partial evaluator for JavaScript, written in Rust and running in your browser as wasm.</p>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <a href="#p1" role="tab" data-tab="p1">First projection</a>
+      <a href="#p2" role="tab" data-tab="p2">Second projection</a>
+      <a href="#about" role="tab" data-tab="about">How it works</a>
+    </nav>
+  </header>
+
+  <main>
+    <!-- ───────────── First projection ───────────── -->
+    <section id="tab-p1" class="tab" hidden>
+      <div class="intro">
+        <p class="formula"><span class="fn">mix</span>(<span class="s">interpreter</span>, <span class="s">program</span>) = <span class="r">compiled program</span></p>
+        <p>The partial evaluator runs <code>main(x)</code> with <code>x</code> unknown. Anything that doesn't depend on <code>x</code> is computed now. Anything that does is emitted as residual code. Specialize an interpreter on a fixed program and the interpreter disappears.</p>
+      </div>
+
+      <div class="examples" id="p1-examples" role="radiogroup" aria-label="Examples"></div>
+      <p class="blurb" id="p1-blurb"></p>
+
+      <div class="split">
+        <div class="pane">
+          <div class="pane-head">
+            <span class="pane-title">Source <span class="muted">· edit freely</span></span>
+          </div>
+          <div class="editor" id="p1-src"></div>
+        </div>
+        <div class="pane">
+          <div class="pane-head">
+            <span class="pane-title">Residual <span class="muted">· main(x) specialized</span></span>
+            <div class="seg" role="radiogroup" aria-label="Residual view">
+              <button data-view="js" class="on">JS</button>
+              <button data-view="ir">IR</button>
+            </div>
+          </div>
+          <div class="editor" id="p1-res"></div>
+          <div class="status" id="p1-status"></div>
+        </div>
+      </div>
+
+      <div class="runbar">
+        <label class="field">
+          <span>x =</span>
+          <input id="p1-x" spellcheck="false" autocomplete="off" />
+        </label>
+        <button class="btn" id="p1-run">Run both</button>
+        <div class="results" id="p1-results"></div>
+      </div>
+    </section>
+
+    <!-- ───────────── Second projection ───────────── -->
+    <section id="tab-p2" class="tab" hidden>
+      <div class="intro">
+        <p class="formula"><span class="fn">mix</span>(<span class="s">mix</span>, <span class="s">interpreter</span>) = <span class="r">compiler</span></p>
+        <p>Here the thing being specialized is itself a partial evaluator: <code>jsmix</code>, written in the same JavaScript subset. The Rust evaluator specializes <code>jsmix</code> to the interpreter below, leaving the source program dynamic. What comes out reads a source program and emits compiled code for it: a compiler. Nobody wrote its code generator. <code>jsmix</code>'s only rule is that an operator with a dynamic operand is emitted as that same operator, so the <code>+</code>, <code>*</code> and <code>-</code> in the output come straight from the interpreter.</p>
+      </div>
+
+      <div class="steps">
+        <div class="step">
+          <div class="step-head"><span class="num">1</span><h2>The interpreter</h2></div>
+          <p class="hint">A bytecode interpreter in plain JS: <code>interp(prog, input)</code> folds <code>step</code> over the program. Try adding an opcode, for example <code>: instr[0] === "square" ? acc * acc</code>, then derive again.</p>
+          <div class="editor tall" id="p2-int"></div>
+          <details class="viewer">
+            <summary><code>jsmix.js</code>: the partial evaluator being specialized (read-only)</summary>
+            <div class="editor tall" id="p2-jsmix"></div>
+          </details>
+          <div class="actions">
+            <button class="btn primary" id="p2-derive">Derive the compiler</button>
+            <span class="status inline" id="p2-derive-status"></span>
+          </div>
+        </div>
+
+        <div class="step">
+          <div class="step-head"><span class="num">2</span><h2>The derived compiler</h2></div>
+          <p class="hint">The output of <code>mix(jsmix, interpreter)</code>. It loops over the source program, dispatches on each opcode, and builds target code as strings.</p>
+          <div class="editor tall" id="p2-compiler"></div>
+        </div>
+
+        <div class="step">
+          <div class="step-head"><span class="num">3</span><h2>Use it</h2></div>
+          <p class="hint">Compile a source program with the derived compiler and run the target code. The result is checked against the interpreter, and the compiled code against running <code>jsmix</code> directly (the first projection, done by hand).</p>
+          <div class="chips" id="p2-progs"></div>
+          <div class="runbar flush">
+            <label class="field grow">
+              <span>program</span>
+              <input id="p2-prog" spellcheck="false" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>x =</span>
+              <input id="p2-x" class="short" spellcheck="false" autocomplete="off" value="5" />
+            </label>
+            <button class="btn" id="p2-run">Compile &amp; run</button>
+          </div>
+          <div class="out" id="p2-out"></div>
+          <div class="actions">
+            <button class="btn" id="p2-verify">Verify on 500 random programs</button>
+            <span class="status inline" id="p2-verify-status"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ───────────── About ───────────── -->
+    <section id="tab-about" class="tab prose" hidden>
+      <h2>The Futamura projections</h2>
+      <p>A partial evaluator, <em>mix</em>, takes a program and the part of its input that is already known, and produces a specialized program that only needs the rest. In 1971 Yoshihiko Futamura noticed three consequences:</p>
+      <ol>
+        <li><strong>First projection.</strong> <code>mix(interpreter, source) = target</code>. Specializing an interpreter to a source program compiles that program.</li>
+        <li><strong>Second projection.</strong> <code>mix(mix, interpreter) = compiler</code>. Specializing the partial evaluator to an interpreter produces a compiler.</li>
+        <li><strong>Third projection.</strong> <code>mix(mix, mix) = compiler generator</code>. This playground doesn't do it yet.</li>
+      </ol>
+
+      <h2>This partial evaluator</h2>
+      <p>The engine is a generic <em>online</em> partial evaluator written in Rust. It symbolically executes the program, keeping values static when it can, and emits residual code for the rest. Each residual block is memoized on its abstract state, which is how loops whose iteration count depends on the dynamic input tie back into residual loops. A <em>whistle</em> (a growth check) decides when to give up on unrolling and generalize instead. Language-specific behavior sits behind a small client trait. The JavaScript client parses real JS with SWC and models the heap, closures, exceptions and JS's coercion rules.</p>
+      <p>Everything on this page runs in your browser. The Rust engine is compiled to WebAssembly and runs in a Web Worker. Specializations that run away are cut off by the engine's weight budget or by a timeout.</p>
+
+      <h2>Limits</h2>
+      <ul>
+        <li>The entry point is <code>main(x)</code> with one dynamic argument.</li>
+        <li>It handles a subset of JavaScript. Unsupported constructs are reported as errors.</li>
+        <li>Recursion whose depth depends on dynamic data is out of scope for the JS client, and so is folding some static arithmetic, such as <code>%</code> and <code>/</code>.</li>
+      </ul>
+    </section>
+  </main>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

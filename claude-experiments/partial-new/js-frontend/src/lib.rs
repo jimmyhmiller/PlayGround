@@ -41,6 +41,28 @@ pub fn specialize(src: &str) -> Result<(Js, Program<Op, Cond>), String> {
     Ok((vm, prog))
 }
 
+/// Like [`specialize`], but with an explicit specialization weight budget
+/// (`None` keeps the default / `SPEC_WEIGHT_BUDGET` env var). For embedders
+/// without an environment, e.g. the wasm playground.
+pub fn specialize_with_budget(
+    src: &str,
+    budget: Option<u64>,
+) -> Result<(Js, Program<Op, Cond>), String> {
+    let funcs = compile(src)?;
+    let mut vm = Js::new(&funcs);
+    if let Some(b) = budget {
+        vm.set_spec_budget(b);
+    }
+    let mut prog = vm.specialize_program();
+    partial::residual::simplify(&mut prog);
+    Ok((vm, prog))
+}
+
+/// Emit an already-specialized (and simplified) residual as JavaScript text.
+pub fn residual_to_js(vm: &Js, prog: &Program<Op, Cond>) -> String {
+    codegen::program_to_js(vm, prog, vm.input_var())
+}
+
 /// Run the residual program produced from `src` on a single dynamic input.
 pub fn run_residual(src: &str, input: i64) -> Result<DeepVal, String> {
     let (vm, prog) = specialize(src)?;
