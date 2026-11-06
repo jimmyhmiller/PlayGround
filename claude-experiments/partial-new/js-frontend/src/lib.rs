@@ -1136,6 +1136,26 @@ mod tests {
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
 
+    /// The Node oracle for non-integer inputs: run `checks` (statements that
+    /// push JSON strings onto `out`, calling `main`) against both the original
+    /// and the residual, and require identical output.
+    fn assert_node_equiv_with(src: &str, checks: &str) {
+        use std::process::Command;
+        let js = to_js(src).unwrap();
+        assert_valid_js(&js);
+        if Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let run = |code: &str| {
+            let harness = format!("{code}\nconst out = [];\n{checks}\nprocess.stdout.write(out.join('|'));");
+            let o = Command::new("node").arg("-e").arg(&harness).output().expect("spawn node");
+            assert!(o.status.success(), "node failed: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8_lossy(&o.stdout).to_string()
+        };
+        let (orig, spec) = (run(src), run(&js));
+        assert_eq!(orig, spec, "residual diverged from the original\n--- residual ---\n{js}");
+    }
+
     /// Like `node_value`, but captures a thrown exception as `"THROW:<Name>"`
     /// instead of failing. Lets a test assert that a *throwing* program throws
     /// identically in the original and the residual (the harness can't write a
@@ -1716,6 +1736,65 @@ mod tests {
             assert!(js.contains('%') || js.contains('/'), "should stay residual:\n{js}");
             assert_node_equiv(src, &[0]);
         }
+    }
+
+    /// A slot's residual variable is named by (function, slot). Reassigning it
+    /// (a committed store, or a loop/join merge) used to clobber every other live
+    /// value still reading the old one: another local (`y = x`), another
+    /// activation of the same function (inlined recursion), a kept result of a
+    /// sibling call. Each must keep the old value.
+    #[test]
+    fn reassigning_a_slot_variable_keeps_old_readers() {
+        for src in [
+            "function main(o) { var x = o[0]; var y = x; x = o[1]; return y; }",
+            "function g(o, i) { var t = o[i]; return t; }
+             function main(o) { var a = g(o, 0); var b = g(o, 1); return [a, b]; }",
+            "function f(o, n) { var x = o[n]; if (n > 0) { f(o, n - 1); } return x; }
+             function main(o) { return f(o, 2); }",
+            "function main(o) { var x = o[0]; var y = x; var i = 0;
+               while (i < o.length) { x = x + 1; i = i + 1; } return [x, y]; }",
+            "function main(o) { var x = o[0]; var y = x;
+               if (o[1] > 15) { x = 100; } else { x = 200; } return [x, y]; }",
+            // The branch condition reads `env`, which holds the first call's
+            // result (named by the same slot variable the second call's `e2`
+            // reuses); it must still read the first call's array.
+            "function ext(env, v) { var e2 = []; var i = 0;
+               while (i < 2) { if (env[i] === 0) { e2.push(v); } else { e2.push(env[i]); } i = i + 1; }
+               return e2; }
+             function main(o) { return ext(ext([o[0], 0], 5), 7); }",
+        ] {
+            let checks = "for (const o of [[10, 20, 30], [10, 5], [7]]) out.push(JSON.stringify(main(o)));";
+            assert_node_equiv_with(src, checks);
+        }
+    }
+
+    /// A call result is held in a residual temp named by the call's pc. When
+    /// the same call site runs twice on one path (an unrolled loop, or a
+    /// function inlined twice), the second result must not overwrite a first
+    /// result that is still in use.
+    #[test]
+    fn repeated_call_site_keeps_earlier_results() {
+        let printf = "function format(fmt, args) {
+              let out = '', lit = '', k = 0, i = 0;
+              while (i < fmt.length) {
+                const c = fmt[i];
+                if (c === '%' && fmt[i + 1] === 'd') { out = out + lit + Math.floor(args[k]); lit = ''; k = k + 1; i = i + 2; }
+                else { lit = lit + c; i = i + 1; }
+              }
+              return out + lit;
+            }
+            function main(x) { return format('x = %d, x squared = %d', [x, x * x]); }";
+        assert_node_equiv(printf, &[3, 7, -2]);
+        let lookups = "function S(v) { return ['S', v]; }
+            function D(c) { return ['D', c]; }
+            function staticArgs(sv) { if (sv.length === 0) { return []; } return [S(sv[0])].concat(staticArgs(sv.slice(1))); }
+            function bindAll(ns, vs, env) { if (ns.length === 0) { return env; } return bindAll(ns.slice(1), vs.slice(1), [[ns[0], vs[0]]].concat(env)); }
+            function lookup(env, name) { if (env.length === 0) { return D(name); } if (env[0][0] === name) { return env[0][1]; } return lookup(env.slice(1), name); }
+            function main(o) {
+              var env = bindAll(['prog', 'entry', 'svals'], staticArgs([o[0], o[1]]).concat([D('svals')]), []);
+              return [lookup(env, 'entry'), lookup(env, 'prog'), lookup(env, 'svals')];
+            }";
+        assert_node_equiv_with(lookups, "for (const o of [[[1], 'f'], ['P', 'g']]) out.push(JSON.stringify(main(o)));");
     }
 
     #[test]

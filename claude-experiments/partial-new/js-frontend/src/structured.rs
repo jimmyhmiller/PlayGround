@@ -17,8 +17,8 @@
 //!
 //! A cleanup pass then removes jumps that only restate fall-through, unneeded
 //! `else` arms, blocks and labels, and turns a loop that starts with an exit test
-//! into a `while (cond)` loop. An irreducible graph returns `None` and the caller
-//! keeps the trampoline.
+//! into a `while (cond)` loop. An irreducible graph, or one that would nest more
+//! than `MAX_NESTING` deep, returns `None` and the caller keeps the trampoline.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -433,6 +433,21 @@ fn cleanup<'a>(stmts: Vec<Stmt<'a>>, changed: &mut bool) -> Vec<Stmt<'a>> {
     out
 }
 
+/// Maximum statement nesting depth for structured output.
+const MAX_NESTING: usize = 64;
+
+fn nesting(stmts: &[Stmt]) -> usize {
+    stmts
+        .iter()
+        .map(|s| match s {
+            Stmt::If { then, els, .. } => 1 + nesting(then).max(nesting(els)),
+            Stmt::Block { body, .. } | Stmt::Loop { body, .. } => 1 + nesting(body),
+            Stmt::Op(_) | Stmt::Exit(_) | Stmt::Break(_) | Stmt::Continue(_) => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 // ───────────── printing ─────────────
 
 /// Labels a `break`/`continue` must name explicitly: any `break` target, and a
@@ -547,6 +562,12 @@ pub(crate) fn render_structured(prog: &Program<Op, Cond>, ind: &str, in_try: boo
         if !changed {
             break;
         }
+    }
+    // A very large graph can nest thousands of blocks deep (one labeled block
+    // per merge point). Past MAX_NESTING the output is unreadable and risks
+    // overflowing a JavaScript parser, so the caller keeps the trampoline.
+    if nesting(&stmts) > MAX_NESTING {
+        return None;
     }
     let mut need = HashSet::new();
     needed_labels(&stmts, &mut Vec::new(), &mut need);

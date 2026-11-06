@@ -445,12 +445,38 @@ enum HeapObj {
 /// name) to a later, different object.
 type Heap = im::OrdMap<usize, HeapObj>;
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Debug)]
 struct Frame {
     pc: usize,
     func: usize,
     locals: Vec<Abs>,
     ostack: Vec<Abs>,
+    /// This activation runs under dynamic control: a dynamic branch was taken
+    /// in it, or it was called from a frame that was. A recursive call it makes
+    /// may follow runtime data, so it is checked for static progress (see
+    /// `do_call`). Not part of the frame's identity (excluded from
+    /// `PartialEq`/`Hash`): it steers that one decision and must not split
+    /// otherwise-equal states.
+    dyn_ctl: bool,
+    /// The static skeleton of the arguments this activation was entered with,
+    /// for the repetition test on recursive calls (see `do_call`). A snapshot,
+    /// since the heap objects behind the arguments may be gone by then. Not
+    /// part of the frame's identity.
+    entry_skel: Vec<Skel>,
+}
+impl PartialEq for Frame {
+    fn eq(&self, o: &Self) -> bool {
+        self.pc == o.pc && self.func == o.func && self.locals == o.locals && self.ostack == o.ostack
+    }
+}
+impl Eq for Frame {}
+impl std::hash::Hash for Frame {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.pc.hash(h);
+        self.func.hash(h);
+        self.locals.hash(h);
+        self.ostack.hash(h);
+    }
 }
 
 /// An active `try`: where to transfer on `throw`, which slot binds the
@@ -1543,6 +1569,12 @@ fn patch(i: &mut Instr, target: usize) {
 
 const MAX_DEPTH: usize = 512;
 
+/// A dynamic value heavier than this many expression nodes is bound to the
+/// slot's residual variable when stored, instead of being copied into every use
+/// (see the `Store` handler). Small enough to stop runaway duplication, large
+/// enough that short arithmetic still prints as one expression.
+const LET_WEIGHT: u64 = 32;
+
 /// Upper bound on accumulated `State::weight` (residual-expression nodes summed
 /// over residual block entries) in one specialization. This is the
 /// memory-proportional bound: each memoized block clones its state, and the
@@ -1677,6 +1709,9 @@ pub struct Js {
     /// `heap_field_changes`). Interned so every iteration's state names the field
     /// the same way and the loop memo-ties.
     heap_field_ids: std::cell::RefCell<HashMap<(usize, usize), usize>>,
+    /// Residual temp per (pc, location) for `freeze_refs_to`, interned so the
+    /// same freeze in every iteration of a loop names the same variable.
+    clobber_ids: std::cell::RefCell<HashMap<(usize, u8, usize, usize), usize>>,
     /// Per heap address, how many DISTINCT `materialize` calls reconstructed it
     /// (a fresh `NewArray`/`NewObject` each). Filled during specialization. An
     /// address reconstructed by >= 2 materialize calls is realized as that many
@@ -1957,6 +1992,7 @@ impl Js {
             eager_stores: std::cell::Cell::new(false),
             creation_pc: std::cell::RefCell::new(HashMap::new()),
             heap_field_ids: std::cell::RefCell::new(HashMap::new()),
+            clobber_ids: std::cell::RefCell::new(HashMap::new()),
             dup_counts: std::cell::RefCell::new(HashMap::new()),
             escape_at_creation: std::cell::RefCell::new(std::collections::HashSet::new()),
             force_escape_all: std::cell::Cell::new(std::env::var_os("FORCE_ESCAPE_ALL").is_some()),
@@ -2036,7 +2072,14 @@ impl Js {
             }
         }
         let start = State {
-            frames: vec![Frame { pc: self.entries[fid], func: fid, locals, ostack: Vec::new() }],
+            frames: vec![Frame {
+                pc: self.entries[fid],
+                func: fid,
+                locals,
+                ostack: Vec::new(),
+                dyn_ctl: false,
+                entry_skel: Vec::new(),
+            }],
             heap: Heap::new(),
             next_addr: 0,
             pending_joins: Vec::new(),
@@ -2075,6 +2118,8 @@ impl Js {
                 func: self.main,
                 locals,
                 ostack: Vec::new(),
+                dyn_ctl: false,
+                entry_skel: Vec::new(),
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -2450,6 +2495,88 @@ fn js_exact_int(n: i64) -> bool {
     n.unsigned_abs() <= 1u64 << 53
 }
 
+/// The static skeleton of a value: what is known about it at specialization
+/// time, with dynamic parts as holes. Used to recognize a recursive call that
+/// repeats an active activation. Bounded (depth `SKEL_DEPTH`, the first
+/// `SKEL_WIDTH` elements of an array): past the bound it is `Any`, which
+/// matches everything, so a bound can only make a repetition more likely to be
+/// recognized (and residualizing is always sound).
+#[derive(Clone, Debug)]
+enum Skel {
+    Dyn,
+    Num,
+    Prim(Abs),
+    Arr(usize, Vec<Skel>),
+    Obj(Vec<(String, Skel)>),
+    Clo(usize, Vec<Skel>),
+    Any,
+}
+
+const SKEL_DEPTH: usize = 4;
+const SKEL_WIDTH: usize = 16;
+
+fn skel_of(heap: &Heap, v: &Abs, depth: usize) -> Skel {
+    match v {
+        Abs::Dyn(_) => Skel::Dyn,
+        Abs::Num(_) => Skel::Num,
+        Abs::Ref(_) if depth >= SKEL_DEPTH => Skel::Any,
+        Abs::Ref(p) => match heap.get(p) {
+            Some(HeapObj::Array(xs)) => Skel::Arr(
+                xs.len(),
+                xs.iter().take(SKEL_WIDTH).map(|x| skel_of(heap, x, depth + 1)).collect(),
+            ),
+            Some(HeapObj::Object(fs)) => Skel::Obj(
+                fs.iter().take(SKEL_WIDTH).map(|(k, x)| (k.clone(), skel_of(heap, x, depth + 1))).collect(),
+            ),
+            Some(HeapObj::Closure { fid, captured }) => Skel::Clo(
+                *fid,
+                captured.iter().take(SKEL_WIDTH).map(|x| skel_of(heap, x, depth + 1)).collect(),
+            ),
+            Some(HeapObj::Builtin { .. }) | None => Skel::Any,
+        },
+        other => Skel::Prim(other.clone()),
+    }
+}
+
+fn skeleton_of(heap: &Heap, args: &[Abs]) -> Vec<Skel> {
+    args.iter().map(|a| skel_of(heap, a, 0)).collect()
+}
+
+fn skel_match(a: &Skel, b: &Skel) -> bool {
+    match (a, b) {
+        (Skel::Any, _) | (_, Skel::Any) => true,
+        (Skel::Dyn, Skel::Dyn) => true,
+        // A number that differs between two activations is typically a
+        // counter carried along (a fresh-name counter), not the data driving
+        // the recursion: numbers match each other.
+        (Skel::Num, Skel::Num) => true,
+        (Skel::Prim(x), Skel::Prim(y)) => x == y,
+        (Skel::Arr(n, xs), Skel::Arr(m, ys)) => n == m && skel_list_match(xs, ys),
+        (Skel::Obj(xs), Skel::Obj(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(u, v)| u.0 == v.0 && skel_match(&u.1, &v.1))
+        }
+        (Skel::Clo(f, xs), Skel::Clo(g, ys)) => f == g && skel_list_match(xs, ys),
+        _ => false,
+    }
+}
+
+fn skel_list_match(a: &[Skel], b: &[Skel]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| skel_match(x, y))
+}
+
+/// Does any value in the state (frames' locals and operand stacks, heap
+/// fields) read the residual variable `id`?
+fn state_reads_var(s: &State, id: usize) -> bool {
+    let reads = |v: &Abs| matches!(v, Abs::Dyn(e) if rexpr_contains(e, &|x| matches!(x, RExpr::Var(w) if *w == id)));
+    s.frames.iter().any(|f| f.locals.iter().any(&reads) || f.ostack.iter().any(&reads))
+        || s.heap.values().any(|o| match o {
+            HeapObj::Array(xs) => xs.iter().any(&reads),
+            HeapObj::Object(fs) => fs.iter().any(|f| reads(&f.1)),
+            HeapObj::Closure { captured, .. } => captured.iter().any(&reads),
+            HeapObj::Builtin { data, .. } => data.iter().any(&reads),
+        })
+}
+
 /// Backward liveness of local slots over each function's bytecode. Slots are
 /// read only by `Load` and written only by `Store` (captured-and-mutated
 /// variables live in heap cells, reached through a `Load` of the cell). A
@@ -2578,6 +2705,13 @@ impl Client for Js {
             let accum = self.spec_weight.get() + s.weight();
             self.spec_weight.set(accum);
             if accum > self.spec_budget {
+                if std::env::var_os("BUDGET_DEBUG").is_some() {
+                    let names: Vec<String> = s.frames.iter().map(|f| format!("{}{}", self.names[f.func], if f.dyn_ctl { "*" } else { "" })).collect();
+                    eprintln!("[BUDGET] depth={} frames: {}", s.frames.len(), names.join(" > "));
+                    for f in s.frames.iter().rev().take(6) {
+                        eprintln!("  {} skel: {:?}", self.names[f.func], f.entry_skel);
+                    }
+                }
                 let budget = self.spec_budget;
                 panic!(
                     "specialization budget exceeded ({budget} residual-expression nodes): the \
@@ -2708,7 +2842,11 @@ impl Client for Js {
                 //     (not the inner access) keeps short-circuiting intact.
                 let throws = matches!(&v, Abs::Dyn(e) if may_throw(e));
                 let eager = self.eager_stores.get() && s.frames.len() == 1;
-                if eager || throws {
+                //  3. a LARGE dynamic RHS: binding it once keeps every later use of
+                //     the slot from copying the whole expression (copies multiply,
+                //     exponentially when a function re-reads values it built).
+                let large = matches!(&v, Abs::Dyn(e) if !rexpr_is_atom(e) && rexpr_weight(e) > LET_WEIGHT);
+                if eager || throws || large {
                     // A may-throw store inside a source `try` must mark that try
                     // un-foldable (so it is residualized and the exception is
                     // caught at runtime); without this the emitted throw escapes
@@ -2729,17 +2867,10 @@ impl Client for Js {
                     // `Var(id)` and pushed before `i` ran, so without this it would
                     // read the post-mutation value. (Unlike `freeze_readers`, a bare
                     // `Var(id)` IS frozen here — it is exactly the stale reference.)
+                    // Every other live reader of `id`, anywhere in the state, is
+                    // frozen too (see `freeze_refs_to`).
                     let fi = s.frames.len() - 1;
-                    for k in 0..s.frames[fi].ostack.len() {
-                        if let Abs::Dyn(e) = &s.frames[fi].ostack[k] {
-                            if rexpr_contains(e, &|x| matches!(x, RExpr::Var(v) if *v == id)) {
-                                let fexpr = e.clone();
-                                let fdst = Js::freeze_var(pc, 4096 + k);
-                                out.push(Op::Eval { dst: fdst, expr: fexpr });
-                                s.frames[fi].ostack[k] = Abs::Dyn(RExpr::Var(fdst));
-                            }
-                        }
-                    }
+                    self.freeze_refs_to(s, &[id], &[(fi, *slot)], &[], pc, out);
                     out.push(Op::Assign { var: id, expr });
                     s.top_mut().locals[*slot] = Abs::Dyn(RExpr::Var(id));
                 } else {
@@ -2753,7 +2884,7 @@ impl Client for Js {
                 // following store unchanged; a static value needs no snapshot.
                 let v = if let Abs::Dyn(expr) = v {
                     let dst = Js::snapshot_var(pc);
-                    out.push(Op::Eval { dst, expr });
+                    self.emit_temp(s, dst, expr, pc, out);
                     Abs::Dyn(RExpr::Var(dst))
                 } else {
                     v
@@ -3207,7 +3338,7 @@ impl Client for Js {
                     arg_rs.push(self.operand_rexpr(s, &a, &mut escaped, out));
                 }
                 let dst = Js::opaque_call_var(pc);
-                out.push(Op::Eval { dst, expr: RExpr::New(Box::new(callee_r), arg_rs) });
+                self.emit_temp(s, dst, RExpr::New(Box::new(callee_r), arg_rs), pc, out);
                 s.top_mut().pc += 1;
                 s.top_mut().ostack.push(Abs::Dyn(RExpr::Var(dst)));
                 Step::Continue
@@ -3263,18 +3394,27 @@ impl Client for Js {
                         Step::Continue
                     }
                     None => {
-                        let r = c.to_rexpr();
                         // Arrays/objects mutated in either arm must escape to a
                         // residual variable *before* we split, so the conditional
                         // mutations residualize and both arms rejoin identically.
+                        // The condition stays on the operand stack meanwhile, so
+                        // if that reassigns a variable it reads, it is frozen to
+                        // the old value like any other live reader.
                         let hm = self.if_heap_modified[pc].clone();
-                        if !hm.is_empty() {
+                        let c = if hm.is_empty() {
+                            c
+                        } else {
+                            s.top_mut().ostack.push(c);
                             self.materialize(s, &hm, out);
-                        }
+                            s.top_mut().ostack.pop().unwrap()
+                        };
+                        let r = c.to_rexpr();
                         let mut tstate = s.clone();
                         tstate.top_mut().pc = *t; // falsy branch
+                        tstate.top_mut().dyn_ctl = true;
                         let mut fstate = s.clone();
                         fstate.top_mut().pc = pc + 1; // truthy branch
+                        fstate.top_mut().dyn_ctl = true;
                         // Only schedule a join merge when arms assign primitive
                         // slots differently. With nothing to merge (e.g. an empty
                         // else, or arms that only push to an already-escaped
@@ -4164,7 +4304,7 @@ impl Js {
                 call_args.push(self.operand_rexpr(s, a, &mut escaped, out));
             }
             let dst = Js::opaque_call_var(pc);
-            out.push(Op::Eval { dst, expr: RExpr::Call(Box::new(callee_fn), call_args) });
+            self.emit_temp(s, dst, RExpr::Call(Box::new(callee_fn), call_args), pc, out);
             s.top_mut().pc += 1;
             s.top_mut().ostack.push(Abs::Dyn(RExpr::Var(dst)));
             return Step::Continue;
@@ -4214,13 +4354,8 @@ impl Js {
                     args.iter().map(|a| self.operand_rexpr(s, a, &mut escaped, out)).collect();
                 let recv = RExpr::New(Box::new(RExpr::Global(base.to_string())), vec![]);
                 let dst = Js::opaque_call_var(pc);
-                out.push(Op::Eval {
-                    dst,
-                    expr: RExpr::Call(
-                        Box::new(RExpr::Get(Box::new(recv), method.to_string())),
-                        arg_rs,
-                    ),
-                });
+                let expr = RExpr::Call(Box::new(RExpr::Get(Box::new(recv), method.to_string())), arg_rs);
+                self.emit_temp(s, dst, expr, pc, out);
                 s.top_mut().pc += 1;
                 s.top_mut().ostack.push(Abs::Dyn(RExpr::Var(dst)));
                 return Step::Continue;
@@ -4295,7 +4430,7 @@ impl Js {
                     arg_rs.push(self.operand_rexpr(s, &a, &mut escaped, out));
                 }
                 let dst = Js::opaque_call_var(pc);
-                out.push(Op::Eval { dst, expr: RExpr::Call(Box::new(callee_r), arg_rs) });
+                self.emit_temp(s, dst, RExpr::Call(Box::new(callee_r), arg_rs), pc, out);
                 s.top_mut().pc += 1;
                 s.top_mut().ostack.push(Abs::Dyn(RExpr::Var(dst)));
                 return Step::Continue;
@@ -4312,8 +4447,22 @@ impl Js {
         // unfolded (its depth depends on runtime data), so it is residualized the
         // same way: one residual function specialized with dynamic parameters,
         // whose own recursive calls then call itself.
-        let dynamic_recursion =
-            self.is_recursive[fid] && args.iter().all(|a| a.is_dynamic()) && !args.is_empty();
+        //
+        // Likewise a recursive call made under dynamic control (see
+        // `Frame::dyn_ctl`) that repeats an active activation of `fid`: the same
+        // static skeleton of arguments (static values equal, dynamic ones
+        // matching anything, numbers matching any number). Recursion driven by
+        // static data (a walk over a known AST) changes its static arguments at
+        // every level and keeps unfolding; recursion that repeats them is
+        // following runtime data. Its arguments escape to runtime values.
+        let dynamic_recursion = self.is_recursive[fid]
+            && !args.is_empty()
+            && (args.iter().all(|a| a.is_dynamic())
+                || (s.top().dyn_ctl
+                    && {
+                        let now = skeleton_of(&s.heap, &args);
+                        s.frames.iter().any(|f| f.func == fid && skel_list_match(&f.entry_skel, &now))
+                    }));
         if self.has_try[fid] || dynamic_recursion {
             self.forbid_residual_in_try(s, "a call to a residual function");
             self.freeze_before_opaque_call(s, pc, out);
@@ -4333,10 +4482,7 @@ impl Js {
             let arg_rs: Vec<RExpr> =
                 args.iter().map(|a| self.operand_rexpr(s, a, &mut escaped, out)).collect();
             let dst = Js::opaque_call_var(pc);
-            out.push(Op::Eval {
-                dst,
-                expr: RExpr::Call(Box::new(RExpr::FnRef { rfid, caps }), arg_rs),
-            });
+            self.emit_temp(s, dst, RExpr::Call(Box::new(RExpr::FnRef { rfid, caps }), arg_rs), pc, out);
             s.top_mut().pc += 1;
             s.top_mut().ostack.push(Abs::Dyn(RExpr::Var(dst)));
             return Step::Continue;
@@ -4372,6 +4518,7 @@ impl Js {
                 locals[aslot] = Abs::Ref(addr);
             }
         }
+        let entry_skel = skeleton_of(&s.heap, &args);
         // Only the declared parameters bind to slots; any extra arguments are
         // reachable solely through `arguments` (and must not clobber locals or
         // the `arguments` slot).
@@ -4382,11 +4529,14 @@ impl Js {
             }
         }
         s.top_mut().pc += 1; // resume after the call
+        let dyn_ctl = s.top().dyn_ctl;
         s.frames.push(Frame {
             pc: self.entries[fid],
             func: fid,
             locals,
             ostack: Vec::new(),
+            dyn_ctl,
+            entry_skel,
         });
         Step::Continue
     }
@@ -4804,7 +4954,7 @@ impl Js {
         if matches!(&v, Abs::Dyn(e) if may_throw(e)) {
             self.forbid_residual_in_try(s, "a may-throw heap write/element");
             let dst = Js::elem_var(pc, i);
-            out.push(Op::Eval { dst, expr: v.to_rexpr() });
+            self.emit_temp(s, dst, v.to_rexpr(), pc, out);
             Abs::Dyn(RExpr::Var(dst))
         } else {
             v
@@ -4850,6 +5000,123 @@ impl Js {
     /// Stable residual temp for freezing a stale reader at a mutation site.
     /// Keyed by (pc, idx) where idx identifies the local slot or operand-stack
     /// position, so it is deterministic and distinct per frozen value.
+    /// Before residual code reassigns the variables `ids`, freeze every OTHER
+    /// live value that reads one of them (in any frame's locals or operand
+    /// stack, or in a heap field) into a temp holding the old value. Without
+    /// this, `y = x; x = ...` leaves `y` reading the new `x`, and the same goes
+    /// for another activation of the same function (inlined recursion, or a
+    /// sibling call whose result was kept), since a slot's residual variable is
+    /// named by (function, slot). `skip` lists the (frame, slot) locations being
+    /// reassigned themselves.
+    fn freeze_refs_to(
+        &self,
+        s: &mut State,
+        ids: &[usize],
+        skip: &[(usize, usize)],
+        skip_heap: &[(usize, usize)],
+        pc: usize,
+        out: &mut Vec<Op>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let reads = |e: &RExpr| rexpr_contains(e, &|x| matches!(x, RExpr::Var(v) if ids.contains(v)));
+        // Phase 1: find every live reader (location + its expression).
+        #[derive(Clone, Copy)]
+        enum Loc {
+            Local(usize, usize),
+            Stack(usize, usize),
+            Heap(usize, usize),
+        }
+        let mut found: Vec<(Loc, RExpr)> = Vec::new();
+        for (fi, f) in s.frames.iter().enumerate() {
+            for (slot, v) in f.locals.iter().enumerate() {
+                // A slot being reassigned, or a dead one (overwritten before it
+                // is read again), needs no freeze.
+                if skip.contains(&(fi, slot)) || !self.is_live(f.func, f.pc, slot) {
+                    continue;
+                }
+                if let Abs::Dyn(e) = v {
+                    if reads(e) {
+                        found.push((Loc::Local(fi, slot), e.clone()));
+                    }
+                }
+            }
+            for (k, v) in f.ostack.iter().enumerate() {
+                if let Abs::Dyn(e) = v {
+                    if reads(e) {
+                        found.push((Loc::Stack(fi, k), e.clone()));
+                    }
+                }
+            }
+        }
+        for (&addr, obj) in s.heap.iter() {
+            let cells: Vec<&Abs> = match obj {
+                HeapObj::Array(xs) => xs.iter().collect(),
+                HeapObj::Object(fs) => fs.iter().map(|f| &f.1).collect(),
+                HeapObj::Closure { captured, .. } => captured.iter().collect(),
+                HeapObj::Builtin { data, .. } => data.iter().collect(),
+            };
+            for (i, v) in cells.into_iter().enumerate() {
+                if skip_heap.contains(&(addr, i)) {
+                    continue;
+                }
+                if let Abs::Dyn(e) = v {
+                    if reads(e) {
+                        found.push((Loc::Heap(addr, i), e.clone()));
+                    }
+                }
+            }
+        }
+        // Phase 2: bind each to a temp holding the old value and repoint it. The
+        // temp is interned per (pc, location) so a loop's iterations name it the
+        // same way; if that name is itself still read by a live value (an earlier
+        // freeze at the same place), a fresh name is used instead, so a freeze
+        // never clobbers anything itself.
+        for (loc, expr) in found {
+            let key = match loc {
+                Loc::Local(a, b) => (pc, 0u8, a, b),
+                Loc::Stack(a, b) => (pc, 1u8, a, b),
+                Loc::Heap(a, b) => (pc, 2u8, a, b),
+            };
+            let interned = {
+                let mut m = self.clobber_ids.borrow_mut();
+                let n = m.len();
+                *m.entry(key).or_insert(30_000_000_000 + 2 * n)
+            };
+            let dst = if state_reads_var(s, interned) {
+                let mut m = self.clobber_ids.borrow_mut();
+                let n = m.len();
+                m.insert((usize::MAX - n, 3, 0, 0), 0);
+                30_000_000_001 + 2 * n
+            } else {
+                interned
+            };
+            out.push(Op::Eval { dst, expr });
+            let fresh = Abs::Dyn(RExpr::Var(dst));
+            match loc {
+                Loc::Local(fi, slot) => s.frames[fi].locals[slot] = fresh,
+                Loc::Stack(fi, k) => s.frames[fi].ostack[k] = fresh,
+                Loc::Heap(addr, i) => match s.heap.get_mut(&addr) {
+                    Some(HeapObj::Array(xs)) => xs[i] = fresh,
+                    Some(HeapObj::Object(fs)) => fs[i].1 = fresh,
+                    Some(HeapObj::Closure { captured, .. }) => captured[i] = fresh,
+                    Some(HeapObj::Builtin { data, .. }) => data[i] = fresh,
+                    None => {}
+                },
+            }
+        }
+    }
+
+    /// Emit `dst = expr` for a residual temp named by its pc (a call result, a
+    /// snapshot). The same pc can run more than once on one path (a function
+    /// inlined twice), so any value still reading the previous `dst` is frozen
+    /// first.
+    fn emit_temp(&self, s: &mut State, dst: usize, expr: RExpr, pc: usize, out: &mut Vec<Op>) {
+        self.freeze_refs_to(s, &[dst], &[], &[], pc, out);
+        out.push(Op::Eval { dst, expr });
+    }
+
     fn freeze_var(pc: usize, idx: usize) -> usize {
         2_000_000 + pc * 8192 + idx
     }
@@ -5224,6 +5491,19 @@ impl Js {
         let slots: &[usize] = &live_slots;
         if !slots.is_empty() && self.materialize_may_throw(ns, slots) {
             self.forbid_residual_in_try(ns, "a may-throw value materializing");
+        }
+        // The slots' and fields' stable variables are about to be reassigned:
+        // freeze every other live reader of their old values first.
+        {
+            let mut ids: Vec<usize> = slots.iter().map(|&sl| self.stable_id(func, sl)).collect();
+            let creation = self.creation_pc.borrow().clone();
+            for &(addr, idx) in fields {
+                if let Some(&cpc) = creation.get(&addr) {
+                    ids.push(self.heap_field_id(cpc, idx));
+                }
+            }
+            let skip: Vec<(usize, usize)> = slots.iter().map(|&sl| (fi, sl)).collect();
+            self.freeze_refs_to(ns, &ids, &skip, fields, at, out);
         }
         let heap = ns.heap.clone();
         // The slots are updated *simultaneously* (loop-carried / join merge), so a
@@ -6149,6 +6429,8 @@ fn canonicalize_state(s: &State) -> State {
             func: f.func,
             locals: f.locals.iter().map(&remap).collect(),
             ostack: f.ostack.iter().map(&remap).collect(),
+            dyn_ctl: f.dyn_ctl,
+            entry_skel: f.entry_skel.clone(),
         })
         .collect();
     State {
