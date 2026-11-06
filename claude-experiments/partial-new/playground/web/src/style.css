@@ -77,7 +77,7 @@ h1 { margin: 0; font: 600 22px/1.2 var(--serif); letter-spacing: -.01em; }
   margin: 18px auto 0;
   padding: 0 24px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, .62fr);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(0, .62fr);
   gap: 12px;
 }
 .projections a {
@@ -280,7 +280,7 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 24px 64px; }
   .top { padding: 16px 16px 0; }
   main { padding: 8px 16px 48px; }
   .split { grid-template-columns: minmax(0, 1fr); }
-  .projections { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding: 0 16px; gap: 8px; }
+  .projections { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr); padding: 0 16px; gap: 8px; }
   .projections a { padding: 11px 12px; }
   .proj-formula { font-size: 16px; }
   .proj-desc { display: none; }
@@ -289,3 +289,9 @@ main { max-width: 1280px; margin: 0 auto; padding: 8px 24px 64px; }
   .out-row { grid-template-columns: 1fr; gap: 2px; }
   .field input { width: 110px; }
 }
+
+/* An output editor stays hidden until it has something to show. */
+.hidden-until { display: none; }
+.hidden-until.shown { display: block; margin-top: 12px; }
+.editor.hidden-until.shown:not(.tall) { height: 240px; border: 1px solid var(--border); border-radius: 8px; }
+.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }

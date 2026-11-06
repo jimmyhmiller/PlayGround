@@ -30,6 +30,11 @@
       <span class="proj-formula"><i>mix</i>(<span class="s">mix</span>, <span class="s">interpreter</span>) = <span class="r">compiler</span></span>
       <span class="proj-desc">Specialize the partial evaluator itself to an interpreter, and out comes a compiler.</span>
     </a>
+    <a href="#p3" data-tab="p3">
+      <span class="proj-kicker"><span class="proj-num">3</span>Third projection</span>
+      <span class="proj-formula"><i>mix</i>(<span class="s">mix</span>, <span class="s">mix</span>) = <span class="r">cogen</span></span>
+      <span class="proj-desc">Specialize the partial evaluator to itself, and out comes a compiler generator.</span>
+    </a>
     <a href="#about" data-tab="about" class="proj-about">
       <span class="proj-kicker"><span class="proj-num">?</span>How it works</span>
       <span class="proj-desc">The three projections, the engine, and its limits.</span>
@@ -127,6 +132,60 @@
       </div>
     </section>
 
+    <!-- ───────────── Third projection ───────────── -->
+    <section id="tab-p3" class="tab" hidden>
+      <div class="intro">
+        <p>This tab uses <code>jsmix2</code>, a second partial evaluator written in a small pure subset of JavaScript (functions, <code>var</code>, <code>if</code>, recursion, arrays) and able to process its own source. Applied to itself it does all three projections. The cogen it generates takes an interpreter and returns a compiler, and that compiler takes a program and returns compiled code. Every step below is checked against running <code>jsmix2</code> directly.</p>
+      </div>
+
+      <div class="steps">
+        <div class="step">
+          <div class="step-head"><span class="num">1</span><h2>Generate the cogen</h2></div>
+          <p class="hint"><code>cogen = mix(mix, mix)</code>: <code>jsmix2</code> specialized to itself, with the interpreter it will be given left unknown.</p>
+          <details class="viewer">
+            <summary><code>jsmix2.js</code>: the partial evaluator (read-only)</summary>
+            <div class="editor tall" id="p3-jsmix2"></div>
+          </details>
+          <div class="actions">
+            <button class="btn primary" id="p3-cogen-btn">Generate the cogen</button>
+            <span class="status inline" id="p3-cogen-status"></span>
+          </div>
+          <div class="editor tall hidden-until" id="p3-cogen"></div>
+        </div>
+
+        <div class="step">
+          <div class="step-head"><span class="num">2</span><h2>Give it an interpreter</h2></div>
+          <p class="hint"><code>compiler = cogen(interpreter)</code>. The interpreter is written in the same subset. Its first function is the entry point: the first parameter is the program (known at compile time), the rest are runtime inputs.</p>
+          <div class="chips" id="p3-ints"></div>
+          <div class="editor tall" id="p3-int"></div>
+          <div class="actions">
+            <button class="btn" id="p3-compiler-btn">Make the compiler</button>
+            <span class="status inline" id="p3-compiler-status"></span>
+          </div>
+          <div class="editor tall hidden-until" id="p3-compiler"></div>
+        </div>
+
+        <div class="step">
+          <div class="step-head"><span class="num">3</span><h2>Compile a program</h2></div>
+          <p class="hint"><code>target = compiler(program)</code>, then run it. Checked against the interpreter, and against <code>mix(interpreter, program)</code>.</p>
+          <div class="chips" id="p3-progs"></div>
+          <div class="runbar flush">
+            <label class="field grow">
+              <span>program</span>
+              <input id="p3-prog" spellcheck="false" autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>x =</span>
+              <input id="p3-x" class="short" spellcheck="false" autocomplete="off" value="5" />
+            </label>
+            <button class="btn" id="p3-run">Compile &amp; run</button>
+          </div>
+          <div class="out" id="p3-out"></div>
+          <div class="editor hidden-until" id="p3-target"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- ───────────── About ───────────── -->
     <section id="tab-about" class="tab prose" hidden>
       <h2>The Futamura projections</h2>
@@ -134,12 +193,15 @@
       <ol>
         <li><strong>First projection.</strong> <code>mix(interpreter, source) = target</code>. Specializing an interpreter to a source program compiles that program.</li>
         <li><strong>Second projection.</strong> <code>mix(mix, interpreter) = compiler</code>. Specializing the partial evaluator to an interpreter produces a compiler.</li>
-        <li><strong>Third projection.</strong> <code>mix(mix, mix) = compiler generator</code>. This playground doesn't do it yet.</li>
+        <li><strong>Third projection.</strong> <code>mix(mix, mix) = compiler generator</code>. Specializing the partial evaluator to itself produces a program that turns interpreters into compilers.</li>
       </ol>
 
       <h2>This partial evaluator</h2>
       <p>The engine is a generic <em>online</em> partial evaluator written in Rust. It symbolically executes the program, keeping values static when it can, and emits residual code for the rest. Each residual block is memoized on its abstract state, which is how loops whose iteration count depends on the dynamic input tie back into residual loops. A <em>whistle</em> (a growth check) decides when to give up on unrolling and generalize instead. Language-specific behavior sits behind a small client trait. The JavaScript client parses real JS with SWC and models the heap, closures, exceptions and JS's coercion rules.</p>
       <p>Everything on this page runs in your browser. The Rust engine is compiled to WebAssembly and runs in a Web Worker. Specializations that run away are cut off by the engine's weight budget or by a timeout.</p>
+
+      <h2>jsmix2, the self-applicable one</h2>
+      <p>The third projection needs a partial evaluator that can specialize itself, so it has to be written in the language it accepts. <code>jsmix2</code> is about 500 lines of a small pure JavaScript subset. Two design choices make self-application produce real compilers rather than interpreters in disguise. Values carry explicit binding-time tags, and arrays can be partially static (a known length with each element tagged separately), so when <code>jsmix2</code> specializes itself, the inner copy's tags stay known even though its data doesn't. Calls under a dynamic condition become residual functions memoized on the static parts of their arguments, so loops in the subject program become recursive functions in the output.</p>
 
       <h2>Limits</h2>
       <ul>

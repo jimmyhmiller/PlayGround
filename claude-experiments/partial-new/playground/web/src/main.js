@@ -2,8 +2,9 @@ import { EditorView, basicSetup } from "codemirror";
 import { EditorState, Compartment } from "@codemirror/state";
 import { javascript } from "@codemirror/lang-javascript";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { specialize, evaluate } from "./pe.js";
+import { specialize, evaluate, jsmix2 } from "./pe.js";
 import { P1_EXAMPLES } from "./examples.js";
+import { P3_INTERPRETERS, jsmix2Src } from "./p3.js";
 import { intSrc, jsmixSrc, parseSrc, parseProgram, projectionSource, opcodesOf, PROGRAM_EXAMPLES } from "./p2.js";
 
 const $ = (id) => document.getElementById(id);
@@ -14,7 +15,7 @@ const P2_BUDGET = 12_000_000;
 const dark = window.matchMedia("(prefers-color-scheme: dark)");
 const editors = [];
 
-function makeEditor(parent, doc, { readOnly = false, onChange = null } = {}) {
+function makeEditor(parent, doc, { readOnly = false, onChange = null, wrap = true } = {}) {
   const theme = new Compartment();
   const extensions = [
     basicSetup,
@@ -22,7 +23,8 @@ function makeEditor(parent, doc, { readOnly = false, onChange = null } = {}) {
     theme.of(dark.matches ? oneDark : []),
   ];
   // Read-only views wrap: the derived compiler has a very long declaration line.
-  if (readOnly) extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.lineWrapping);
+  if (readOnly) extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false));
+  if (readOnly && wrap) extensions.push(EditorView.lineWrapping);
   if (onChange) {
     extensions.push(EditorView.updateListener.of((u) => { if (u.docChanged) onChange(u.state.doc.toString()); }));
   }
@@ -62,12 +64,13 @@ function el(tag, attrs = {}, ...kids) {
 const visited = new Set();
 function showTab() {
   const name = (location.hash || "#p1").slice(1);
-  const tab = ["p1", "p2", "about"].includes(name) ? name : "p1";
+  const tab = ["p1", "p2", "p3", "about"].includes(name) ? name : "p1";
   for (const s of document.querySelectorAll(".tab")) s.hidden = s.id !== `tab-${tab}`;
   for (const a of document.querySelectorAll(".projections a")) a.setAttribute("aria-current", String(a.dataset.tab === tab ? "page" : "false"));
   if (!visited.has(tab)) {
     visited.add(tab);
     if (tab === "p2") derive();
+    if (tab === "p3") startP3();
   }
   for (const { view } of editors) view.requestMeasure();
 }
@@ -327,6 +330,143 @@ $("p2-derive").addEventListener("click", derive);
 $("p2-run").addEventListener("click", runP2);
 $("p2-verify").addEventListener("click", verify);
 for (const id of ["p2-prog", "p2-x"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") runP2(); });
+
+// ───────────── third projection ─────────────
+
+const p3State = { compilerSrc: null, intIndex: 0 };
+makeEditor($("p3-jsmix2"), jsmix2Src, { readOnly: true });
+const p3Cogen = makeEditor($("p3-cogen"), "", { readOnly: true, wrap: false });
+const p3Int = makeEditor($("p3-int"), P3_INTERPRETERS[0].src, { onChange: () => p3Stale() });
+const p3Compiler = makeEditor($("p3-compiler"), "", { readOnly: true });
+const p3Target = makeEditor($("p3-target"), "", { readOnly: true });
+
+// Re-indent jsmix2's output for display (it emits one statement per line with
+// no indentation). Depth follows braces outside string literals. Display only:
+// every identity check compares the raw output.
+function reindent(src) {
+  let depth = 0;
+  const out = [];
+  for (const raw of src.split("\n")) {
+    const line = raw.trim();
+    let opens = 0, closes = 0, leading = 0, inStr = null;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (inStr) {
+        if (c === "\\") i++;
+        else if (c === inStr) inStr = null;
+      } else if (c === '"' || c === "'") inStr = c;
+      else if (c === "{") opens++;
+      else if (c === "}") { if (opens > 0) opens--; else closes++; }
+    }
+    for (const c of line) { if (c === "}") leading++; else break; }
+    const d = Math.max(0, depth - Math.min(leading, closes));
+    out.push(line === "" ? "" : "  ".repeat(d) + line);
+    depth = Math.max(0, depth + opens - closes);
+  }
+  return out.join("\n");
+}
+
+function show(id, view, text) {
+  setDoc(view, reindent(text));
+  $(id).classList.add("shown");
+  view.requestMeasure();
+}
+
+function p3Stale() {
+  if (!p3State.compilerSrc) return;
+  const s = $("p3-compiler-status");
+  s.className = "status inline warn";
+  s.textContent = "The interpreter changed. Make the compiler again.";
+}
+
+async function p3MakeCogen() {
+  const s = $("p3-cogen-status");
+  s.className = "status inline busy";
+  s.textContent = "running mix(mix, mix)…";
+  try {
+    const r = await jsmix2("cogen");
+    show("p3-cogen", p3Cogen, r.src);
+    s.className = "status inline";
+    s.replaceChildren(el("span", { class: "verdict good" }, "✓ cogen"),
+      stat(r.functions, "functions"), stat(fmtNum(r.src.length / 1024), "KB"), stat(fmtNum(r.ms), "ms"));
+    return true;
+  } catch (err) {
+    s.className = "status inline error";
+    s.textContent = err.message;
+    return false;
+  }
+}
+
+async function p3MakeCompiler() {
+  const s = $("p3-compiler-status");
+  s.className = "status inline busy";
+  s.textContent = "running cogen(interpreter)…";
+  try {
+    const r = await jsmix2("compiler", { intSrc: p3Int.state.doc.toString() });
+    p3State.compilerSrc = r.src;
+    show("p3-compiler", p3Compiler, r.src);
+    s.className = "status inline";
+    s.replaceChildren(
+      el("span", { class: `verdict ${r.identical ? "good" : "bad"}` }, r.identical ? "✓ identical to mix(mix, interpreter)" : "✗ differs from mix(mix, interpreter)"),
+      stat(r.functions, "functions"), stat(fmtNum(r.src.length / 1024), "KB"), stat(r.ms < 10 ? r.ms.toFixed(1) : fmtNum(r.ms), "ms"),
+      el("span", { class: "muted" }, "entry: " + r.entry));
+    return true;
+  } catch (err) {
+    p3State.compilerSrc = null;
+    s.className = "status inline error";
+    s.textContent = err.message;
+    return false;
+  }
+}
+
+async function p3Run() {
+  const out = $("p3-out");
+  if (!p3State.compilerSrc) { out.replaceChildren(el("p", { class: "status error" }, "Make the compiler first.")); return; }
+  let prog;
+  try { prog = JSON.stringify(JSON.parse($("p3-prog").value)); }
+  catch { out.replaceChildren(el("p", { class: "status error" }, "The program must be JSON.")); return; }
+  const x = inputLiteral($("p3-x").value);
+  try {
+    const r = await jsmix2("target", { intSrc: p3Int.state.doc.toString(), compilerSrc: p3State.compilerSrc, prog, x }, 10000);
+    show("p3-target", p3Target, r.src);
+    const okRun = r.target === r.interp;
+    out.replaceChildren(
+      row("run target", el("code", {}, r.target), el("span", { class: "muted" }, " vs interpreter "), el("code", {}, r.interp),
+        el("span", { class: `verdict ${okRun ? "good" : "bad"}` }, okRun ? "✓ same" : "✗ differ")),
+      row("first projection", el("span", { class: "muted" }, "mix(interpreter, program) run directly gives "),
+        el("span", { class: `verdict ${r.identical ? "good" : "bad"}` }, r.identical ? "✓ identical code" : "✗ different code")),
+    );
+  } catch (err) {
+    out.replaceChildren(el("p", { class: "status error" }, err.message));
+  }
+}
+
+function p3SelectInterpreter(i) {
+  p3State.intIndex = i;
+  for (const [j, b] of [...$("p3-ints").children].entries()) b.setAttribute("aria-pressed", String(j === i));
+  setDoc(p3Int, P3_INTERPRETERS[i].src);
+  $("p3-progs").replaceChildren(...P3_INTERPRETERS[i].progs.map((p) =>
+    el("button", { class: "chip", onclick: () => { $("p3-prog").value = p.prog; p3Run(); } }, p.title)));
+  $("p3-prog").value = P3_INTERPRETERS[i].progs[0].prog;
+}
+
+async function startP3() {
+  if (!(await p3MakeCogen())) return;
+  if (!(await p3MakeCompiler())) return;
+  await p3Run();
+}
+
+P3_INTERPRETERS.forEach((it, i) => {
+  $("p3-ints").append(el("button", { class: "chip", onclick: async () => {
+    p3SelectInterpreter(i);
+    if (await p3MakeCompiler()) await p3Run();
+  } }, it.title));
+});
+p3SelectInterpreter(0);
+$("p3-cogen-btn").addEventListener("click", p3MakeCogen);
+$("p3-compiler-btn").addEventListener("click", async () => { if (await p3MakeCompiler()) await p3Run(); });
+$("p3-run").addEventListener("click", p3Run);
+for (const id of ["p3-prog", "p3-x"]) $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") p3Run(); });
 
 // ───────────── boot ─────────────
 

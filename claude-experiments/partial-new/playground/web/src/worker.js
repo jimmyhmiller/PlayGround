@@ -2,6 +2,7 @@
 // main thread. The main thread kills and restarts this worker on a timeout or
 // after a Rust panic, since a panic leaves the wasm instance unusable.
 import init, { specialize } from "./pkg/partial_wasm.js";
+import { p3 } from "./jsmix2-runtime.js";
 
 let lastPanic = null;
 self.__pePanic = (msg) => { lastPanic = msg; };
@@ -35,6 +36,8 @@ self.onmessage = async (e) => {
       const out = { js: r.js, ir: r.ir, blocks: r.blocks, steps: r.steps, weight: r.weight, ms };
       r.free();
       self.postMessage({ id, ok: true, result: out });
+    } else if (kind === "p3") {
+      self.postMessage({ id, ok: true, result: p3(e.data.op, e.data.args) });
     } else if (kind === "eval") {
       // `body` is a function body that returns a value; `show` formats it.
       const value = Function(e.data.body)();

@@ -40,3 +40,4 @@ function call(msg, timeoutMs) {
 
 export const specialize = (src, budget = 0) => call({ kind: "specialize", src, budget }, 60000);
 export const evaluate = (body, { raw = false, timeoutMs = 3000 } = {}) => call({ kind: "eval", body, raw }, timeoutMs);
+export const jsmix2 = (op, args = {}, timeoutMs = 60000) => call({ kind: "p3", op, args }, timeoutMs);
