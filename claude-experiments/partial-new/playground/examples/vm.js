@@ -2,14 +2,7 @@
 // The bytecode is static and the input is dynamic. The VM loop runs a
 // dynamic number of times, but the program counter is static on every path,
 // so the dispatch folds away: the residual has no opcodes, no pc and no code
-// array, just a loop computing acc = n + (n - 1) + ... + 1.
-//
-// The residual is not minimal (9 blocks where about 3 would do):
-//  - the first iteration is peeled, because the loop is generalized only on
-//    the second visit to its head;
-//  - each loop test runs before the values are assigned, so the assignments
-//    are copied into both arms of the branch;
-//  - `0 + v0` stays, since the engine doesn't apply algebraic identities.
+// array, just the loop the bytecode describes: acc = n + (n - 1) + ... + 1.
 function run(code, input) {
   let n = input;
   let acc = 0;

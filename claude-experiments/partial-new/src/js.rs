@@ -1563,6 +1563,14 @@ const SPEC_WEIGHT_BUDGET: u64 = 300_000_000;
 pub struct Js {
     code: Vec<Instr>,
     leaders: Vec<bool>,
+    /// Per pc: the local slots LIVE on entry to that instruction (read on some
+    /// path before being overwritten), as a bitset; `None` = treat every slot as
+    /// live (functions with a `try`, whose `throw` edges the analysis doesn't
+    /// model). A dead slot's value can never be observed, so it is cleared at
+    /// block boundaries: otherwise a stale temporary from the previous loop
+    /// iteration (a VM's `ins`/`op`) makes otherwise-identical loop states
+    /// differ, which blocks memo-tying and moves generalization off the loop head.
+    live_in: Vec<Option<Vec<u64>>>,
     loop_head: Vec<bool>,
     loop_modified: Vec<Vec<usize>>,
     if_join: Vec<Option<(usize, Vec<usize>)>>,
@@ -1905,9 +1913,12 @@ impl Js {
             })
             .collect();
 
+        let live_in = compute_liveness(&code, &entries, &nslots, &has_try);
+
         Js {
             code,
             leaders,
+            live_in,
             loop_head,
             loop_modified,
             if_join,
@@ -2267,8 +2278,9 @@ fn rexpr_contains(e: &RExpr, pred: &dyn Fn(&RExpr) -> bool) -> bool {
         RExpr::Bin(_, a, b) => rexpr_contains(a, pred) || rexpr_contains(b, pred),
         RExpr::Index(a, b) => rexpr_contains(a, pred) || rexpr_contains(b, pred),
         RExpr::Get(o, _) => rexpr_contains(o, pred),
-        RExpr::Opaque(_, args) | RExpr::Call(_, args) | RExpr::New(_, args) => {
-            args.iter().any(|a| rexpr_contains(a, pred))
+        RExpr::Opaque(_, args) => args.iter().any(|a| rexpr_contains(a, pred)),
+        RExpr::Call(callee, args) | RExpr::New(callee, args) => {
+            rexpr_contains(callee, pred) || args.iter().any(|a| rexpr_contains(a, pred))
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(|c| rexpr_contains(c, pred)),
         RExpr::BoundMethod { func, recv } => rexpr_contains(func, pred) || rexpr_contains(recv, pred),
@@ -2411,6 +2423,66 @@ fn fold_opaque(op: &str, xs: &[Abs]) -> Option<Abs> {
         ("!=", [a, b]) => loose_eq_static(a, b).map(|e| Bool(!e)),
         _ => None,
     }
+}
+
+/// Backward liveness of local slots over each function's bytecode. Slots are
+/// read only by `Load` and written only by `Store` (captured-and-mutated
+/// variables live in heap cells, reached through a `Load` of the cell). A
+/// function containing a `try` gets `None` everywhere (all slots live), since a
+/// `throw` can transfer to its catch from any instruction in the protected
+/// region and that edge isn't modeled here.
+fn compute_liveness(
+    code: &[Instr],
+    entries: &[usize],
+    nslots: &[usize],
+    has_try: &[bool],
+) -> Vec<Option<Vec<u64>>> {
+    let mut live: Vec<Option<Vec<u64>>> = vec![None; code.len()];
+    for fid in 0..entries.len() {
+        if has_try[fid] {
+            continue;
+        }
+        let lo = entries[fid];
+        let hi = entries.get(fid + 1).copied().unwrap_or(code.len());
+        let words = nslots[fid].div_ceil(64).max(1);
+        for pc in lo..hi {
+            live[pc] = Some(vec![0u64; words]);
+        }
+        let set = |v: &mut Vec<u64>, slot: usize| v[slot / 64] |= 1u64 << (slot % 64);
+        let clear = |v: &mut Vec<u64>, slot: usize| v[slot / 64] &= !(1u64 << (slot % 64));
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for pc in (lo..hi).rev() {
+                let succs: [Option<usize>; 2] = match &code[pc] {
+                    Instr::Jmp(t) => [Some(*t), None],
+                    Instr::JmpIfFalsy(t) => [Some(*t), Some(pc + 1)],
+                    Instr::Ret | Instr::Throw => [None, None],
+                    _ => [Some(pc + 1), None],
+                };
+                let mut v = vec![0u64; words];
+                for succ in succs.into_iter().flatten() {
+                    if (lo..hi).contains(&succ) {
+                        if let Some(sv) = &live[succ] {
+                            for (w, x) in v.iter_mut().zip(sv) {
+                                *w |= *x;
+                            }
+                        }
+                    }
+                }
+                match &code[pc] {
+                    Instr::Load(slot) if *slot < nslots[fid] => set(&mut v, *slot),
+                    Instr::Store(slot) if *slot < nslots[fid] => clear(&mut v, *slot),
+                    _ => {}
+                }
+                if live[pc].as_ref() != Some(&v) {
+                    live[pc] = Some(v);
+                    changed = true;
+                }
+            }
+        }
+    }
+    live
 }
 
 fn compute_recursive(entries: &[usize], code: &[Instr], nfuncs: usize) -> Vec<bool> {
@@ -3189,7 +3261,10 @@ impl Client for Js {
                                 fstate.pending_joins.push((*end, mods.clone()));
                             }
                         }
-                        // Block boundary: reclaim heap garbage in each successor.
+                        // Block boundary: drop dead locals, then reclaim heap
+                        // garbage in each successor.
+                        self.clear_dead(&mut tstate);
+                        self.clear_dead(&mut fstate);
                         tstate.gc();
                         fstate.gc();
                         Step::Branch {
@@ -4806,6 +4881,7 @@ impl Js {
     fn jump_to(&self, target: usize, s: &State, out: &mut Vec<Op>) -> Step<Js> {
         let mut ns = s.clone();
         ns.top_mut().pc = target;
+        self.clear_dead(&mut ns);
         if self.loop_head[target] && self.dynamically_controlled(&ns) {
             // Materialize loop-modified primitive slots AND any heap-reference
             // slot (an array/object live across a dynamic loop must become a
@@ -4985,11 +5061,22 @@ impl Js {
         // may-throw expression (an un-committed `Dyn(a.b)` / `Dyn(f())` carried in
         // a slot), which CAN throw when emitted and so genuinely needs a runtime
         // `try`.
+        // A dead slot is never read again: drop its value instead of
+        // materializing it to a runtime variable.
+        let fi = ns.frames.len() - 1;
+        let (func, at) = (ns.frames[fi].func, ns.frames[fi].pc);
+        let mut live_slots: Vec<usize> = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            if self.is_live(func, at, slot) {
+                live_slots.push(slot);
+            } else {
+                ns.frames[fi].locals[slot] = Abs::Undef;
+            }
+        }
+        let slots: &[usize] = &live_slots;
         if !slots.is_empty() && self.materialize_may_throw(ns, slots) {
             self.forbid_residual_in_try(ns, "a may-throw value materializing");
         }
-        let fi = ns.frames.len() - 1;
-        let func = ns.frames[fi].func;
         let heap = ns.heap.clone();
         // The slots are updated *simultaneously* (loop-carried / join merge), so a
         // primitive RHS that reads another slot's stable var must see its OLD
@@ -5025,6 +5112,11 @@ impl Js {
                 ns.frames[fi].locals[slot] = Abs::Dyn(RExpr::Var(id));
             }
         }
+        // The new values are evaluated in slot order (unchanged). A value goes
+        // through a temp only when a LATER value in this batch reads the slot's
+        // stable var, which must still see the old value; otherwise it is
+        // assigned to the stable var directly.
+        let mut updates: Vec<(usize, usize, RExpr)> = Vec::new(); // (slot, stable_id, new value)
         for &slot in slots {
             let cur = ns.frames[fi].locals[slot].clone();
             if matches!(cur, Abs::Ref(_)) {
@@ -5032,11 +5124,22 @@ impl Js {
             }
             let id = self.stable_id(func, slot);
             if cur != Abs::Dyn(RExpr::Var(id)) {
-                let tmp = self.loop_tmp(func, slot);
-                out.push(Op::Assign { var: tmp, expr: cur.to_rexpr() });
-                copies.push((id, tmp));
+                updates.push((slot, id, cur.to_rexpr()));
             }
             ns.frames[fi].locals[slot] = Abs::Dyn(RExpr::Var(id));
+        }
+        for i in 0..updates.len() {
+            let (slot, id, expr) = updates[i].clone();
+            let read_later = updates[i + 1..]
+                .iter()
+                .any(|(_, _, e)| rexpr_contains(e, &|x| matches!(x, RExpr::Var(v) if *v == id)));
+            if read_later {
+                let tmp = self.loop_tmp(func, slot);
+                out.push(Op::Assign { var: tmp, expr });
+                copies.push((id, tmp));
+            } else {
+                out.push(Op::Assign { var: id, expr });
+            }
         }
         for (id, tmp) in copies {
             out.push(Op::Assign { var: id, expr: RExpr::Var(tmp) });
@@ -5202,6 +5305,30 @@ impl Js {
         }
         let slots: Vec<usize> = (0..s.frames[fi].locals.len()).collect();
         self.materialize(s, &slots, out);
+    }
+
+    /// Is `slot` of function `func` possibly read at or after `pc` (before being
+    /// overwritten)? Conservatively true when liveness wasn't computed.
+    fn is_live(&self, func: usize, pc: usize, slot: usize) -> bool {
+        if slot >= self.nslots[func] {
+            return true;
+        }
+        match self.live_in.get(pc).and_then(|l| l.as_ref()) {
+            Some(bits) => bits[slot / 64] & (1u64 << (slot % 64)) != 0,
+            None => true,
+        }
+    }
+
+    /// Reset every dead local (in every frame, at that frame's resume pc) to
+    /// `undefined`. Sound because a dead slot is overwritten before any read.
+    fn clear_dead(&self, s: &mut State) {
+        for f in s.frames.iter_mut() {
+            for slot in 0..f.locals.len() {
+                if !self.is_live(f.func, f.pc, slot) {
+                    f.locals[slot] = Abs::Undef;
+                }
+            }
+        }
     }
 
     fn stable_id(&self, func: usize, slot: usize) -> usize {

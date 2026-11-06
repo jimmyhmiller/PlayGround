@@ -11,7 +11,7 @@
 //! a table of facts. Two clients drive it: `bf` (finite key space, no
 //! generalization) and `imp` (a partially-static store that needs the whistle).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use crate::residual::{Block, BlockId, Program, Terminator};
@@ -93,6 +93,11 @@ struct Ctx<C: Client> {
     /// States already specialized, grouped by point, for the whistle.
     seen: HashMap<C::Point, Vec<C::State>>,
     work: Vec<(BlockId, C::State)>,
+    /// Blocks rewritten by upward generalization into `bridge; br general`. Their
+    /// original specialization is discarded: a pending work item for one is
+    /// skipped, and a block being processed when it is rewritten keeps the
+    /// rewrite rather than its own ops.
+    replaced: HashSet<BlockId>,
 }
 
 pub fn specialize<C: Client>(client: &C, init: C::State) -> Program<C::Op, C::Cond> {
@@ -101,11 +106,15 @@ pub fn specialize<C: Client>(client: &C, init: C::State) -> Program<C::Op, C::Co
         memo: HashMap::new(),
         seen: HashMap::new(),
         work: Vec::new(),
+        replaced: HashSet::new(),
     };
 
     let entry = create_or_get(client, init, &mut cx);
 
     while let Some((bid, state)) = cx.work.pop() {
+        if cx.replaced.contains(&bid) {
+            continue;
+        }
         let mut s = state;
         let mut ops: Vec<C::Op> = Vec::new();
         let mut at_entry = true;
@@ -128,6 +137,11 @@ pub fn specialize<C: Client>(client: &C, init: C::State) -> Program<C::Op, C::Co
             }
         };
 
+        if cx.replaced.contains(&bid) {
+            // This block was itself generalized upward while being specialized
+            // (a back-edge into it fired the whistle); keep the rewrite.
+            continue;
+        }
         cx.blocks[bid.0].ops = ops;
         cx.blocks[bid.0].term = term;
     }
@@ -186,12 +200,54 @@ fn resolve_jump<C: Client>(
                 let general = client.generalize(&seen_state, &target, ops);
                 // Generalization must make progress (a strictly more general
                 // key), otherwise we would loop forever resolving the same key.
-                if client.key(&general) == k {
+                let gk = client.key(&general);
+                if gk == k {
                     return create_or_get(client, target, cx);
                 }
+                generalize_upward(client, &seen_state, &target, &general, &gk, cx);
                 target = general;
             }
             None => return create_or_get(client, target, cx),
         }
     }
+}
+
+/// Upward generalization. The whistle fired because `target` re-enters the point
+/// of an earlier state `seen` and has to be generalized to `general`. Jumping to
+/// `general` from here alone would leave `seen`'s block as a peeled copy of the
+/// loop's first iteration. Instead, rewrite `seen`'s block into the bridge from
+/// `seen` to the same generalized state followed by a jump to it, so the residual
+/// loop starts at its first iteration.
+///
+/// Sound by the `generalize` contract: generalizing `seen` (comparing it against
+/// `target`) yields ops that bridge `seen`'s runtime state into the generalized
+/// state. The rewrite only happens when that state has exactly the key of
+/// `general`, i.e. both directions agree on one generalized state; otherwise
+/// `seen`'s block is left alone, which is what the engine did before.
+fn generalize_upward<C: Client>(
+    client: &C,
+    seen: &C::State,
+    target: &C::State,
+    general: &C::State,
+    general_key: &C::Key,
+    cx: &mut Ctx<C>,
+) {
+    let Some(&seen_bid) = cx.memo.get(&client.key(seen)) else { return };
+    if cx.replaced.contains(&seen_bid) {
+        return;
+    }
+    let mut bridge = Vec::new();
+    let up = client.generalize(target, seen, &mut bridge);
+    if client.key(&up) != *general_key {
+        return;
+    }
+    let g = create_or_get(client, general.clone(), cx);
+    if g == seen_bid {
+        return;
+    }
+    cx.blocks[seen_bid.0] = Block {
+        ops: bridge,
+        term: Terminator::Br(g),
+    };
+    cx.replaced.insert(seen_bid);
 }

@@ -1620,6 +1620,42 @@ mod tests {
     }
 
     #[test]
+    fn vm_loop_generalizes_once_at_its_head() {
+        // A bytecode VM whose loop count is dynamic. Three things used to bloat
+        // the residual (9 blocks): (1) the VM's `ins`/`op` temporaries, dead at the
+        // loop head but stale from the last iteration, kept the head states apart,
+        // so generalization happened after the `jz` branch, separately in each arm;
+        // (2) the first iteration was peeled; (3) every update went through a
+        // copy-through temporary. Now: dead locals are cleared, the first visit's
+        // block is generalized upward, and updates assign directly when no later
+        // update reads the old value.
+        let src = r#"
+            function run(code, input) {
+                let n = input; let acc = 0; let pc = 0;
+                while (pc < code.length) {
+                    const ins = code[pc];
+                    const op = ins[0];
+                    if (op === "jz") { if (n === 0) { pc = ins[1]; } else { pc = pc + 1; } }
+                    else if (op === "add") { acc = acc + n; pc = pc + 1; }
+                    else if (op === "dec") { n = n - 1; pc = pc + 1; }
+                    else if (op === "jmp") { pc = ins[1]; }
+                    else if (op === "ret") { return acc; }
+                    else { pc = code.length; }
+                }
+                return acc;
+            }
+            function main(n) {
+                return run([["jz", 4], ["add"], ["dec"], ["jmp", 0], ["ret"]], n);
+            }"#;
+        let js = to_js(src).unwrap();
+        assert_eq!(js.matches("=== 0").count(), 1, "one loop test, no peeled copy:\n{js}");
+        assert!(!js.contains("(0 + "), "the first iteration should not be peeled:\n{js}");
+        let (_, prog) = specialize(src).unwrap();
+        assert!(prog.blocks.len() <= 4, "expected at most 4 blocks, got {}:\n{js}", prog.blocks.len());
+        assert_node_equiv(src, &[0, 1, 2, 5, 10]);
+    }
+
+    #[test]
     fn if_without_else_inside_loop_terminates() {
         // An `if` with no `else` whose then-arm assigns a slot (`d`) differently
         // from the fall-through, INSIDE a dynamic loop. The else path enters the
