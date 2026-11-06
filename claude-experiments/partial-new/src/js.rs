@@ -1575,12 +1575,7 @@ const MAX_DEPTH: usize = 512;
 /// enough that short arithmetic still prints as one expression.
 const LET_WEIGHT: u64 = 32;
 
-/// A function inlined under dynamic control into more contexts than this is
-/// called as a shared residual function from then on (see `do_call`). Well
-/// above what interpreters specialized by the second projection reach (a
-/// 9-opcode interpreter's walk peaks at 92), low enough to bound a
-/// specializer-over-an-unknown-program, such as the third projection.
-const OUTLINE_AFTER: usize = 128;
+
 
 /// Upper bound on accumulated `State::weight` (residual-expression nodes summed
 /// over residual block entries) in one specialization. This is the
@@ -1722,9 +1717,10 @@ pub struct Js {
     /// BUDGET_DEBUG: block entries per (function, pc), to see where a runaway
     /// specialization spends its blocks.
     block_hist: std::cell::RefCell<HashMap<(usize, usize), usize>>,
-    /// Inlinings per function under dynamic control in this specialization
-    /// (see `OUTLINE_AFTER`).
-    inline_count: std::cell::RefCell<HashMap<usize, usize>>,
+    /// Inlining contexts (function, static skeleton of its arguments) in which
+    /// a dynamic branch was taken, in this specialization. A later call in the
+    /// same context shares a residual function (see `do_call`).
+    branched_contexts: std::cell::RefCell<std::collections::HashSet<(usize, Vec<Skel>)>>,
     /// Per heap address, how many DISTINCT `materialize` calls reconstructed it
     /// (a fresh `NewArray`/`NewObject` each). Filled during specialization. An
     /// address reconstructed by >= 2 materialize calls is realized as that many
@@ -2007,7 +2003,7 @@ impl Js {
             heap_field_ids: std::cell::RefCell::new(HashMap::new()),
             clobber_ids: std::cell::RefCell::new(HashMap::new()),
             block_hist: std::cell::RefCell::new(HashMap::new()),
-            inline_count: std::cell::RefCell::new(HashMap::new()),
+            branched_contexts: std::cell::RefCell::new(std::collections::HashSet::new()),
             dup_counts: std::cell::RefCell::new(HashMap::new()),
             escape_at_creation: std::cell::RefCell::new(std::collections::HashSet::new()),
             force_escape_all: std::cell::Cell::new(std::env::var_os("FORCE_ESCAPE_ALL").is_some()),
@@ -2252,7 +2248,7 @@ impl Js {
         self.spec_weight.set(0);
         self.creation_pc.borrow_mut().clear();
         self.dup_counts.borrow_mut().clear();
-        self.inline_count.borrow_mut().clear();
+        self.branched_contexts.borrow_mut().clear();
     }
 
     /// Fold a binary operator over abstract operands. Total: any combination it
@@ -2534,12 +2530,14 @@ fn js_exact_int(n: i64) -> bool {
 }
 
 /// The static skeleton of a value: what is known about it at specialization
-/// time, with dynamic parts as holes. Used to recognize a recursive call that
-/// repeats an active activation. Bounded (depth `SKEL_DEPTH`, the first
-/// `SKEL_WIDTH` elements of an array): past the bound it is `Any`, which
-/// matches everything, so a bound can only make a repetition more likely to be
-/// recognized (and residualizing is always sound).
-#[derive(Clone, Debug)]
+/// time, with dynamic parts as holes. Used to compare a call's arguments with
+/// those of an active activation (the progress test on recursive calls) and as
+/// the memo key of an inlining context (see `branched_contexts`). Below depth
+/// `SKEL_DEPTH`, or for an array longer than `SKEL_WIDTH`, an object is
+/// represented by its identity (`Ref`, its heap address) instead of its
+/// contents, which keeps skeletons small and is still exact: two skeletons are
+/// equal only for the same structure down to the same objects.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Skel {
     Dyn,
     Num,
@@ -2547,7 +2545,7 @@ enum Skel {
     Arr(usize, Vec<Skel>),
     Obj(Vec<(String, Skel)>),
     Clo(usize, Vec<Skel>),
-    Any,
+    Ref(usize),
 }
 
 const SKEL_DEPTH: usize = 4;
@@ -2557,20 +2555,18 @@ fn skel_of(heap: &Heap, v: &Abs, depth: usize) -> Skel {
     match v {
         Abs::Dyn(_) => Skel::Dyn,
         Abs::Num(_) => Skel::Num,
-        Abs::Ref(_) if depth >= SKEL_DEPTH => Skel::Any,
+        Abs::Ref(p) if depth >= SKEL_DEPTH => Skel::Ref(*p),
         Abs::Ref(p) => match heap.get(p) {
-            Some(HeapObj::Array(xs)) => Skel::Arr(
-                xs.len(),
-                xs.iter().take(SKEL_WIDTH).map(|x| skel_of(heap, x, depth + 1)).collect(),
-            ),
-            Some(HeapObj::Object(fs)) => Skel::Obj(
-                fs.iter().take(SKEL_WIDTH).map(|(k, x)| (k.clone(), skel_of(heap, x, depth + 1))).collect(),
-            ),
-            Some(HeapObj::Closure { fid, captured }) => Skel::Clo(
-                *fid,
-                captured.iter().take(SKEL_WIDTH).map(|x| skel_of(heap, x, depth + 1)).collect(),
-            ),
-            Some(HeapObj::Builtin { .. }) | None => Skel::Any,
+            Some(HeapObj::Array(xs)) if xs.len() <= SKEL_WIDTH => {
+                Skel::Arr(xs.len(), xs.iter().map(|x| skel_of(heap, x, depth + 1)).collect())
+            }
+            Some(HeapObj::Object(fs)) if fs.len() <= SKEL_WIDTH => {
+                Skel::Obj(fs.iter().map(|(k, x)| (k.clone(), skel_of(heap, x, depth + 1))).collect())
+            }
+            Some(HeapObj::Closure { fid, captured }) if captured.len() <= SKEL_WIDTH => {
+                Skel::Clo(*fid, captured.iter().map(|x| skel_of(heap, x, depth + 1)).collect())
+            }
+            _ => Skel::Ref(*p),
         },
         other => Skel::Prim(other.clone()),
     }
@@ -2584,7 +2580,8 @@ fn skeleton_of(heap: &Heap, args: &[Abs]) -> Vec<Skel> {
 /// (numbers match any number), and a dynamic part of `old` matches anything?
 fn skel_instance(old: &Skel, new: &Skel) -> bool {
     match (old, new) {
-        (Skel::Dyn, _) | (Skel::Any, _) | (_, Skel::Any) => true,
+        (Skel::Dyn, _) => true,
+        (Skel::Ref(a), Skel::Ref(b)) => a == b,
         (Skel::Num, Skel::Num) => true,
         (Skel::Prim(x), Skel::Prim(y)) => x == y,
         (Skel::Arr(n, xs), Skel::Arr(m, ys)) => n == m && skel_list_instance(xs, ys),
@@ -2607,7 +2604,7 @@ fn skel_list_instance(old: &[Skel], new: &[Skel]) -> bool {
 /// name) is not progress. Different argument counts count as progress (not the
 /// same kind of call).
 fn skel_progress(old: &[Skel], new: &[Skel]) -> bool {
-    let structured = |k: &Skel| matches!(k, Skel::Arr(..) | Skel::Obj(..) | Skel::Clo(..));
+    let structured = |k: &Skel| matches!(k, Skel::Arr(..) | Skel::Obj(..) | Skel::Clo(..) | Skel::Ref(_));
     old.len() != new.len()
         || old.iter().zip(new).any(|(o, n)| {
             structured(o) && structured(n) && !skel_instance(o, n) && !skel_instance(n, o)
@@ -3469,6 +3466,14 @@ impl Client for Js {
                             s.top_mut().ostack.pop().unwrap()
                         };
                         let r = c.to_rexpr();
+                        // Every inlined activation on the stack has now branched
+                        // dynamically: remember its context (see `do_call`).
+                        {
+                            let mut bc = self.branched_contexts.borrow_mut();
+                            for f in s.frames.iter().skip(1) {
+                                bc.insert((f.func, f.entry_skel.clone()));
+                            }
+                        }
                         let mut tstate = s.clone();
                         tstate.top_mut().pc = *t; // falsy branch
                         tstate.top_mut().dyn_ctl = true;
@@ -4527,21 +4532,20 @@ impl Js {
                         s.frames.iter().any(|f| f.func == fid && !skel_progress(&f.entry_skel, &now))
                     }));
         //
-        // Resource bound on breadth: a function inlined under dynamic control
-        // into more than OUTLINE_AFTER contexts is specialized once more as a
-        // shared residual function, and later calls (with some non-static
-        // argument) call it. Each inlining re-specializes the whole callee for
-        // that context; when contexts multiply (a specializer running over an
-        // unknown program inlines its small helpers into every one), that
-        // grows without bound. Sound like any residual call; it only gives up
-        // specializing those later calls.
+        // Shared specializations: a call under dynamic control whose context
+        // (function and static skeleton of its arguments) was already inlined
+        // once, where that inlining took a dynamic branch, becomes a call to a
+        // residual function instead of a second inlined copy. Re-inlining it
+        // would specialize the same callee for the same static information
+        // again and duplicate its residual control flow; when such contexts
+        // repeat across many paths (a specializer running over an unknown
+        // program calls its small helpers everywhere), that duplication is
+        // unbounded. A context whose inlining folded to straight-line code
+        // keeps being inlined: there is nothing to share.
         let dynamic_recursion = dynamic_recursion
-            || (s.top().dyn_ctl && !args.is_empty() && args.iter().any(|a| a.is_dynamic() || matches!(a, Abs::Ref(_))) && {
-                let mut m = self.inline_count.borrow_mut();
-                let c = m.entry(fid).or_insert(0);
-                *c += 1;
-                *c > OUTLINE_AFTER
-            });
+            || (s.top().dyn_ctl
+                && !args.is_empty()
+                && self.branched_contexts.borrow().contains(&(fid, skeleton_of(&s.heap, &args))));
         if dynamic_recursion && std::env::var_os("RESID_DEBUG").is_some() {
             eprintln!("[RESID] {} depth={}", self.names[fid], s.frames.len());
         }

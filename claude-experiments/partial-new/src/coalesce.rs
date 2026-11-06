@@ -346,6 +346,8 @@ pub fn coalesce_vars(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
         for op in &mut b.ops {
             rename_op(op, &map);
         }
+        // A copy between two variables that now share a name is a no-op.
+        b.ops.retain(|op| !matches!(op, Op::Assign { var, expr: RExpr::Var(w) } if var == w));
         if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &mut b.term {
             rename_rexpr(e, &map);
         }
