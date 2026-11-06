@@ -21,7 +21,8 @@ function makeEditor(parent, doc, { readOnly = false, onChange = null } = {}) {
     javascript(),
     theme.of(dark.matches ? oneDark : []),
   ];
-  if (readOnly) extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false));
+  // Read-only views wrap: the derived compiler has a very long declaration line.
+  if (readOnly) extensions.push(EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.lineWrapping);
   if (onChange) {
     extensions.push(EditorView.updateListener.of((u) => { if (u.docChanged) onChange(u.state.doc.toString()); }));
   }
@@ -63,7 +64,7 @@ function showTab() {
   const name = (location.hash || "#p1").slice(1);
   const tab = ["p1", "p2", "about"].includes(name) ? name : "p1";
   for (const s of document.querySelectorAll(".tab")) s.hidden = s.id !== `tab-${tab}`;
-  for (const a of document.querySelectorAll(".tabs a")) a.setAttribute("aria-selected", String(a.dataset.tab === tab));
+  for (const a of document.querySelectorAll(".projections a")) a.setAttribute("aria-current", String(a.dataset.tab === tab ? "page" : "false"));
   if (!visited.has(tab)) {
     visited.add(tab);
     if (tab === "p2") derive();

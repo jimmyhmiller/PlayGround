@@ -14,21 +14,32 @@
       <span class="logo">λ</span>
       <div>
         <h1>Futamura Playground</h1>
-        <p class="tag">A partial evaluator for JavaScript, written in Rust and running in your browser as wasm.</p>
+        <p class="tag">A partial evaluator for JavaScript, written in Rust and running in your browser as wasm. It takes a program and the part of its input that is already known, and produces a specialized program that only needs the rest.</p>
       </div>
     </div>
-    <nav class="tabs" role="tablist">
-      <a href="#p1" role="tab" data-tab="p1">First projection</a>
-      <a href="#p2" role="tab" data-tab="p2">Second projection</a>
-      <a href="#about" role="tab" data-tab="about">How it works</a>
-    </nav>
   </header>
+
+  <nav class="projections" aria-label="Sections">
+    <a href="#p1" data-tab="p1">
+      <span class="proj-kicker"><span class="proj-num">1</span>First projection</span>
+      <span class="proj-formula"><i>mix</i>(<span class="s">interpreter</span>, <span class="s">program</span>) = <span class="r">compiled program</span></span>
+      <span class="proj-desc">Specialize an interpreter to a fixed program and the interpreter disappears.</span>
+    </a>
+    <a href="#p2" data-tab="p2">
+      <span class="proj-kicker"><span class="proj-num">2</span>Second projection</span>
+      <span class="proj-formula"><i>mix</i>(<span class="s">mix</span>, <span class="s">interpreter</span>) = <span class="r">compiler</span></span>
+      <span class="proj-desc">Specialize the partial evaluator itself to an interpreter, and out comes a compiler.</span>
+    </a>
+    <a href="#about" data-tab="about" class="proj-about">
+      <span class="proj-kicker"><span class="proj-num">?</span>How it works</span>
+      <span class="proj-desc">The three projections, the engine, and its limits.</span>
+    </a>
+  </nav>
 
   <main>
     <!-- ───────────── First projection ───────────── -->
     <section id="tab-p1" class="tab" hidden>
       <div class="intro">
-        <p class="formula"><span class="fn">mix</span>(<span class="s">interpreter</span>, <span class="s">program</span>) = <span class="r">compiled program</span></p>
         <p>The partial evaluator runs <code>main(x)</code> with <code>x</code> unknown. Anything that doesn't depend on <code>x</code> is computed now. Anything that does is emitted as residual code. Specialize an interpreter on a fixed program and the interpreter disappears.</p>
       </div>
 
@@ -68,7 +79,6 @@
     <!-- ───────────── Second projection ───────────── -->
     <section id="tab-p2" class="tab" hidden>
       <div class="intro">
-        <p class="formula"><span class="fn">mix</span>(<span class="s">mix</span>, <span class="s">interpreter</span>) = <span class="r">compiler</span></p>
         <p>Here the thing being specialized is itself a partial evaluator: <code>jsmix</code>, written in the same JavaScript subset. The Rust evaluator specializes <code>jsmix</code> to the interpreter below, leaving the source program dynamic. What comes out reads a source program and emits compiled code for it: a compiler. Nobody wrote its code generator. <code>jsmix</code>'s only rule is that an operator with a dynamic operand is emitted as that same operator, so the <code>+</code>, <code>*</code> and <code>-</code> in the output come straight from the interpreter.</p>
       </div>
 
