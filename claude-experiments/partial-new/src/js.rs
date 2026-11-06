@@ -2078,7 +2078,8 @@ impl Js {
                 locals,
                 ostack: Vec::new(),
                 dyn_ctl: false,
-                entry_skel: Vec::new(),
+                // A residual function's parameters are all dynamic.
+                entry_skel: vec![Skel::Dyn; nparams],
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -2542,26 +2543,33 @@ fn skeleton_of(heap: &Heap, args: &[Abs]) -> Vec<Skel> {
     args.iter().map(|a| skel_of(heap, a, 0)).collect()
 }
 
-fn skel_match(a: &Skel, b: &Skel) -> bool {
-    match (a, b) {
-        (Skel::Any, _) | (_, Skel::Any) => true,
-        (Skel::Dyn, Skel::Dyn) => true,
-        // A number that differs between two activations is typically a
-        // counter carried along (a fresh-name counter), not the data driving
-        // the recursion: numbers match each other.
+/// Is `new` an instance of `old`: everything static in `old` recurs in `new`
+/// (numbers match any number), and a dynamic part of `old` matches anything?
+fn skel_instance(old: &Skel, new: &Skel) -> bool {
+    match (old, new) {
+        (Skel::Dyn, _) | (Skel::Any, _) | (_, Skel::Any) => true,
         (Skel::Num, Skel::Num) => true,
         (Skel::Prim(x), Skel::Prim(y)) => x == y,
-        (Skel::Arr(n, xs), Skel::Arr(m, ys)) => n == m && skel_list_match(xs, ys),
+        (Skel::Arr(n, xs), Skel::Arr(m, ys)) => n == m && skel_list_instance(xs, ys),
         (Skel::Obj(xs), Skel::Obj(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|(u, v)| u.0 == v.0 && skel_match(&u.1, &v.1))
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(u, v)| u.0 == v.0 && skel_instance(&u.1, &v.1))
         }
-        (Skel::Clo(f, xs), Skel::Clo(g, ys)) => f == g && skel_list_match(xs, ys),
+        (Skel::Clo(f, xs), Skel::Clo(g, ys)) => f == g && skel_list_instance(xs, ys),
         _ => false,
     }
 }
 
-fn skel_list_match(a: &[Skel], b: &[Skel]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| skel_match(x, y))
+fn skel_list_instance(old: &[Skel], new: &[Skel]) -> bool {
+    old.len() == new.len() && old.iter().zip(new).all(|(o, n)| skel_instance(o, n))
+}
+
+/// Does a recursive call with argument skeletons `new` make static progress
+/// over an activation entered with `old`: some argument moved to a different
+/// static value (neither skeleton an instance of the other)? Different
+/// argument counts count as progress (not the same kind of call).
+fn skel_progress(old: &[Skel], new: &[Skel]) -> bool {
+    old.len() != new.len()
+        || old.iter().zip(new).any(|(o, n)| !skel_instance(o, n) && !skel_instance(n, o))
 }
 
 /// Does any value in the state (frames' locals and operand stacks, heap
@@ -4449,20 +4457,26 @@ impl Js {
         // whose own recursive calls then call itself.
         //
         // Likewise a recursive call made under dynamic control (see
-        // `Frame::dyn_ctl`) that repeats an active activation of `fid`: the same
-        // static skeleton of arguments (static values equal, dynamic ones
-        // matching anything, numbers matching any number). Recursion driven by
-        // static data (a walk over a known AST) changes its static arguments at
-        // every level and keeps unfolding; recursion that repeats them is
-        // following runtime data. Its arguments escape to runtime values.
+        // `Frame::dyn_ctl`) that makes no static progress relative to some
+        // active activation of `fid`. Progress means some argument moved to a
+        // genuinely different static value (two static skeletons, neither an
+        // instance of the other: a walk into a subexpression, into another
+        // function's body). An argument that only stays the same, gains static
+        // information or loses it is no progress: unfolding would just repeat
+        // or generalize the earlier activation's work, and does not terminate
+        // when the recursion follows runtime data. Its arguments escape to
+        // runtime values.
         let dynamic_recursion = self.is_recursive[fid]
             && !args.is_empty()
             && (args.iter().all(|a| a.is_dynamic())
                 || (s.top().dyn_ctl
                     && {
                         let now = skeleton_of(&s.heap, &args);
-                        s.frames.iter().any(|f| f.func == fid && skel_list_match(&f.entry_skel, &now))
+                        s.frames.iter().any(|f| f.func == fid && !skel_progress(&f.entry_skel, &now))
                     }));
+        if dynamic_recursion && std::env::var_os("RESID_DEBUG").is_some() {
+            eprintln!("[RESID] {} depth={}", self.names[fid], s.frames.len());
+        }
         if self.has_try[fid] || dynamic_recursion {
             self.forbid_residual_in_try(s, "a call to a residual function");
             self.freeze_before_opaque_call(s, pc, out);
