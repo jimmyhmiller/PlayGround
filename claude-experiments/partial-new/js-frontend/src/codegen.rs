@@ -234,9 +234,25 @@ pub fn program_to_js(
             _ => String::new(),
         };
         let render_function = |head: &str, params: &[usize], len: usize, body: &Program<Op, Cond>, short_names: bool, strict: bool| {
-            render_function_with(head, params, len, body, short_names, strict, &guard)
+            render_function_with(head, params, len, body, short_names, strict, &guard, false)
         };
+        // A base class whose prototype the residual takes from it: a
+        // `class` (materialized both ways, a plain function whose prototype
+        // is made read-only as the class's is).
+        let class_value = matches!(rf.kind, FnKind::ClassCtor { derived: false }) && rf.as_class && !rf.as_function;
         let value = match rf.kind {
+            _ if class_value => {
+                let ctor = render_function_with("constructor", &params, len, &rf.body, short_names, rf.strict, "", true);
+                let body = ctor.trim_end().lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
+                if name.is_empty() {
+                    format!("var __rf{rfid} = (0, class {{\n{body}\n}});")
+                } else if binding_name_ok(name) && !globals.contains(name) {
+                    format!("var __rf{rfid} = class {name} {{\n{body}\n}};")
+                } else {
+                    let (key, access) = method_key(name);
+                    format!("var __rf{rfid} = {{{key}: class {{\n{body}\n}}}}{access};")
+                }
+            }
             // Arrows and methods are not constructors and have no
             // `prototype`: a method of a literal is the same kind of function,
             // and its key gives it any name.
@@ -263,7 +279,12 @@ pub fn program_to_js(
                 )
             }
         };
-        let value = match src.and_then(|src| crate::source_mode::value(rfid, name, src)) {
+        let value = if matches!(rf.kind, FnKind::ClassCtor { derived: false }) && rf.as_class && rf.as_function {
+            format!("{value}\nObject.defineProperty(__rf{rfid}, \"prototype\", {{ writable: false }});")
+        } else {
+            value
+        };
+        let value = match src.and_then(|src| crate::source_mode::value(rfid, name, src)).filter(|_| !matches!(rf.kind, FnKind::ClassCtor { .. })) {
             Some(v) if js_size(&v) < js_size(&value) => {
                 from_source_used.insert(rfid);
                 v
@@ -821,10 +842,12 @@ fn render_blocks(prog: &Program<Op, Cond>, ind: &str, in_try: bool) -> String {
 /// unless parameters are defaulted (such a function may not carry its own:
 /// the caller then creates it inside a strict function).
 fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Program<Op, Cond>, short_names: bool, strict: bool) -> String {
-    render_function_with(head, params, defaults_from, prog, short_names, strict, "")
+    render_function_with(head, params, defaults_from, prog, short_names, strict, "", false)
 }
 
-/// `render_function`, with `prologue` (a statement) first in the body.
+/// `render_function`, with `prologue` (a statement) first in the body;
+/// `implied_strict`: strict code without its directive (a class body).
+#[allow(clippy::too_many_arguments)]
 fn render_function_with(
     head: &str,
     params: &[usize],
@@ -833,6 +856,7 @@ fn render_function_with(
     short_names: bool,
     strict: bool,
     prologue: &str,
+    implied_strict: bool,
 ) -> String {
     let mut decls: BTreeSet<usize> = BTreeSet::new();
     collect_decls(prog, &mut decls);
@@ -850,7 +874,7 @@ fn render_function_with(
         .map(|(i, v)| if i >= defaults_from { format!("{} = void 0", var_js(*v)) } else { var_js(*v) })
         .collect();
     let _ = writeln!(s, "{head}({}) {{", param_list.join(", "));
-    if strict && defaults_from >= params.len() {
+    if strict && defaults_from >= params.len() && !implied_strict {
         let _ = writeln!(s, "  \"use strict\";");
     }
     if !prologue.is_empty() {

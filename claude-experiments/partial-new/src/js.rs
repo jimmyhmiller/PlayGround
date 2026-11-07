@@ -2770,6 +2770,12 @@ pub struct ResidualFn {
     /// Some value of it is a fresh function object (`RExpr::NewFn`): it has
     /// a factory of no captures.
     pub fresh_values: bool,
+    /// A base class's constructor without captures, materialized with its
+    /// own prototype as `C.prototype` (see `Js::class_own_prototype`): the
+    /// residual's value is a `class`. `as_function`: also materialized as a
+    /// plain function (its prototype defined).
+    pub as_class: bool,
+    pub as_function: bool,
 }
 
 impl Js {
@@ -3352,6 +3358,8 @@ impl Js {
             strict: self.fn_strict[fid],
             args_var: self.args_var(fid, rfid),
             fresh_values: false,
+            as_class: false,
+            as_function: false,
         });
 
         let ncap = self.ncaptured[fid];
@@ -3463,6 +3471,8 @@ impl Js {
             strict: self.fn_strict[fid],
             args_var: None,
             fresh_values: false,
+            as_class: false,
+            as_function: false,
         });
         let locals: Vec<Abs> = param_vars[..nslots].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
         let mut ostack: Vec<Abs> = param_vars[nslots..].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
@@ -11349,6 +11359,11 @@ impl Js {
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
                     self.exposed_fns.borrow_mut().insert(fid);
                 }
+                // (A base class materialized as a plain function here: see
+                // `ResidualFn::as_function`.)
+                if captured.is_empty() && matches!(self.fn_kinds[fid], FnKind::ClassCtor { derived: false }) {
+                    self.residual_fns.borrow_mut()[rfid].as_function = true;
+                }
                 let value = self.closure_value(rfid, addr, &o, caps);
                 out.push(Op::Assign { var: dst, expr: value });
                 let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
@@ -11487,6 +11502,30 @@ impl Js {
         }
     }
 
+    /// The prototype of the class constructor at `addr` when it is still the
+    /// one its class definition made: `C.prototype` non-writable, an
+    /// ordinary object whose first own property is `constructor`, `C`,
+    /// writable and configurable, inheriting from `Object.prototype`.
+    fn class_own_prototype(&self, addr: usize, heap: &Heap) -> Option<usize> {
+        let HeapObj::Closure { props, .. } = &heap[&addr] else { return None };
+        let pr = props.iter().find(|p| p.key == "prototype")?;
+        let PVal::Data(Abs::Ref(p)) = &pr.val else { return None };
+        if pr.attrs != 0 {
+            return None;
+        }
+        match &heap[p] {
+            HeapObj::Object { props, proto, class: ObjClass::Ordinary }
+                if *proto == INTRINSIC_PROTO
+                    && props.first().is_some_and(|c| {
+                        c.key == "constructor" && c.val == PVal::Data(Abs::Ref(addr)) && c.attrs == WRITABLE | CONFIGURABLE
+                    }) =>
+            {
+                Some(*p)
+            }
+            _ => None,
+        }
+    }
+
     /// Emit the shell (into `shells`) and fill ops (into `fills`) for the heap
     /// object at `addr`, bound to residual variable `dst`.
     fn mat_obj(
@@ -11611,6 +11650,34 @@ impl Js {
                 // then use the function (a cell holding its own closure).
                 let value = self.closure_value(rfid, addr, &o, caps);
                 shells.push(Op::Assign { var: dst, expr: value });
+                // A base class with its own prototype not built yet: the
+                // residual's class makes that prototype (`C.prototype`, with
+                // its `constructor`); the rest of both is filled in.
+                if captured.is_empty() && matches!(self.fn_kinds[fid], FnKind::ClassCtor { derived: false }) {
+                    // (Not a fresh copy: that is a plain function's factory.)
+                    let shared = !matches!(&shells.last(), Some(Op::Assign { expr: RExpr::NewFn { .. }, .. }));
+                    let own = self.class_own_prototype(addr, heap).filter(|p| shared && !seen.contains_key(p));
+                    {
+                        let mut rfs = self.residual_fns.borrow_mut();
+                        if own.is_some() { rfs[rfid].as_class = true } else { rfs[rfid].as_function = true }
+                    }
+                    if let Some(p) = own {
+                        let pvar = Js::escape_var(p);
+                        seen.insert(p, pvar);
+                        shells.push(Op::Eval { dst: pvar, expr: RExpr::Get(Box::new(RExpr::Var(dst)), "prototype".into()) });
+                        for (obj_addr, var, skip_key) in [(addr, dst, "prototype"), (p, pvar, "constructor")] {
+                            let mut o2 = heap[&obj_addr].clone();
+                            if let HeapObj::Object { props, .. } | HeapObj::Closure { props, .. } = &mut o2 {
+                                props.retain(|pr| pr.key != skip_key);
+                            }
+                            let kids: Vec<RExpr> = o2.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                            let mut ops = Vec::new();
+                            self.emit_props(var, obj_addr, &o2, &kids, heap, &mut ops);
+                            fills.extend(ops);
+                        }
+                        return;
+                    }
+                }
                 let kids: Vec<RExpr> =
                     o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
                 let mut ops = Vec::new();
