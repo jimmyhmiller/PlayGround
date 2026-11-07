@@ -572,6 +572,30 @@ impl Prop {
     }
 }
 
+/// An array's elements (it dereferences to them) and named own properties.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+struct ArrayObj {
+    elems: Vec<Abs>,
+    props: Vec<Prop>,
+}
+
+impl std::ops::Deref for ArrayObj {
+    type Target = Vec<Abs>;
+    fn deref(&self) -> &Vec<Abs> {
+        &self.elems
+    }
+}
+impl std::ops::DerefMut for ArrayObj {
+    fn deref_mut(&mut self) -> &mut Vec<Abs> {
+        &mut self.elems
+    }
+}
+impl From<Vec<Abs>> for ArrayObj {
+    fn from(elems: Vec<Abs>) -> Self {
+        ArrayObj { elems, props: Vec::new() }
+    }
+}
+
 /// The default prototype of an object, meaning the realm's intrinsic one:
 /// `%Object.prototype%` for an ordinary object, `%Function.prototype%` for a
 /// function. This model treats the intrinsics as unmodified, which is what
@@ -583,8 +607,9 @@ const INTRINSIC_PROTO: Abs = Abs::Undef;
 enum HeapObj {
     /// An ordinary object: own properties and `[[Prototype]]`.
     Object { props: Vec<Prop>, proto: Abs },
-    /// An array (prototype `%Array.prototype%`, no other own properties).
-    Array(Vec<Abs>),
+    /// An array (prototype `%Array.prototype%`): its elements, and any named
+    /// own properties (a match result's `index`/`input`/`groups`, `arr.k = v`).
+    Array(ArrayObj),
     /// A function object: the code (`fid`) with its captured values, plus its
     /// own properties (`prototype` once materialized, anything assigned) and
     /// `[[Prototype]]` (a superclass for `class B extends A`).
@@ -643,7 +668,11 @@ impl HeapObj {
                 props(ps, &mut out);
                 out.push(proto);
             }
-            HeapObj::Array(xs) | HeapObj::Builtin { data: xs, .. } => out.extend(xs.iter()),
+            HeapObj::Array(a) => {
+                out.extend(a.elems.iter());
+                props(&a.props, &mut out);
+            }
+            HeapObj::Builtin { data: xs, .. } => out.extend(xs.iter()),
             HeapObj::Closure { captured, props: ps, proto, .. } => {
                 out.extend(captured.iter());
                 props(ps, &mut out);
@@ -676,7 +705,11 @@ impl HeapObj {
                 props(ps, &mut out);
                 out.push(proto);
             }
-            HeapObj::Array(xs) | HeapObj::Builtin { data: xs, .. } => out.extend(xs.iter_mut()),
+            HeapObj::Array(a) => {
+                out.extend(a.elems.iter_mut());
+                props(&mut a.props, &mut out);
+            }
+            HeapObj::Builtin { data: xs, .. } => out.extend(xs.iter_mut()),
             HeapObj::Closure { captured, props: ps, proto, .. } => {
                 out.extend(captured.iter_mut());
                 props(ps, &mut out);
@@ -706,6 +739,7 @@ impl HeapObj {
     fn props(&self) -> Option<&Vec<Prop>> {
         match self {
             HeapObj::Object { props, .. } | HeapObj::Closure { props, .. } => Some(props),
+            HeapObj::Array(a) => Some(&a.props),
             _ => None,
         }
     }
@@ -4134,7 +4168,7 @@ impl Client for Js {
                 let base = s.top().ostack.len() - *n;
                 let vals: Vec<Abs> = s.top_mut().ostack.split_off(base);
                 let vals = self.emit_maythrow_elems(s, pc, vals, out);
-                let addr = s.alloc(HeapObj::Array(vals));
+                let addr = s.alloc(HeapObj::Array(ArrayObj::from(vals)));
                 self.creation_pc.borrow_mut().insert(addr, pc);
                 if self.force_escape_all.get() || self.escape_at_creation.borrow().contains(&pc) {
                     let r = self.escape(s, addr, &mut std::collections::HashSet::new(), out);
@@ -4850,7 +4884,7 @@ impl Client for Js {
                 match &arr {
                     Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Array(_)) => {
                         let HeapObj::Array(args) = s.heap[a].clone() else { unreachable!() };
-                        self.super_call(s, parent, args, pc, out)
+                        self.super_call(s, parent, args.elems, pc, out)
                     }
                     _ => {
                         let mut escaped = std::collections::HashSet::new();
@@ -5434,7 +5468,9 @@ impl Js {
                 continue;
             }
             let pairs: Vec<(&Abs, &Abs)> = match (s, c) {
-                (HeapObj::Array(a), HeapObj::Array(b)) if a.len() == b.len() => a.iter().zip(b).collect(),
+                (HeapObj::Array(a), HeapObj::Array(b)) if a.len() == b.len() && a.props == b.props => {
+                    a.iter().zip(b.iter()).collect()
+                }
                 (HeapObj::Object { .. }, HeapObj::Object { .. }) if obj_cell_labels(s) == obj_cell_labels(c) => {
                     s.children().into_iter().zip(c.children()).collect()
                 }
@@ -5487,6 +5523,7 @@ impl Js {
             // The residual function object itself: nothing known to add.
             HeapObj::Closure { known: false, .. } => return,
             HeapObj::Object { props, .. } => (props, &kids[kids.len() - 1], 0),
+            HeapObj::Array(a) => (&a.props, &RExpr::Undef, a.elems.len()),
             HeapObj::Closure { captured, props, .. } => (props, &kids[kids.len() - 1], captured.len()),
             _ => return,
         };
@@ -5496,6 +5533,7 @@ impl Js {
         // of whatever the runtime chain holds while this is being built.
         let proto = match obj {
             HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto,
+            HeapObj::Array(_) => &INTRINSIC_PROTO,
             _ => unreachable!(),
         };
         let chain_clear = |key: &str| -> bool {
@@ -5900,7 +5938,7 @@ impl Js {
             // plain array of numbers so element/length reads work as usual).
             "Uint8Array" => {
                 let bytes = self.uint8_init(args.first(), s)?;
-                let addr = s.alloc(HeapObj::Array(bytes));
+                let addr = s.alloc(HeapObj::Array(ArrayObj::from(bytes)));
                 Some(Abs::Ref(addr))
             }
             // `new Map(entries)` / `new Set(values)` from nothing or a static
@@ -5909,7 +5947,7 @@ impl Js {
                 let items: Vec<Abs> = match args.first() {
                     None | Some(Abs::Undef) | Some(Abs::Null) => vec![],
                     Some(Abs::Ref(a)) => match &s.heap[a] {
-                        HeapObj::Array(xs) => xs.clone(),
+                        HeapObj::Array(xs) => xs.elems.clone(),
                         _ => return None,
                     },
                     _ => return None,
@@ -5957,7 +5995,7 @@ impl Js {
             Some(Abs::Ref(addr)) => match &s.heap[addr] {
                 HeapObj::Array(elems) => {
                     let mut out = Vec::with_capacity(elems.len());
-                    for e in elems {
+                    for e in elems.iter() {
                         match e {
                             Abs::Num(n) => out.push(Abs::Num(JsNum::int((n.to_uint32() & 0xff) as i64))),
                             _ => return None, // a non-static element: can't fold
@@ -6270,7 +6308,7 @@ impl Js {
             }
         };
         let elems: Vec<Abs> = parts.into_iter().take(limit).map(Abs::Str).collect();
-        let addr = s.alloc(HeapObj::Array(elems));
+        let addr = s.alloc(HeapObj::Array(ArrayObj::from(elems)));
         Some(Abs::Ref(addr))
     }
 
@@ -6281,7 +6319,7 @@ impl Js {
             Some(Abs::Ref(addr)) => match &s.heap[addr] {
                 HeapObj::Array(elems) => {
                     let mut out = Vec::with_capacity(elems.len());
-                    for e in elems {
+                    for e in elems.iter() {
                         match e {
                             Abs::Num(n) => out.push((n.to_uint32() & 0xff) as u8),
                             _ => return None,
@@ -6470,7 +6508,7 @@ impl Js {
                                     "apply" => match args.get(1) {
                                         None | Some(Abs::Undef) | Some(Abs::Null) => Some(vec![]),
                                         Some(Abs::Ref(a)) => match &s.heap[a] {
-                                            HeapObj::Array(xs) => Some(xs.clone()),
+                                            HeapObj::Array(xs) => Some(xs.elems.clone()),
                                             _ => None,
                                         },
                                         _ => None,
@@ -6499,7 +6537,7 @@ impl Js {
                                 "apply" => match args.get(1) {
                                     None | Some(Abs::Undef) | Some(Abs::Null) => Some(vec![]),
                                     Some(Abs::Ref(a)) => match &s.heap[a] {
-                                        HeapObj::Array(xs) => Some(xs.clone()),
+                                        HeapObj::Array(xs) => Some(xs.elems.clone()),
                                         _ => None,
                                     },
                                     _ => None,
@@ -6583,7 +6621,7 @@ impl Js {
                 let arr_of = |s: &State, v: Option<&Abs>| -> Option<Vec<Abs>> {
                     match v? {
                         Abs::Ref(a) => match &s.heap[a] {
-                            HeapObj::Array(xs) => Some(xs.clone()),
+                            HeapObj::Array(xs) => Some(xs.elems.clone()),
                             _ => None,
                         },
                         _ => None,
@@ -6626,7 +6664,7 @@ impl Js {
             }
             if g == "__pe_forInKeys" {
                 if let Some(keys) = self.for_in_keys(s, args.first().unwrap_or(&Abs::Undef)) {
-                    let a = s.alloc(HeapObj::Array(keys.into_iter().map(Abs::Str).collect()));
+                    let a = s.alloc(HeapObj::Array(ArrayObj::from(keys.into_iter().map(Abs::Str).collect::<Vec<_>>())));
                     self.creation_pc.borrow_mut().insert(a, pc);
                     s.top_mut().pc += 1;
                     self.finish_call(s, Abs::Ref(a), Abs::Undef, ret, pc, out);
@@ -6880,7 +6918,7 @@ impl Js {
         // (an array-like the body reads via `.length` / `[i]`) before the args
         // are moved into the param slots.
         if let Some(aslot) = self.arguments_slot[fid] {
-            let addr = s.alloc(HeapObj::Array(args.clone()));
+            let addr = s.alloc(HeapObj::Array(ArrayObj::from(args.clone())));
             if aslot < locals.len() {
                 locals[aslot] = Abs::Ref(addr);
             }
@@ -7018,7 +7056,7 @@ impl Js {
     fn try_builtin_on_heap(&self, s: &mut State, g: &str, method: &str, args: &[Abs], pc: usize) -> Option<Abs> {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Abs::Undef);
         let new_array = |s: &mut State, elems: Vec<Abs>| -> Abs {
-            let a = s.alloc(HeapObj::Array(elems));
+            let a = s.alloc(HeapObj::Array(ArrayObj::from(elems)));
             self.creation_pc.borrow_mut().insert(a, pc);
             Abs::Ref(a)
         };
@@ -7202,6 +7240,7 @@ impl Js {
     /// prelude (`prelude.js`).
     fn try_array_native(&self, s: &mut State, m: &str, recv: usize, args: &[Abs], pc: usize) -> Option<Abs> {
         let HeapObj::Array(xs) = s.heap[&recv].clone() else { return None };
+        let xs = xs.elems;
         let len = xs.len() as f64;
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Abs::Undef);
         // `ToIntegerOrInfinity` of a static argument, relative to `len`.
@@ -7213,7 +7252,7 @@ impl Js {
             Some(if n < 0.0 { (len + n).max(0.0) } else { n.min(len) })
         };
         let new_array = |s: &mut State, elems: Vec<Abs>| -> Abs {
-            let a = s.alloc(HeapObj::Array(elems));
+            let a = s.alloc(HeapObj::Array(ArrayObj::from(elems)));
             self.creation_pc.borrow_mut().insert(a, pc);
             Abs::Ref(a)
         };
@@ -7310,7 +7349,9 @@ impl Js {
             "reverse" => {
                 let mut ys = xs.clone();
                 ys.reverse();
-                *s.heap.get_mut(&recv).unwrap() = HeapObj::Array(ys);
+                if let Some(HeapObj::Array(a)) = s.heap.get_mut(&recv) {
+                    a.elems = ys;
+                }
                 Some(Abs::Ref(recv))
             }
             "toReversed" => {
@@ -7325,7 +7366,9 @@ impl Js {
                 for y in ys.iter_mut().take(fin).skip(k) {
                     *y = arg(0);
                 }
-                *s.heap.get_mut(&recv).unwrap() = HeapObj::Array(ys);
+                if let Some(HeapObj::Array(a)) = s.heap.get_mut(&recv) {
+                    a.elems = ys;
+                }
                 Some(Abs::Ref(recv))
             }
             "flat" => {
@@ -7354,14 +7397,16 @@ impl Js {
                 let mut ys = xs.clone();
                 ys.extend(args.iter().cloned());
                 let n = ys.len();
-                *s.heap.get_mut(&recv).unwrap() = HeapObj::Array(ys);
+                if let Some(HeapObj::Array(a)) = s.heap.get_mut(&recv) {
+                    a.elems = ys;
+                }
                 Some(Abs::Num(JsNum::int(n as i64)))
             }
             // Without a comparator, elements compare as strings (`undefined`
             // last); a stable sort.
             "sort" | "toSorted" if arg(0) == Abs::Undef => {
                 let mut keyed: Vec<(Option<String>, Abs)> = Vec::new();
-                for x in &xs {
+                for x in xs.iter() {
                     let k = match x {
                         Abs::Undef => None,
                         x => Some(self.to_string_static(s, x)?),
@@ -7376,7 +7421,9 @@ impl Js {
                 });
                 let ys: Vec<Abs> = keyed.into_iter().map(|(_, v)| v).collect();
                 if m == "sort" {
-                    *s.heap.get_mut(&recv).unwrap() = HeapObj::Array(ys);
+                    if let Some(HeapObj::Array(a)) = s.heap.get_mut(&recv) {
+                    a.elems = ys;
+                }
                     Some(Abs::Ref(recv))
                 } else {
                     Some(new_array(s, ys))
@@ -7924,7 +7971,7 @@ impl Js {
                         "keys" => k,
                         "values" => v,
                         _ => {
-                            let pair = s.alloc(HeapObj::Array(vec![k, v]));
+                            let pair = s.alloc(HeapObj::Array(ArrayObj::from(vec![k, v])));
                             self.creation_pc.borrow_mut().insert(pair, pc);
                             Abs::Ref(pair)
                         }
@@ -8292,13 +8339,19 @@ impl Js {
                 let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
                 self.emit_props(dst, addr, &o, &kids, heap, out);
             }
-            HeapObj::Array(elems) => {
-                let re: Vec<RExpr> = elems
-                    .clone()
-                    .into_iter()
-                    .map(|e| self.mat_inline(&e, heap, out, seen))
+            HeapObj::Array(arr) => {
+                let arr = arr.clone();
+                let re: Vec<RExpr> = arr
+                    .elems
+                    .iter()
+                    .map(|e| self.mat_inline(e, heap, out, seen))
                     .collect();
                 out.push(Op::NewArray { dst, elems: re });
+                if !arr.props.is_empty() {
+                    let o = HeapObj::Array(arr);
+                    let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
+                    self.emit_props(dst, addr, &o, &kids, heap, out);
+                }
             }
             o @ HeapObj::Closure { fid, captured, .. } => {
                 let (o, fid, captured) = (o.clone(), *fid, captured.clone());
@@ -8431,9 +8484,18 @@ impl Js {
                 self.emit_props(dst, addr, &o, &kids, heap, &mut ops);
                 fills.extend(ops);
             }
-            HeapObj::Array(elems) => {
+            HeapObj::Array(arr) => {
+                let arr = arr.clone();
                 shells.push(Op::NewArray { dst, elems: vec![] });
-                for (i, e) in elems.clone().into_iter().enumerate() {
+                if !arr.props.is_empty() {
+                    let o = HeapObj::Array(arr.clone());
+                    let kids: Vec<RExpr> =
+                        o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                    let mut ops = Vec::new();
+                    self.emit_props(dst, addr, &o, &kids, heap, &mut ops);
+                    fills.extend(ops);
+                }
+                for (i, e) in arr.elems.clone().into_iter().enumerate() {
                     let rv = self.mat_value(&e, heap, shells, fills, seen);
                     fills.push(Op::SetIndex {
                         arr: RExpr::Var(dst),
