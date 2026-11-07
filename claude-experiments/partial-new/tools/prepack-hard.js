@@ -320,12 +320,15 @@ for (const file of files) {
   const wrapped = reduced + '\nfunction __pe_entry() {}\n';
   const wfile = path.join(tmp, rel.replace(/[\/]/g, '__'));
   fs.writeFileSync(wfile, wrapped);
+  // (Wall time of the specializer process, startup included.)
+  const t0 = process.hrtime.bigint();
   const r = spawnSync(bin, ['--js', '--entry', '__pe_entry', wfile], { encoding: 'utf8', timeout: 60000 });
+  const ms = Number(process.hrtime.bigint() - t0) / 1e6;
   if (r.status !== 0) {
     const err = ((r.stderr || '') + (r.error ? String(r.error) : '')).trim().split('\n').filter((l) => l && !l.startsWith('note:'));
     const last = err[err.length - 1] || 'exit ' + r.status;
     const panicked = /panicked/.test(r.stderr || '') || r.signal || r.error;
-    results.push({ test: rel, status: panicked ? 'CRASH' : 'UNSUPPORTED', detail: last.slice(0, 200) });
+    results.push({ test: rel, status: panicked ? 'CRASH' : 'UNSUPPORTED', detail: last.slice(0, 200), ms });
     continue;
   }
   const residual = r.stdout.replace(/^--- residual as JavaScript.*\n/, '');
@@ -358,7 +361,7 @@ for (const file of files) {
       detail = `ratio ${ratio.toFixed(2)}`;
     }
   }
-  results.push({ test: rel, status, detail });
+  results.push({ test: rel, status, detail, ms });
 }
 
 const counts = {};
@@ -378,6 +381,12 @@ for (const [f, c] of Object.entries(folders)) {
     f.padEnd(20),
     ...['PASS', 'BLOAT', 'WRONG', 'CRASH', 'UNSUPPORTED', 'SKIP'].map((k) => String(c[k] || 0).padStart(5)),
   );
+}
+const times = results.filter((r) => r.ms !== undefined).map((r) => r.ms).sort((a, b) => a - b);
+if (times.length > 0) {
+  const at = (q) => times[Math.min(times.length - 1, Math.floor(q * times.length))].toFixed(1);
+  const total = times.reduce((a, b) => a + b, 0);
+  console.log(`\nspecializer wall time (${times.length} runs): total ${(total / 1000).toFixed(2)} s, median ${at(0.5)} ms, p90 ${at(0.9)} ms, max ${at(1)} ms`);
 }
 console.log(
   '\n' + ['PASS', 'BLOAT', 'WRONG', 'CRASH', 'UNSUPPORTED', 'SKIP'].map((k) => `${k} ${counts[k] || 0}`).join('  ') + `  (of ${results.length})`,
