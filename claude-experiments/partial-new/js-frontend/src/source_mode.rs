@@ -21,7 +21,7 @@
 //! and anything using `super`, other pseudo-captures (`%home`, `%super`, ...),
 //! a captured `arguments`, a direct `eval`, a body that declares a name it
 //! captures as a cell (the rewrite would have to respect the shadowing), or a
-//! global the residual itself defines (`main`, `__...`).
+//! global named like the residual's own helpers (`__...`).
 
 use std::collections::BTreeSet;
 
@@ -97,7 +97,10 @@ fn closure_expr(js_name: &str, src: &FnSource) -> Option<(Vec<String>, String)> 
         }
         params.push(name.clone());
     }
-    if src.globals.iter().any(|g| g == "main" || g.starts_with("__") || g == "eval") {
+    // (A global the residual itself defines would be shadowed by the
+    // residual's. `main` is the residual's entry, which a specialized body
+    // naming the global `main` reaches just the same.)
+    if src.globals.iter().any(|g| g.starts_with("__") || g == "eval") {
         return None;
     }
     let mut node = src.node.clone();
