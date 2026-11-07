@@ -203,6 +203,13 @@ struct FnCtx {
     /// function body (so `lower_stmt` skips them at their textual position; a
     /// `function` declaration anywhere else is rejected).
     hoisted_fns: HashSet<String>,
+    /// Block-level `function` declarations already created at the entry of
+    /// their block (by source span), so `lower_stmt` does not reject them.
+    block_fns: HashSet<(u32, u32)>,
+    /// Names whose block-level function declarations also assign a
+    /// function-scoped `var` of the same name when evaluated (sloppy mode,
+    /// Annex B.3.3).
+    annex_b: HashSet<String>,
     /// Slot reserved (lazily, on first reference) for this function's
     /// `arguments` object. The engine fills it with the actual call args on the
     /// inline path.
@@ -292,6 +299,8 @@ impl FnCtx {
             boxed_set: HashSet::new(),
             boxed_params: HashSet::new(),
             hoisted_fns: HashSet::new(),
+            block_fns: HashSet::new(),
+            annex_b: HashSet::new(),
             arguments_slot: None,
             ctor: None,
             name_hint: None,
@@ -532,6 +541,23 @@ impl Compiler {
             }
         }
         hoist_vars(stmts, ctx);
+        // Sloppy mode: a function declared in a block also binds a `var` of
+        // its name in the function (Annex B.3.3), unless that would clash
+        // with a parameter, an enclosing lexical declaration, or `arguments`.
+        if !ctx.strict {
+            let mut names = Vec::new();
+            let mut lexical: Vec<String> = info.top_lexical.iter().cloned().collect();
+            for st in stmts {
+                annex_b_names(st, &mut lexical, false, &mut names);
+            }
+            for name in names {
+                if name == "arguments" || param_names.contains(&name.as_str()) || ctx.annex_b.contains(&name) {
+                    continue;
+                }
+                ctx.declare_var(&name);
+                ctx.annex_b.insert(name);
+            }
+        }
         // A boxed body-level `let`/`const`/`class` gets its cell at entry (a
         // hoisted function may capture it before its declaration runs).
         let mut lexical: Vec<&String> = info.top_lexical.iter().filter(|n| ctx.boxed_set.contains(*n)).collect();
@@ -589,22 +615,26 @@ impl Compiler {
     /// body-level binding writes its entry-created cell).
     fn bind_lexical(&mut self, name: &str, value: Expr, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
         if ctx.boxed_set.contains(name) {
-            match ctx.scopes[0].get(name).copied() {
-                Some(b) if b.boxed && ctx.scopes.len() == 1 => {
-                    out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value));
-                    return Ok(());
-                }
-                _ => {
-                    return Err(format!(
-                        "block-scoped `{name}` is captured and mutated inside a nested block; \
-                         not supported yet (use `var` or move it to the function body)"
-                    ))
-                }
-            }
+            self.init_boxed_lexical(name, value, ctx, out);
+            return Ok(());
         }
         let slot = ctx.declare(name);
         out.push(Stmt::Let(slot, value));
         Ok(())
+    }
+
+    /// Initialize a boxed (captured and mutated) lexical binding: its cell,
+    /// when the enclosing block's entry created one, else a fresh cell here
+    /// (a loop head's per-iteration binding, a declaration in a scope with no
+    /// block prologue).
+    fn init_boxed_lexical(&mut self, name: &str, value: Expr, ctx: &mut FnCtx, out: &mut Vec<Stmt>) {
+        match ctx.scopes.last().unwrap().get(name).copied() {
+            Some(b) if b.boxed => out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value)),
+            _ => {
+                let slot = ctx.declare_boxed(name, true);
+                out.push(Stmt::Let(slot, Expr::Object(vec![("value".to_string(), value)])));
+            }
+        }
     }
 
     /// Lower `e`, the value bound to `name`: an anonymous function, arrow or
@@ -1399,21 +1429,7 @@ impl Compiler {
                 continue;
             };
             let name = f.ident.sym.to_string();
-            let params: Vec<ast::Pat> =
-                f.function.params.iter().map(|p| p.pat.clone()).collect();
-            let body = match &f.function.body {
-                Some(b) => b.stmts.clone(),
-                None => return Err(format!("function `{name}` without a body")),
-            };
-            let (fid, captures) =
-                self.lift_arrow(
-                    &params,
-                    ArrowBody::BlockOwned(body),
-                    ctx,
-                    LiftOpts::new(if f.function.is_generator { FnKind::Generator } else { FnKind::Normal }).named(name.clone()),
-                )?;
-            let caps = self.capture_exprs(&captures, ctx)?;
-            let closure = Expr::Closure(fid, caps);
+            let closure = self.fn_decl_closure(f, ctx)?;
             let b = ctx
                 .resolve_binding(&name)
                 .expect("fn-decl slot declared by hoist_fn_decls");
@@ -1424,6 +1440,63 @@ impl Compiler {
             }
         }
         Ok(out)
+    }
+
+    /// The closure a `function` declaration creates.
+    fn fn_decl_closure(&mut self, f: &ast::FnDecl, ctx: &mut FnCtx) -> R<Expr> {
+        let name = f.ident.sym.to_string();
+        let params: Vec<ast::Pat> = f.function.params.iter().map(|p| p.pat.clone()).collect();
+        let body = match &f.function.body {
+            Some(b) => b.stmts.clone(),
+            None => return Err(format!("function `{name}` without a body")),
+        };
+        let kind = if f.function.is_generator { FnKind::Generator } else { FnKind::Normal };
+        let (fid, captures) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(kind).named(name))?;
+        let caps = self.capture_exprs(&captures, ctx)?;
+        Ok(Expr::Closure(fid, caps))
+    }
+
+    /// Entering a block whose statements are `stmts` (its scope just pushed):
+    /// a fresh `{value}` cell for each boxed lexical name it declares (closures
+    /// capture the binding of this entry of the block, and a function
+    /// declared in it may capture a later `let`), then its function
+    /// declarations, created here (hoisted to the top of the block) and bound
+    /// block-scoped.
+    fn block_prologue(&mut self, stmts: &[ast::Stmt], ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
+        let mut names = Vec::new();
+        for st in stmts {
+            match st {
+                ast::Stmt::Decl(ast::Decl::Var(v)) if !matches!(v.kind, ast::VarDeclKind::Var) => {
+                    for d in &v.decls {
+                        names.extend(scope::pat_names(&d.name));
+                    }
+                }
+                ast::Stmt::Decl(ast::Decl::Class(c)) => names.push(c.ident.sym.to_string()),
+                ast::Stmt::Decl(ast::Decl::Fn(f)) => names.push(f.ident.sym.to_string()),
+                _ => {}
+            }
+        }
+        for name in names {
+            if ctx.boxed_set.contains(&name) && !ctx.scopes.last().unwrap().contains_key(&name) {
+                let slot = ctx.declare_boxed(&name, true);
+                out.push(Stmt::Let(slot, Expr::Object(vec![("value".to_string(), Expr::Undefined)])));
+            }
+        }
+        for st in stmts {
+            let ast::Stmt::Decl(ast::Decl::Fn(f)) = st else { continue };
+            let name = f.ident.sym.to_string();
+            let closure = self.fn_decl_closure(f, ctx)?;
+            match ctx.scopes.last().unwrap().get(&name).copied() {
+                Some(b) if b.boxed => out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), closure)),
+                Some(b) => out.push(Stmt::Set(b.slot, closure)),
+                None => {
+                    let slot = ctx.declare_boxed(&name, false);
+                    out.push(Stmt::Let(slot, closure));
+                }
+            }
+            ctx.block_fns.insert((f.function.span.lo.0, f.function.span.hi.0));
+        }
+        Ok(())
     }
 
     /// Lower a function (declaration or lifted expression). Returns
@@ -1579,11 +1652,16 @@ impl Compiler {
         let mut out = Vec::new();
         match s {
             ast::Stmt::Block(b) => {
+                self.block_prologue(&b.stmts, ctx, &mut out)?;
                 for st in &b.stmts {
                     self.lower_stmt(st, ctx, &mut out)?;
                 }
             }
-            other => self.lower_stmt(other, ctx, &mut out)?,
+            other => {
+                // `if (c) function f() {}` (sloppy) is a block of its own.
+                self.block_prologue(std::slice::from_ref(other), ctx, &mut out)?;
+                self.lower_stmt(other, ctx, &mut out)?
+            }
         }
         ctx.pop();
         Ok(out)
@@ -1593,16 +1671,27 @@ impl Compiler {
         match s {
             ast::Stmt::Decl(ast::Decl::Var(v)) => self.lower_var_decl(v, ctx, out)?,
             ast::Stmt::Decl(ast::Decl::Fn(f)) => {
-                // Direct-child function declarations were hoisted+assigned at the
-                // top of the body (see lower_fn_decls); skip them here. A
-                // function declaration nested inside a block is not hoisted by
-                // this subset.
+                // Function declarations were created where they are hoisted
+                // to: the top of the body (see `lower_fn_decls`) or of their
+                // block (see `block_prologue`).
                 let name = f.ident.sym.to_string();
-                if !ctx.hoisted_fns.contains(&name) {
-                    return Err(format!(
-                        "`function {name}` declared inside a block is not supported; \
-                         move it to the top level of the function body"
-                    ));
+                if ctx.block_fns.contains(&(f.function.span.lo.0, f.function.span.hi.0)) {
+                    // Annex B.3.3: evaluating it copies the block's binding
+                    // to the function's `var`.
+                    if ctx.annex_b.contains(&name) {
+                        let value = match ctx.resolve_binding(&name) {
+                            Some(b) if b.boxed => Expr::Get(Box::new(Expr::Var(b.slot)), "value".to_string()),
+                            Some(b) => Expr::Var(b.slot),
+                            None => return Err(format!("internal: block function `{name}` has no binding")),
+                        };
+                        match ctx.scopes[0].get(&name).copied() {
+                            Some(b) if b.boxed => out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value)),
+                            Some(b) => out.push(Stmt::Set(b.slot, value)),
+                            None => return Err(format!("internal: Annex B `var {name}` was not hoisted")),
+                        }
+                    }
+                } else if !ctx.hoisted_fns.contains(&name) {
+                    return Err(format!("internal: `function {name}` was not hoisted"));
                 }
             }
             // `class C {...}` binds `C` like `let`.
@@ -1727,6 +1816,7 @@ impl Compiler {
             }
             ast::Stmt::Block(b) => {
                 ctx.push();
+                self.block_prologue(&b.stmts, ctx, out)?;
                 for st in &b.stmts {
                     self.lower_stmt(st, ctx, out)?;
                 }
@@ -1759,9 +1849,27 @@ impl Compiler {
             Some(e) => self.lower_expr(e, ctx)?,
             None => Expr::Bool(true),
         };
+        // A boxed `let` of the head gets a fresh binding per iteration, a
+        // copy of the previous one, made before the first test and before
+        // each update (CreatePerIterationEnvironment): a closure made in one
+        // iteration keeps that iteration's binding.
+        let mut copies = Vec::new();
+        if let Some(ast::VarDeclOrExpr::VarDecl(v)) = &f.init {
+            if !matches!(v.kind, ast::VarDeclKind::Var) {
+                for d in &v.decls {
+                    for name in scope::pat_names(&d.name) {
+                        if let Some(b) = ctx.scopes.last().unwrap().get(&name).copied().filter(|b| b.boxed) {
+                            let read = Expr::Get(Box::new(Expr::Var(b.slot)), "value".to_string());
+                            copies.push(Stmt::Set(b.slot, Expr::Object(vec![("value".to_string(), read)])));
+                        }
+                    }
+                }
+            }
+        }
+        out.extend(copies.iter().cloned());
         ctx.enter_breakable(true, None);
         let body = self.lower_body(&f.body, ctx)?;
-        let mut update = Vec::new();
+        let mut update = copies;
         if let Some(u) = &f.update {
             self.lower_expr_stmt(u, ctx, &mut update)?;
         }
@@ -1774,15 +1882,19 @@ impl Compiler {
     fn lower_switch(&mut self, sw: &ast::SwitchStmt, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
         let disc = self.lower_expr(&sw.discriminant, ctx)?;
         ctx.enter_breakable(false, None);
+        // The clauses share one block scope (a `let` in one case is visible
+        // in the cases after it); its declarations are set up before the
+        // switch dispatches.
+        ctx.push();
+        let all: Vec<ast::Stmt> = sw.cases.iter().flat_map(|c| c.cons.iter().cloned()).collect();
+        self.block_prologue(&all, ctx, out)?;
         let mut clauses = Vec::new();
         for case in &sw.cases {
             let body = {
-                ctx.push();
                 let mut b = Vec::new();
                 for st in &case.cons {
                     self.lower_stmt(st, ctx, &mut b)?;
                 }
-                ctx.pop();
                 b
             };
             match &case.test {
@@ -1793,6 +1905,7 @@ impl Compiler {
                 None => clauses.push(Clause::Default(body)),
             }
         }
+        ctx.pop();
         ctx.leave_breakable(false);
         out.push(Stmt::Switch(disc, clauses));
         Ok(())
@@ -1841,20 +1954,8 @@ impl Compiler {
                 }
             } else {
                 if ctx.boxed_set.contains(name) {
-                    // A boxed body-level lexical binding: its cell was created
-                    // at entry (see `lower_function_body`).
-                    match ctx.scopes[0].get(name).copied() {
-                        Some(b) if b.boxed && ctx.scopes.len() == 1 => {
-                            out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), init.unwrap_or(Expr::Undefined)));
-                            continue;
-                        }
-                        _ => {
-                            return Err(format!(
-                                "block-scoped `{name}` is captured and mutated inside a nested block; \
-                                 not supported yet (use `var` or move it to the function body)"
-                            ))
-                        }
-                    }
+                    self.init_boxed_lexical(name, init.unwrap_or(Expr::Undefined), ctx, out);
+                    continue;
                 }
                 let slot = ctx.declare(name);
                 out.push(Stmt::Let(slot, init.unwrap_or(Expr::Undefined)));
@@ -1922,7 +2023,9 @@ impl Compiler {
                 }
                 None => {
                     ctx.push();
-                    let r = t.block.stmts.iter().try_for_each(|st| self.lower_stmt(st, ctx, &mut inner));
+                    let r = self
+                        .block_prologue(&t.block.stmts, ctx, &mut inner)
+                        .and_then(|_| t.block.stmts.iter().try_for_each(|st| self.lower_stmt(st, ctx, &mut inner)));
                     ctx.pop();
                     r
                 }
@@ -1936,6 +2039,7 @@ impl Compiler {
                 catch_body: vec![Stmt::Set(kind, Expr::Num(JsNum::int(2))), Stmt::Set(val, Expr::Var(x))],
             });
             ctx.push();
+            self.block_prologue(&fin.stmts, ctx, out)?;
             for st in &fin.stmts {
                 self.lower_stmt(st, ctx, out)?;
             }
@@ -1959,6 +2063,7 @@ impl Compiler {
         // try body, in its own scope
         ctx.push();
         let mut body = Vec::new();
+        self.block_prologue(&t.block.stmts, ctx, &mut body)?;
         for st in &t.block.stmts {
             self.lower_stmt(st, ctx, &mut body)?;
         }
@@ -1975,9 +2080,14 @@ impl Compiler {
             }
             None => None,
         };
+        // The catch block's own declarations live in a scope inside the
+        // parameter's.
+        ctx.push();
+        self.block_prologue(&handler.body.stmts, ctx, &mut catch_body)?;
         for st in &handler.body.stmts {
             self.lower_stmt(st, ctx, &mut catch_body)?;
         }
+        ctx.pop();
         ctx.pop();
         out.push(Stmt::Try { body, catch_slot, catch_body });
         Ok(())
@@ -2145,11 +2255,11 @@ impl Compiler {
                 }
             }
             ast::Expr::Call(c) => {
-                // `arr.push(x)` is the one statement-form method call we support.
+                // `arr.push(x)` with one plain argument has its own statement
+                // (the specializer appends to a modeled array directly); any
+                // other call, `push` with several or spread arguments
+                // included, is an ordinary call.
                 if let Some((arr, args)) = self.as_push_call(c, ctx)? {
-                    if args.len() != 1 {
-                        return Err("`push` takes exactly one argument in this subset".into());
-                    }
                     out.push(Stmt::Push(arr, args.into_iter().next().unwrap()));
                 } else {
                     let call = self.lower_call(c, ctx)?;
@@ -2670,16 +2780,10 @@ impl Compiler {
         if let ast::Callee::Expr(e) = &c.callee {
             if let ast::Expr::Member(m) = &**e {
                 if let ast::MemberProp::Ident(id) = &m.prop {
-                    if id.sym.as_str() == "push" {
+                    if id.sym.as_str() == "push" && c.args.len() == 1 && c.args[0].spread.is_none() {
                         let arr = self.lower_expr(&m.obj, ctx)?;
-                        let mut args = Vec::new();
-                        for a in &c.args {
-                            if a.spread.is_some() {
-                                return Err("call spread is not supported".into());
-                            }
-                            args.push(self.lower_expr(&a.expr, ctx)?);
-                        }
-                        return Ok(Some((arr, args)));
+                        let arg = self.lower_expr(&c.args[0].expr, ctx)?;
+                        return Ok(Some((arr, vec![arg])));
                     }
                 }
             }
@@ -3082,11 +3186,17 @@ fn used_in_expr(e: &ast::Expr, out: &mut HashSet<String>) {
 /// Variables of a function that must be BOXED for capture-by-reference: a `var`
 /// that is both used inside a nested function (captured) AND assigned somewhere
 /// (mutated). Boxing makes them shared `{value: ...}` cells so a closure's
-/// mutation is visible to everyone. (Only `var`s are boxed; a captured+mutated
-/// `let`/`const` is rejected at lowering.)
+/// mutation is visible to everyone. A block-scoped name gets a fresh cell each
+/// time its block is entered (see `block_prologue`).
 fn boxed_locals(info: &scope::FnInfo, params: &[&str], fn_decls: &[String]) -> HashSet<String> {
     let mut boxed = HashSet::new();
-    let candidates = info.vars.iter().chain(info.top_lexical.iter()).map(String::as_str).chain(params.iter().copied());
+    let candidates = info
+        .vars
+        .iter()
+        .chain(info.top_lexical.iter())
+        .chain(info.lexical.iter())
+        .map(String::as_str)
+        .chain(params.iter().copied());
     for n in candidates {
         if !info.captured(n) {
             continue;
@@ -3134,6 +3244,96 @@ fn fn_decl_names(stmts: &[ast::Stmt]) -> Vec<String> {
 /// (JS `var` hoisting: usable, as `undefined`, before its declaration line).
 /// Recurses into nested statement bodies but NOT into nested functions, which
 /// have their own `var` scope.
+/// Annex B.3.3 candidates: functions declared in blocks under `s` (not
+/// crossing function boundaries) whose name no enclosing block, nor the body
+/// (`lexical` starts as the body's lexical names), declares lexically.
+/// `in_block` is whether `s` is already inside a block.
+fn annex_b_names(s: &ast::Stmt, lexical: &mut Vec<String>, in_block: bool, out: &mut Vec<String>) {
+    let block = |stmts: &[ast::Stmt], lexical: &mut Vec<String>, out: &mut Vec<String>| {
+        let mark = lexical.len();
+        for st in stmts {
+            match st {
+                ast::Stmt::Decl(ast::Decl::Var(v)) if !matches!(v.kind, ast::VarDeclKind::Var) => {
+                    for d in &v.decls {
+                        lexical.extend(scope::pat_names(&d.name));
+                    }
+                }
+                ast::Stmt::Decl(ast::Decl::Class(c)) => lexical.push(c.ident.sym.to_string()),
+                _ => {}
+            }
+        }
+        for st in stmts {
+            annex_b_names(st, lexical, true, out);
+        }
+        lexical.truncate(mark);
+    };
+    match s {
+        ast::Stmt::Decl(ast::Decl::Fn(f)) if in_block => {
+            let name = f.ident.sym.to_string();
+            // The function's own block binding is not a conflict; another
+            // lexical declaration of the name in an enclosing block is.
+            if !lexical.contains(&name) && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        ast::Stmt::Block(b) => block(&b.stmts, lexical, out),
+        ast::Stmt::If(i) => {
+            block(std::slice::from_ref(&*i.cons), lexical, out);
+            if let Some(a) = &i.alt {
+                block(std::slice::from_ref(&**a), lexical, out);
+            }
+        }
+        ast::Stmt::Labeled(l) => annex_b_names(&l.body, lexical, in_block, out),
+        ast::Stmt::While(w) => block(std::slice::from_ref(&*w.body), lexical, out),
+        ast::Stmt::DoWhile(w) => block(std::slice::from_ref(&*w.body), lexical, out),
+        ast::Stmt::For(f) => {
+            let mark = lexical.len();
+            if let Some(ast::VarDeclOrExpr::VarDecl(v)) = &f.init {
+                if !matches!(v.kind, ast::VarDeclKind::Var) {
+                    for d in &v.decls {
+                        lexical.extend(scope::pat_names(&d.name));
+                    }
+                }
+            }
+            block(std::slice::from_ref(&*f.body), lexical, out);
+            lexical.truncate(mark);
+        }
+        ast::Stmt::ForIn(ast::ForInStmt { left, body, .. }) | ast::Stmt::ForOf(ast::ForOfStmt { left, body, .. }) => {
+            let mark = lexical.len();
+            if let ast::ForHead::VarDecl(v) = left {
+                if !matches!(v.kind, ast::VarDeclKind::Var) {
+                    for d in &v.decls {
+                        lexical.extend(scope::pat_names(&d.name));
+                    }
+                }
+            }
+            block(std::slice::from_ref(&**body), lexical, out);
+            lexical.truncate(mark);
+        }
+        ast::Stmt::Switch(sw) => {
+            let all: Vec<ast::Stmt> = sw.cases.iter().flat_map(|c| c.cons.iter().cloned()).collect();
+            block(&all, lexical, out);
+        }
+        ast::Stmt::Try(t) => {
+            block(&t.block.stmts, lexical, out);
+            if let Some(h) = &t.handler {
+                let mark = lexical.len();
+                // A simple catch parameter may be redeclared by `var`
+                // (B.3.5), so only a destructuring one conflicts.
+                if let Some(p) = h.param.as_ref().filter(|p| !matches!(p, ast::Pat::Ident(_))) {
+                    lexical.extend(scope::pat_names(p));
+                }
+                block(&h.body.stmts, lexical, out);
+                lexical.truncate(mark);
+            }
+            if let Some(f) = &t.finalizer {
+                block(&f.stmts, lexical, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn hoist_vars(stmts: &[ast::Stmt], ctx: &mut FnCtx) {
     let mut names = Vec::new();
     for s in stmts {

@@ -43,6 +43,10 @@ pub struct FnInfo {
     /// The function's own body-level lexical names (`let`/`const`/`class`
     /// directly in the body, not in a nested block).
     pub top_lexical: BTreeSet<String>,
+    /// Every lexical name the function's own body declares at any depth:
+    /// `let`/`const`/`class` (including loop heads) and block-level function
+    /// declarations.
+    pub lexical: BTreeSet<String>,
 }
 
 impl FnInfo {
@@ -90,6 +94,7 @@ struct Collector {
     hoisted_free: BTreeSet<String>,
     vars: BTreeSet<String>,
     top_lexical: BTreeSet<String>,
+    lexical: BTreeSet<String>,
     uses_this: bool,
     /// Nesting depth of blocks inside the body (0 = the body itself).
     block_depth: usize,
@@ -114,6 +119,7 @@ impl Collector {
             hoisted_free: self.hoisted_free,
             vars: self.vars,
             top_lexical: self.top_lexical,
+            lexical: self.lexical,
         }
     }
 
@@ -260,6 +266,8 @@ impl Visit for Collector {
             let names = pat_names(&d.name);
             if matches!(v.kind, ast::VarDeclKind::Var) {
                 self.vars.extend(names.iter().cloned());
+            } else {
+                self.lexical.extend(names.iter().cloned());
             }
             self.binds.extend(names);
             visit_pat_exprs(&d.name, self);
@@ -271,9 +279,14 @@ impl Visit for Collector {
 
     fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
         self.binds.insert(f.ident.sym.to_string());
+        if self.block_depth > 0 {
+            self.lexical.insert(f.ident.sym.to_string());
+        }
         let info = analyze_function(&f.function, None);
-        // A function declaration directly in the body is hoisted.
-        self.nested(info, self.block_depth == 0);
+        // A function declaration is hoisted: to the top of the body, or of
+        // its block (created when the block is entered, before the block's
+        // other declarations are initialized).
+        self.nested(info, true);
     }
 
     fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
@@ -293,6 +306,7 @@ impl Visit for Collector {
 
     fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
         self.binds.insert(c.ident.sym.to_string());
+        self.lexical.insert(c.ident.sym.to_string());
         self.visit_class_parts(&c.class, Some(&c.ident.sym.to_string()));
     }
 
