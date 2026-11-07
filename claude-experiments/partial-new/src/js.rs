@@ -516,6 +516,9 @@ pub enum RExpr {
     Delete(Box<RExpr>),
     /// A BigInt literal (decimal digits).
     BigInt(String),
+    /// An elision in an array literal (`[1, , 3]`): only an element of
+    /// `ArrayLit` / `Op::NewArray`.
+    Hole,
     /// A fresh function object of a capture-free residual function (its
     /// factory of no captures, called): each evaluation a new object.
     NewFn { rfid: usize },
@@ -4745,6 +4748,15 @@ fn array_like_elems(heap: &Heap, a: usize) -> Option<Vec<Abs>> {
 /// returned as they are.
 fn object_key(heap: &Heap, base: &Abs, key: Abs) -> Abs {
     let Abs::Ref(a) = base else { return key };
+    // An array's index named by its canonical string (`a["2"]`) is the index.
+    if matches!(heap.get(a), Some(HeapObj::Array(_))) {
+        if let Abs::Str(k) = &key {
+            if let Some(i) = JsNum::parse(k).as_index().filter(|i| JsNum::int(*i as i64).to_js_string() == *k) {
+                return Abs::Num(JsNum::int(i as i64));
+            }
+        }
+        return key;
+    }
     if !matches!(heap.get(a), Some(HeapObj::Object { .. } | HeapObj::Closure { .. })) {
         return key;
     }
@@ -11333,16 +11345,14 @@ impl Js {
             }
             HeapObj::Array(arr) => {
                 let arr = arr.clone();
+                // (A hole is an elision of the literal.)
                 let re: Vec<RExpr> = arr
                     .elems
                     .iter()
-                    .map(|e| self.mat_inline(e, heap, out, seen))
+                    .enumerate()
+                    .map(|(i, e)| if arr.holes.contains(&i) { RExpr::Hole } else { self.mat_inline(e, heap, out, seen) })
                     .collect();
                 out.push(Op::NewArray { dst, elems: re });
-                // Holes: an element of the literal, deleted.
-                for &h in &arr.holes {
-                    out.push(Op::DeleteIndex { arr: RExpr::Var(dst), index: RExpr::Num(JsNum::int(h as i64)) });
-                }
                 if !arr.props.is_empty() {
                     let o = HeapObj::Array(arr);
                     let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
@@ -13822,7 +13832,7 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -
             heap.push(CHeap::Object(vs));
             JsVal::Ref(heap.len() - 1)
         }
-        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {
+        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
                  read / call / new / residual function / bound method; validate with the Node oracle"
@@ -13934,6 +13944,7 @@ fn fmt_rexpr(e: &RExpr) -> String {
         RExpr::Yield(e) => format!("(yield {})", fmt_rexpr(e)),
         RExpr::RegexLit(p, f) => format!("/{}/{f}", regex_literal_source(p)),
         RExpr::BigInt(d) => format!("{d}n"),
+        RExpr::Hole => String::new(),
         RExpr::NewFn { rfid } => format!("__mk{rfid}()"),
         RExpr::Await(e) => format!("(await {})", fmt_rexpr(e)),
         RExpr::Delete(e) => format!("(delete {})", fmt_rexpr(e)),

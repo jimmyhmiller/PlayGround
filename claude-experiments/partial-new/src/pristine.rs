@@ -358,6 +358,6 @@ fn scan_expr(e: &RExpr, cx: &Ctx, w: &mut Writes) {
             scan_expr(recv, cx, w);
         }
         RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| scan_expr(x, cx, w)),
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {}
     }
 }

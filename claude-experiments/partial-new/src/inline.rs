@@ -79,7 +79,7 @@ fn visit(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
 /// The direct subexpressions of `e`, in evaluation order.
 fn children(e: &RExpr) -> Vec<&RExpr> {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {
             vec![]
         }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![a, b],
@@ -237,7 +237,7 @@ fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
         return;
     }
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             substitute(a, t, value);
             substitute(b, t, value);
@@ -467,7 +467,7 @@ fn rewrite(e: &mut RExpr, num: &HashSet<usize>) {
 
 fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);

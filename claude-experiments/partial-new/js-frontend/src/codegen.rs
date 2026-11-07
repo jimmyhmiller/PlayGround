@@ -542,7 +542,7 @@ fn program_reads_var(prog: &Program<Op, Cond>, v: usize) -> bool {
 
 fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
@@ -1041,7 +1041,7 @@ fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, g
 fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut HashSet<String>) {
     match e {
         RExpr::Var(v) => *counts.entry(*v).or_insert(0) += 1,
-        RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
+        RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::Hole => {}
         RExpr::NewFn { rfid } => INLINE.with(|m| {
             if let Some((_, gs)) = m.borrow().get(rfid) {
                 globals.extend(gs.iter().cloned());
@@ -1103,6 +1103,32 @@ fn ends_with_return(b: &partial::residual::Block<Op, Cond>) -> bool {
     matches!(b.ops.last(), Some(Op::Return(_) | Op::Throw(_)))
 }
 
+/// An array literal of `elems`, a `Hole` an elision (`[11,, 333]`; a
+/// trailing one takes an extra comma, which keeps the length).
+fn array_literal(elems: &[RExpr]) -> String {
+    let mut s = String::from("[");
+    for (i, e) in elems.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        match e {
+            RExpr::Hole => {
+                if i + 1 == elems.len() {
+                    s.push(',');
+                }
+            }
+            e => {
+                if i > 0 {
+                    s.push(' ');
+                }
+                s.push_str(&js_assign(e));
+            }
+        }
+    }
+    s.push(']');
+    s
+}
+
 /// `++`/`--` of `x` (a value that may be a BigInt) into the variable `v`, as
 /// statements: `v = x; ++v;` (or `++v;` when `x` is `v`), which needs no
 /// helper.
@@ -1138,10 +1164,7 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
                 .collect();
             format!("{} = {{{}}};", var_js(*dst), fs.join(", "))
         }
-        Op::NewArray { dst, elems } => {
-            let es: Vec<String> = elems.iter().map(js_assign).collect();
-            format!("{} = [{}];", var_js(*dst), es.join(", "))
-        }
+        Op::NewArray { dst, elems } => format!("{} = {};", var_js(*dst), array_literal(elems)),
         Op::PushOp { arr, val } => {
             format!("{}.push({});", base_js(arr), js_assign(val))
         }
@@ -1341,7 +1364,8 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::Yield(x) => format!("(yield {})", js(x, P_ASSIGN)),
         RExpr::Await(x) => format!("(await {})", js(x, P_UNARY)),
         RExpr::Delete(x) => format!("(delete {})", js(x, P_UNARY)),
-        RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(js_assign).collect::<Vec<_>>().join(", ")),
+        RExpr::ArrayLit(xs) => array_literal(xs),
+        RExpr::Hole => unreachable!("a hole is only an element of an array literal"),
         RExpr::ObjectLit(fs) => {
             let parts: Vec<String> = fs.iter().map(|(k, x)| format!("{}: {}", literal_key(k), js_assign(x))).collect();
             format!("{{{}}}", parts.join(", "))
