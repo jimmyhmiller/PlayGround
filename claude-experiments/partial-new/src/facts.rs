@@ -629,6 +629,14 @@ pub fn learn(facts: &mut Facts, cond: &RExpr, truth: bool, typed_fns: &[&str]) {
                     });
                 }
             }
+            // `c ? x : y` with one arm truthy and the other falsy: as `c`.
+            ("?:", [c, x, y]) => {
+                let t = |e: &RExpr| Info::of_const(e).and_then(|i| i.truthy);
+                match (t(x), t(y)) {
+                    (Some(a), Some(b)) if a != b => learn(facts, c, if a { truth } else { !truth }, typed_fns),
+                    _ => {}
+                }
+            }
             ("instanceof", [RExpr::Var(v), _]) if truth => refine(facts, *v, |i| {
                 i.types &= T_OBJ | T_FUNC;
                 i.truthy = Some(true);

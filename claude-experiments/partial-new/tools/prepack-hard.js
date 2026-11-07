@@ -356,6 +356,11 @@ try {
 } catch (e) {
   babel = null;
 }
+function entryOverhead(code) {
+  const m = code.match(/function __pe_entry\((\w*)\)/);
+  return m ? ('function __pe_entry(' + m[1] + '){}').length : 0;
+}
+
 function size(code) {
   if (babel) {
     try {
@@ -423,7 +428,10 @@ for (const file of files) {
     status = 'WRONG';
     detail = `second inspect(): expected ${JSON.stringify(expected.second.value.slice(0, 60))}, got ${JSON.stringify(got.second.value.slice(0, 60))}`;
   } else {
-    const ratio = size(residual) / Math.max(1, size(src));
+    // (The residual's entry function is the harness's protocol, as the
+    // `function __pe_entry() {}` appended to the input is: its header and
+    // closing brace are not counted.)
+    const ratio = (size(residual) - entryOverhead(residual)) / Math.max(1, size(src));
     const badCopies = mk.copies.find((c) => (residual.match(c.re) || []).length !== c.count);
     const failedMarker =
       mk.contain.find((x) => !residual.includes(x)) ? 'missing: ' + mk.contain.find((x) => !residual.includes(x)) :

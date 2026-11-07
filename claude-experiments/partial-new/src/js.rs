@@ -3725,6 +3725,12 @@ impl Js {
     /// standard constructor's `prototype` (a data property of a function)
     /// cannot throw then.
     fn throws(&self, e: &RExpr) -> bool {
+        // (Reading an intrinsic the environment defines.)
+        if let RExpr::Global(g) = e {
+            if self.intrinsics.contains(&g.as_str()) {
+                return false;
+            }
+        }
         if let RExpr::Get(c, k) = e {
             if let (RExpr::Global(g), "prototype") = (&**c, k.as_str()) {
                 if builtin_prototype_typeof(g).is_some() && self.pristine(g) {
@@ -5962,6 +5968,11 @@ impl Js {
                     if let Some((v, _)) = s.globals.get(k) {
                         let v = v.clone();
                         return self.push(s, v);
+                    }
+                    // `global.__optimize`: the intrinsic the environment
+                    // defines (a data property of the global object).
+                    if self.intrinsics.contains(&k.as_str()) {
+                        return self.push(s, Abs::Dyn(RExpr::Global(k.clone())));
                     }
                 }
                 // `Object.prototype.m` (pristine): the modeled intrinsic.
