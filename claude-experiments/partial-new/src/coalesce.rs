@@ -37,6 +37,7 @@ fn rexpr_vars(e: &RExpr, out: &mut Vec<usize>) {
             rexpr_vars(func, out);
             rexpr_vars(recv, out);
         }
+        RExpr::Yield(e) => rexpr_vars(e, out),
         RExpr::Num(_)
         | RExpr::Str(_)
         | RExpr::Bool(_)
@@ -167,6 +168,7 @@ fn rename_rexpr(e: &mut RExpr, m: &HashMap<usize, usize>) {
             rename_rexpr(func, m);
             rename_rexpr(recv, m);
         }
+        RExpr::Yield(e) => rename_rexpr(e, m),
         _ => {}
     }
 }

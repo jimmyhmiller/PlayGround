@@ -692,14 +692,9 @@ mod tests {
         assert!(compile("function f(){}").err().unwrap().contains("main"));
         // still unsupported statements / control flow:
         assert_node_equiv("function main(x){ a: for (;;) { for (;;) { break a; } } return x; }", &[0, 5]);
-        // A generator object escaping to runtime code (residual generators
-        // are not implemented) is a clear error; consumed statically it folds.
-        let escaped = std::panic::catch_unwind(|| specialize("function* g(){ yield 1; } function main(x){ return g(); }"));
-        let msg = escaped
-            .err()
-            .and_then(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|m| m.to_string())))
-            .unwrap_or_default();
-        assert!(msg.contains("generator"), "{msg}");
+        // A generator that escapes to runtime code is rebuilt from its
+        // residual generator function; consumed statically it folds.
+        assert_node_equiv("function* g(){ yield 1; } function main(x){ return [...g()].concat([x]); }", &[0, 5]);
         assert_node_equiv("function* g(){ yield 1; yield 2; } function main(x){ return [...g(), x]; }", &[0, 5]);
         // (`for..of` and `do..while` are supported now.)
         assert_node_equiv("function main(x){ for (const y of [x, 2]) { return y; } }", &[0, 5]);

@@ -36,6 +36,7 @@ pub fn compile(src: &str) -> R<Vec<FuncDef>> {
 /// engine; a script's own `main` (if any) is then an ordinary function.
 pub fn compile_with_entry(src: &str, entry: &str) -> R<Vec<FuncDef>> {
     let module = crate::parse(src)?;
+    reject_unsupported(&module)?;
     let script_strict = {
         let stmts: Vec<ast::Stmt> =
             module.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s.clone()) } else { None }).collect();
@@ -83,6 +84,36 @@ pub fn compile_with_entry(src: &str, entry: &str) -> R<Vec<FuncDef>> {
     c.add_prelude()?;
     c.lower_declared()?;
     Ok(c.finish())
+}
+
+/// Constructs that are not modeled at all, rejected up front (rather than
+/// lowered as something they are not): async functions and `await`.
+fn reject_unsupported(module: &ast::Module) -> R<()> {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Finder(Option<&'static str>);
+    impl Visit for Finder {
+        fn visit_function(&mut self, f: &ast::Function) {
+            if f.is_async {
+                self.0 = Some("async functions are not supported yet");
+            }
+            f.visit_children_with(self);
+        }
+        fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+            if a.is_async {
+                self.0 = Some("async arrow functions are not supported yet");
+            }
+            a.visit_children_with(self);
+        }
+        fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
+            self.0 = Some("`await` is not supported yet");
+        }
+    }
+    let mut f = Finder(None);
+    module.visit_with(&mut f);
+    match f.0 {
+        Some(m) => Err(m.into()),
+        None => Ok(()),
+    }
 }
 
 /// The self-hosted built-ins (see `prelude.js`).
@@ -3068,11 +3099,14 @@ fn boxed_locals(info: &scope::FnInfo, params: &[&str], fn_decls: &[String]) -> H
             boxed.insert(n.to_string());
         }
     }
-    // A nested function declaration referenced by another nested function
-    // (e.g. mutual recursion) is assigned after the capturing closures are
-    // created, so by-value capture would snapshot `undefined`.
+    // A nested function declaration referenced by another hoisted function
+    // declaration (e.g. mutual recursion) may be captured before it is
+    // assigned (declarations are created in order at entry), so by-value
+    // capture would snapshot `undefined`; a reassigned one must be shared.
+    // Captured only by closures created later (expressions, arrows), its
+    // value is final by then.
     for name in fn_decls {
-        if info.captured(name) {
+        if info.captured(name) && (info.hoisted_free.contains(name) || info.assigned.contains(name)) {
             boxed.insert(name.clone());
         }
     }

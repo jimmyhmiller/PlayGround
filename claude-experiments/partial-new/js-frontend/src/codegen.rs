@@ -45,7 +45,9 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize) -
     for (rfid, rf) in vm.residual_fns().iter().enumerate() {
         let mut params: Vec<usize> = (0..rf.ncaptured).map(|i| residual_cap_var_id(rfid, i)).collect();
         params.extend((0..rf.nparams).map(|j| residual_param_var_id(rfid, j)));
-        let _ = writeln!(s, "{}", render_function(&format!("__rf{rfid}"), &params, &rf.body));
+        let f = render_function(&format!("__rf{rfid}"), &params, &rf.body);
+        let f = if rf.generator { f.replacen("function ", "function* ", 1) } else { f };
+        let _ = writeln!(s, "{f}");
         if !rf.used_as_value {
             continue;
         }
@@ -305,6 +307,7 @@ pub(crate) fn rexpr_to_js(e: &RExpr) -> String {
         // `RExpr::Call`/`Get` — a `BoundMethod` never reaches codegen as a
         // callee.
         RExpr::BoundMethod { func, .. } => rexpr_to_js(func),
+        RExpr::Yield(e) => format!("(yield {})", rexpr_to_js(e)),
     }
 }
 

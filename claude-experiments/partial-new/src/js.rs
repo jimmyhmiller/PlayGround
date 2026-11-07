@@ -453,6 +453,9 @@ pub enum RExpr {
     /// calling it would run with `this === undefined` — an over-throw for
     /// `Function.prototype.call`/`.apply`, a wrong `this` for other methods.
     BoundMethod { func: Box<RExpr>, recv: Box<RExpr> },
+    /// `yield e` in a residual generator function: its value is what the
+    /// runtime `next(v)` passes. Only the rhs of an `Op::Eval` (an effect).
+    Yield(Box<RExpr>),
 }
 
 #[derive(Debug)]
@@ -1019,6 +1022,7 @@ fn may_throw(e: &RExpr) -> bool {
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(may_throw),
         RExpr::BoundMethod { func, recv } => may_throw(func) || may_throw(recv),
+        RExpr::Yield(_) => true,
         _ => false,
     }
 }
@@ -1056,6 +1060,7 @@ fn rexpr_weight(e: &RExpr) -> u64 {
         }
         RExpr::FnRef { caps, .. } => 1 + caps.iter().map(rexpr_weight).sum::<u64>(),
         RExpr::BoundMethod { func, recv } => 1 + rexpr_weight(func) + rexpr_weight(recv),
+        RExpr::Yield(e) => 1 + rexpr_weight(e),
         _ => 1,
     }
 }
@@ -1433,6 +1438,7 @@ fn rexpr_subterm(small: &RExpr, big: &RExpr) -> bool {
             rexpr_subterm(small, c) || xs.iter().any(|x| rexpr_subterm(small, x))
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(|c| rexpr_subterm(small, c)),
+        RExpr::Yield(e) => rexpr_subterm(small, e),
         RExpr::BoundMethod { func, recv } => {
             rexpr_subterm(small, func) || rexpr_subterm(small, recv)
         }
@@ -2440,6 +2446,8 @@ pub struct ResidualFn {
     /// The function is materialized as a runtime value somewhere (so its
     /// residual form needs its `name`, and a factory when it captures).
     pub used_as_value: bool,
+    /// A generator function (`function*`).
+    pub generator: bool,
 }
 
 impl Js {
@@ -2792,6 +2800,7 @@ impl Js {
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
             js_name: self.names[fid].clone(),
             used_as_value: false,
+            generator: self.fn_kinds[fid] == FnKind::Generator,
         });
 
         let ncap = self.ncaptured[fid];
@@ -3155,6 +3164,7 @@ fn rexpr_contains(e: &RExpr, pred: &dyn Fn(&RExpr) -> bool) -> bool {
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(|c| rexpr_contains(c, pred)),
         RExpr::BoundMethod { func, recv } => rexpr_contains(func, pred) || rexpr_contains(recv, pred),
+        RExpr::Yield(e) => rexpr_contains(e, pred),
         _ => false,
     }
 }
@@ -4087,6 +4097,20 @@ impl Client for Js {
             }
             Instr::Yield => {
                 let v = s.top_mut().ostack.pop().unwrap();
+                // In a residual generator function's own body: a runtime
+                // `yield` (the consumer runs, then resumes with a value).
+                if s.top().generator == Abs::Undef && s.frames.len() == 1 && self.in_residual_body.get() {
+                    self.sync_globals(s, true, out);
+                    self.forbid_residual_in_try(s, "a yield");
+                    self.freeze_before_opaque_call(s, pc, out);
+                    let fids = self.runtime_reachable_fns(false);
+                    self.forget_fns(s, &fids, out);
+                    let mut escaped = std::collections::HashSet::new();
+                    let e = self.operand_rexpr(s, &v, &mut escaped, out);
+                    let dst = Js::opaque_call_var(pc);
+                    self.emit_temp(s, dst, RExpr::Yield(Box::new(e)), pc, out);
+                    return self.push(s, Abs::Dyn(RExpr::Var(dst)));
+                }
                 let Abs::Ref(g) = s.top().generator.clone() else {
                     panic!("`yield` outside a running generator activation");
                 };
@@ -7059,12 +7083,6 @@ impl Js {
         if dynamic_recursion && std::env::var_os("RESID_DEBUG").is_some() {
             eprintln!("[RESID] {} depth={}", self.names[fid], s.frames.len());
         }
-        if (self.has_try[fid] || dynamic_recursion) && self.fn_kinds[fid] == FnKind::Generator {
-            panic!(
-                "a generator function that would become a residual function (it contains `try`, or recurses \
-                 under runtime control) is not supported yet: residual generators are not implemented"
-            );
-        }
         if self.has_try[fid] || dynamic_recursion {
             self.forbid_residual_in_try(s, "a call to a residual function");
             self.freeze_before_opaque_call(s, pc, out);
@@ -8771,9 +8789,22 @@ impl Js {
         seen: &mut HashMap<usize, usize>,
     ) {
         match &heap[&addr] {
+            // A generator not started yet is the residual generator function
+            // called with its arguments; a suspended one cannot be rebuilt.
+            HeapObj::Generator { frame: Some(f), state: GEN_START } => {
+                let f = (**f).clone();
+                let rfid = self.residual_fn_for(f.func);
+                let n = self.ncaptured[f.func] + self.nparams[f.func];
+                let args: Vec<RExpr> = f.locals[..n].iter().map(|v| self.mat_inline(v, heap, out, seen)).collect();
+                let this = self.mat_inline(&f.this, heap, out, seen);
+                let mut call_args = vec![this];
+                call_args.extend(args);
+                let callee = RExpr::Get(Box::new(RExpr::FnRef { rfid, caps: vec![] }), "call".into());
+                out.push(Op::Eval { dst, expr: RExpr::Call(Box::new(callee), call_args) });
+            }
             HeapObj::Generator { .. } => panic!(
-                "a generator object reaching runtime code (returned, stored in a runtime value, or used \
-                 under a loop the specializer generalizes) is not supported yet: residual generators are not implemented"
+                "a suspended generator object reaching runtime code is not supported yet (only one not \
+                 started yet can be rebuilt at runtime)"
             ),
             o @ HeapObj::Object { props, .. } if o.is_plain_object() => {
                 let rf: Vec<(String, RExpr)> = props
@@ -8933,9 +8964,20 @@ impl Js {
         seen: &mut HashMap<usize, usize>,
     ) {
         match &heap[&addr] {
+            HeapObj::Generator { frame: Some(f), state: GEN_START } => {
+                let f = (**f).clone();
+                let rfid = self.residual_fn_for(f.func);
+                let n = self.ncaptured[f.func] + self.nparams[f.func];
+                let args: Vec<RExpr> = f.locals[..n].iter().map(|v| self.mat_value(v, heap, shells, fills, seen)).collect();
+                let this = self.mat_value(&f.this, heap, shells, fills, seen);
+                let mut call_args = vec![this];
+                call_args.extend(args);
+                let callee = RExpr::Get(Box::new(RExpr::FnRef { rfid, caps: vec![] }), "call".into());
+                fills.push(Op::Eval { dst, expr: RExpr::Call(Box::new(callee), call_args) });
+            }
             HeapObj::Generator { .. } => panic!(
-                "a generator object reaching runtime code (returned, stored in a runtime value, or used \
-                 under a loop the specializer generalizes) is not supported yet: residual generators are not implemented"
+                "a suspended generator object reaching runtime code is not supported yet (only one not \
+                 started yet can be rebuilt at runtime)"
             ),
             o @ HeapObj::Object { proto, .. } => {
                 let o = o.clone();
@@ -10870,7 +10912,7 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &[CHeap]) -> JsVal
             "the Rust residual interpreter cannot resolve the runtime global `{name}`; \
              validate pass-through programs with the Node oracle"
         ),
-        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } => {
+        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
                  read / call / new / residual function / bound method; validate with the Node oracle"
@@ -10966,6 +11008,7 @@ fn fmt_rexpr(e: &RExpr) -> String {
         // A bound method decays to its (snapshotted) function value when not in
         // call position; only `do_call` reattaches the receiver.
         RExpr::BoundMethod { func, .. } => fmt_rexpr(func),
+        RExpr::Yield(e) => format!("(yield {})", fmt_rexpr(e)),
     }
 }
 
