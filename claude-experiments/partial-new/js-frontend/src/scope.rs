@@ -272,6 +272,12 @@ impl Visit for Collector {
         self.uses_this = true;
     }
 
+    // A private name `#x` refers to the binding its class declares (the
+    // lowerer's `#x`).
+    fn visit_private_name(&mut self, p: &ast::PrivateName) {
+        self.refs.insert(format!("#{}", p.name));
+    }
+
     // Declarations bind; their initializers are visited.
     fn visit_var_decl(&mut self, v: &ast::VarDecl) {
         for d in &v.decls {
@@ -503,6 +509,16 @@ impl Collector {
         if let Some(sc) = &class.super_class {
             sc.visit_with(self);
         }
+        // The private names this class declares are its own bindings.
+        let privates: BTreeSet<String> = class
+            .body
+            .iter()
+            .filter_map(|m| match m {
+                ast::ClassMember::PrivateMethod(pm) => Some(format!("#{}", pm.key.name)),
+                ast::ClassMember::PrivateProp(pp) => Some(format!("#{}", pp.key.name)),
+                _ => None,
+            })
+            .collect();
         for m in &class.body {
             let (key, info) = match m {
                 ast::ClassMember::Constructor(c) => {
@@ -548,6 +564,7 @@ impl Collector {
             if let Some(n) = name {
                 info.free.remove(n);
             }
+            info.free.retain(|n| !privates.contains(n));
             self.nested(info, false);
         }
     }

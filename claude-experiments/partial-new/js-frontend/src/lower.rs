@@ -167,6 +167,9 @@ const SCRIPT_INPUT: &str = "%input";
 
 #[derive(Default)]
 struct Compiler {
+    /// The names of the classes declaring private names (`PrivInfo::class`),
+    /// for the brand-check errors.
+    class_names: Vec<String>,
     /// Whole-script mode: the entry's parameter is `SCRIPT_INPUT`.
     script_input: bool,
     /// The top-level function being lowered is strict code (inherited by the
@@ -278,6 +281,9 @@ struct FnCtx {
     mapped_arguments: bool,
     /// Set when lowering a class constructor.
     ctor: Option<CtorInfo>,
+    /// The private names visible here (`#x`: what the enclosing classes
+    /// declare it as; its binding is the `#x` local).
+    privates: HashMap<String, PrivInfo>,
     /// The binding name an anonymous function or class being lowered right
     /// now is assigned to (`var f = function () {}` names it "f").
     name_hint: Option<String>,
@@ -308,6 +314,25 @@ struct FinRegion {
     loop_depth: usize,
     /// `break`/`continue` statements leaving the region, re-issued after it.
     deferred: Vec<ast::Stmt>,
+}
+
+/// What a private name `#x` is, in the class that declares it. A field's
+/// binding is a `WeakMap` from instances to values; a method's or accessor's
+/// is a cell holding `{b, f}` / `{b, g, s}`: the class's brand (a `WeakSet`
+/// of the objects that have its private methods) and the functions.
+#[derive(Clone, Copy, Debug)]
+struct PrivInfo {
+    kind: PrivKind,
+    is_static: bool,
+    /// The declaring class (an index into `Compiler::class_names`).
+    class: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PrivKind {
+    Field,
+    Method,
+    Accessor { get: bool, set: bool },
 }
 
 /// What lowering a class constructor needs to know.
@@ -381,6 +406,7 @@ impl FnCtx {
             arguments_slot: None,
             mapped_arguments: false,
             ctor: None,
+            privates: HashMap::new(),
             name_hint: None,
             iter_stack: Vec::new(),
             labels: Vec::new(),
@@ -1032,7 +1058,10 @@ impl Compiler {
                                 let k = self.lower_expr(&c.expr, ctx)?;
                                 out.push(Stmt::SetIndex(obj, k, value));
                             }
-                            ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+                            ast::MemberProp::PrivateName(p) => {
+                                let e = self.private_assign(obj, &p.name, value, None, ctx)?;
+                                out.push(Stmt::ExprStmt(e));
+                            }
                         }
                     }
                     ast::Expr::Ident(id) => {
@@ -1167,6 +1196,7 @@ impl Compiler {
             Name(String),
             Prop(usize, String),
             Index(usize, usize),
+            Private(usize, String),
         }
         let target = match &a.left {
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(b)) => Target::Name(b.id.sym.to_string()),
@@ -1182,7 +1212,10 @@ impl Compiler {
                         stmts.push(Stmt::Let(kb, k));
                         Target::Index(ob, kb)
                     }
-                    ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+                    ast::MemberProp::PrivateName(p) => {
+                        self.private_binding(&p.name, ctx)?; // (an undeclared name is an error here)
+                        Target::Private(ob, p.name.to_string())
+                    }
                 }
             }
             ast::AssignTarget::Pat(p) => {
@@ -1207,12 +1240,21 @@ impl Compiler {
                 Target::Name(n) => this.lower_ident(n, ctx)?,
                 Target::Prop(ob, k) => Expr::Get(Box::new(Expr::Var(*ob)), k.clone()),
                 Target::Index(ob, kb) => Expr::Index(Box::new(Expr::Var(*ob)), Box::new(Expr::Var(*kb))),
+                Target::Private(ob, n) => {
+                    let (pre, v) = this.private_get_on(*ob, n, ctx)?;
+                    Expr::Seq(pre, Box::new(v))
+                }
             })
         };
         let write = |this: &mut Self, ctx: &mut FnCtx, t: &Target, v: Expr, out: &mut Vec<Stmt>| match t {
             Target::Name(n) => this.assign_name(n, v, ctx, out),
             Target::Prop(ob, k) => out.push(Stmt::SetProp(Expr::Var(*ob), k.clone(), v)),
             Target::Index(ob, kb) => out.push(Stmt::SetIndex(Expr::Var(*ob), Expr::Var(*kb), v)),
+            Target::Private(ob, n) => {
+                let vs = ctx.fresh_slot();
+                out.push(Stmt::Let(vs, v));
+                out.extend(this.private_set_on(*ob, n, vs, ctx).expect("the private name was checked when the target was made"));
+            }
         };
         let t = ctx.fresh_slot();
         let logical = match a.op {
@@ -1409,28 +1451,107 @@ impl Compiler {
             let slot = ctx.declare_boxed("%super", false);
             stmts.push(Stmt::Let(slot, e));
         }
-        let mut instance_fields: Vec<(&ast::PropName, Option<&ast::Expr>)> = Vec::new();
+        // The private names this class declares (its heritage was evaluated
+        // outside them): a binding each (see `PrivInfo`), and the brands of
+        // the objects that have its instance / static private methods.
+        let saved_privates = ctx.privates.clone();
+        let class_index = self.class_names.len();
+        self.class_names.push(name.map(str::to_string).or_else(|| ctx.name_hint.clone()).unwrap_or_else(|| "anonymous".into()));
+        let mut declared: Vec<(String, PrivKind, bool)> = Vec::new();
+        let (mut instance_brand, mut static_brand) = (false, false);
+        for m in &class.body {
+            let (n, kind, is_static) = match m {
+                ast::ClassMember::PrivateProp(p) => (format!("#{}", p.key.name), PrivKind::Field, p.is_static),
+                ast::ClassMember::PrivateMethod(pm) => {
+                    let kind = match pm.kind {
+                        ast::MethodKind::Method => PrivKind::Method,
+                        ast::MethodKind::Getter => PrivKind::Accessor { get: true, set: false },
+                        ast::MethodKind::Setter => PrivKind::Accessor { get: false, set: true },
+                    };
+                    (format!("#{}", pm.key.name), kind, pm.is_static)
+                }
+                _ => continue,
+            };
+            if kind != PrivKind::Field {
+                if is_static { static_brand = true } else { instance_brand = true }
+            }
+            match declared.iter_mut().find(|(d, _, _)| *d == n) {
+                // A getter and a setter of one name are one accessor.
+                Some((_, PrivKind::Accessor { get, set }, _)) if matches!(kind, PrivKind::Accessor { .. }) => {
+                    let PrivKind::Accessor { get: g, set: st } = kind else { unreachable!() };
+                    *get |= g;
+                    *set |= st;
+                }
+                Some(_) => return Err(format!("duplicate private name {n}")),
+                None => declared.push((n, kind, is_static)),
+            }
+        }
+        for (n, kind, is_static) in &declared {
+            ctx.privates.insert(n.clone(), PrivInfo { kind: *kind, is_static: *is_static, class: class_index });
+            if *kind == PrivKind::Field {
+                let slot = ctx.declare_boxed(n, false);
+                stmts.push(Stmt::Let(slot, Expr::New(Box::new(Expr::Global("WeakMap".into())), vec![])));
+            } else {
+                // (Set once the methods exist, which may refer to each other.)
+                let slot = ctx.declare_boxed(n, true);
+                stmts.push(Stmt::Let(slot, Expr::Object(vec![("value".into(), Expr::Undefined)])));
+            }
+        }
+        for (brand, used) in [("%ibrand", instance_brand), ("%sbrand", static_brand)] {
+            if used {
+                let slot = ctx.declare_boxed(brand, false);
+                stmts.push(Stmt::Let(slot, Expr::New(Box::new(Expr::Global("WeakSet".into())), vec![])));
+            }
+        }
+        // Fields, in order. A computed key is evaluated once, with the
+        // methods' keys in member order, into a cell the initializer reads.
+        let mut instance_fields: Vec<FieldInit> = Vec::new();
+        let mut static_elems: Vec<StaticElem> = Vec::new();
+        let mut computed_keys: HashMap<*const ast::ClassProp, String> = HashMap::new();
         let mut ctor: Option<&ast::Constructor> = None;
         for m in &class.body {
             match m {
                 ast::ClassMember::Constructor(c) => ctor = Some(c),
-                ast::ClassMember::ClassProp(p) if !p.is_static => {
-                    if matches!(p.key, ast::PropName::Computed(_)) {
-                        return Err("computed class field names are not supported yet".into());
-                    }
-                    instance_fields.push((&p.key, p.value.as_deref()));
+                ast::ClassMember::ClassProp(p) => {
+                    let key = match &p.key {
+                        ast::PropName::Computed(_) => {
+                            let cell = format!("%fieldkey{}", computed_keys.len());
+                            let slot = ctx.declare_boxed(&cell, true);
+                            stmts.push(Stmt::Let(slot, Expr::Object(vec![("value".into(), Expr::Undefined)])));
+                            computed_keys.insert(p as *const _, cell.clone());
+                            FieldKey::Computed(cell)
+                        }
+                        k => FieldKey::Name(k),
+                    };
+                    let init = FieldInit { key, value: p.value.as_deref() };
+                    if p.is_static { static_elems.push(StaticElem::Field(init)) } else { instance_fields.push(init) }
                 }
-                ast::ClassMember::ClassProp(_) | ast::ClassMember::Method(_) | ast::ClassMember::Empty(_) => {}
-                ast::ClassMember::PrivateMethod(_) | ast::ClassMember::PrivateProp(_) => {
-                    return Err("private class members are not supported yet".into())
+                ast::ClassMember::PrivateProp(p) => {
+                    let init = FieldInit { key: FieldKey::Private(format!("#{}", p.key.name)), value: p.value.as_deref() };
+                    if p.is_static { static_elems.push(StaticElem::Field(init)) } else { instance_fields.push(init) }
                 }
-                ast::ClassMember::StaticBlock(_) => return Err("static blocks are not supported yet".into()),
+                ast::ClassMember::StaticBlock(b) => static_elems.push(StaticElem::Block(&b.body.stmts)),
+                ast::ClassMember::Method(_) | ast::ClassMember::PrivateMethod(_) | ast::ClassMember::Empty(_) => {}
                 _ => return Err("unsupported class member".into()),
             }
         }
-        let has_init = !instance_fields.is_empty();
+        let has_init = !instance_fields.is_empty() || instance_brand;
         if has_init {
-            let (fid, caps) = self.lift_arrow(&[], ArrowBody::Fields(instance_fields), ctx, LiftOpts::new(FnKind::Method).strict(true))?;
+            // (The initializer refers to these although its values may not.)
+            let mut extra: Vec<String> = instance_fields
+                .iter()
+                .filter_map(|f| match &f.key {
+                    FieldKey::Computed(c) => Some(c.clone()),
+                    FieldKey::Private(n) => Some(n.clone()),
+                    FieldKey::Name(_) => None,
+                })
+                .collect();
+            if instance_brand {
+                extra.push("%ibrand".into());
+            }
+            let mut opts = LiftOpts::new(FnKind::Method).strict(true);
+            opts.extra_free = extra;
+            let (fid, caps) = self.lift_arrow(&[], ArrowBody::Fields(instance_fields, instance_brand.then_some(class_index)), ctx, opts)?;
             let caps = self.capture_exprs(&caps, ctx)?;
             let slot = ctx.declare_boxed("%init", false);
             stmts.push(Stmt::Let(slot, Expr::Closure(fid, caps)));
@@ -1515,10 +1636,63 @@ impl Compiler {
         }
         let proto_slot = ctx.declare_boxed("%proto", false);
         stmts.push(Stmt::Let(proto_slot, Expr::Get(Box::new(Expr::Var(class_slot)), "prototype".into())));
-        // Methods and accessors: non-enumerable.
-        let mut static_fields = Vec::new();
+        // Methods and accessors: non-enumerable. (Private ones fill their
+        // name's cell; a computed field key is evaluated here, in order.)
+        let mut private_accessors: Vec<(String, bool, Option<Expr>, Option<Expr>)> = Vec::new();
         for m in &class.body {
             match m {
+                ast::ClassMember::PrivateMethod(pm) => {
+                    let n = format!("#{}", pm.key.name);
+                    let home = if pm.is_static { class_slot } else { proto_slot };
+                    ctx.push();
+                    ctx.scopes.last_mut().unwrap().insert("%home".into(), Binding { slot: home, boxed: false, mapped: None });
+                    let params: Vec<ast::Pat> = pm.function.params.iter().map(|p| p.pat.clone()).collect();
+                    let body = pm.function.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
+                    let fname = match pm.kind {
+                        ast::MethodKind::Method => n.clone(),
+                        ast::MethodKind::Getter => format!("get {n}"),
+                        ast::MethodKind::Setter => format!("set {n}"),
+                    };
+                    let mkind = if pm.function.is_generator { FnKind::Generator } else { FnKind::Method };
+                    let (fid, caps) = self.lift_arrow(
+                        &params,
+                        ArrowBody::BlockOwned(body),
+                        ctx,
+                        LiftOpts::new(mkind).strict(true).named(fname).asynchronous(pm.function.is_async),
+                    )?;
+                    let func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                    ctx.pop();
+                    match pm.kind {
+                        ast::MethodKind::Method => {
+                            let brand = ctx.resolve(if pm.is_static { "%sbrand" } else { "%ibrand" }).expect("brand declared");
+                            let cell = ctx.resolve(&n).expect("private name declared");
+                            let rec = Expr::Object(vec![("b".into(), Expr::Var(brand)), ("f".into(), func)]);
+                            stmts.push(Stmt::SetProp(Expr::Var(cell), "value".into(), rec));
+                        }
+                        kind => {
+                            let entry = match private_accessors.iter_mut().find(|a| a.0 == n) {
+                                Some(e) => e,
+                                None => {
+                                    private_accessors.push((n.clone(), pm.is_static, None, None));
+                                    private_accessors.last_mut().unwrap()
+                                }
+                            };
+                            if kind == ast::MethodKind::Getter { entry.2 = Some(func) } else { entry.3 = Some(func) }
+                        }
+                    }
+                }
+                ast::ClassMember::ClassProp(p) if computed_keys.contains_key(&(p as *const _)) => {
+                    // ToPropertyKey, once.
+                    let ast::PropName::Computed(c) = &p.key else { unreachable!() };
+                    let k = self.lower_expr(&c.expr, ctx)?;
+                    let t = ctx.fresh_slot();
+                    stmts.push(Stmt::Let(t, k));
+                    let is_symbol = Expr::Bin(Bop::Eq, Box::new(Expr::Opaque("typeof".into(), vec![Expr::Var(t)])), Box::new(Expr::Str("symbol".into())));
+                    let as_string = Expr::Call(Box::new(Expr::Global("String".into())), vec![Expr::Var(t)]);
+                    stmts.push(Stmt::If(is_symbol, vec![], vec![Stmt::Set(t, as_string)]));
+                    let cell = ctx.resolve(&computed_keys[&(p as *const _)]).expect("computed key cell declared");
+                    stmts.push(Stmt::SetProp(Expr::Var(cell), "value".into(), Expr::Var(t)));
+                }
                 ast::ClassMember::Method(m) => {
                     let home = if m.is_static { class_slot } else { proto_slot };
                     ctx.push();
@@ -1543,25 +1717,52 @@ impl Compiler {
                     };
                     stmts.push(Stmt::ExprStmt(Expr::DefineProps(Box::new(Expr::Var(home)), vec![def])));
                 }
-                ast::ClassMember::ClassProp(p) if p.is_static => static_fields.push(p),
                 _ => {}
             }
         }
-        // Static fields, in order, with `this` the class.
-        for p in static_fields {
-            ctx.push();
-            ctx.scopes.last_mut().unwrap().insert(scope::LEXICAL_THIS.into(), Binding { slot: class_slot, boxed: false, mapped: None });
-            let key = self.lower_prop_key(&p.key, ctx)?;
-            let value = match &p.value {
-                Some(v) => self.lower_expr(v, ctx)?,
-                None => Expr::Undefined,
-            };
-            ctx.pop();
-            stmts.push(Stmt::ExprStmt(Expr::DefineProps(
-                Box::new(Expr::Var(class_slot)),
-                vec![PropDef::Data { key, value, attrs: DEFAULT_ATTRS }],
-            )));
+        for (n, is_static, get, set) in private_accessors {
+            let brand = ctx.resolve(if is_static { "%sbrand" } else { "%ibrand" }).expect("brand declared");
+            let cell = ctx.resolve(&n).expect("private name declared");
+            let rec = Expr::Object(vec![
+                ("b".into(), Expr::Var(brand)),
+                ("g".into(), get.unwrap_or(Expr::Undefined)),
+                ("s".into(), set.unwrap_or(Expr::Undefined)),
+            ]);
+            stmts.push(Stmt::SetProp(Expr::Var(cell), "value".into(), rec));
         }
+        // The static private methods' brand, then the static fields and
+        // blocks in order, with `this` the class.
+        if static_brand {
+            let b = ctx.resolve("%sbrand").expect("brand declared");
+            stmts.push(Stmt::ExprStmt(Self::coll_call(Expr::Var(b), "add", vec![Expr::Var(class_slot)])));
+        }
+        for el in static_elems {
+            match el {
+                StaticElem::Field(f) => {
+                    ctx.push();
+                    ctx.scopes.last_mut().unwrap().insert(scope::LEXICAL_THIS.into(), Binding { slot: class_slot, boxed: false, mapped: None });
+                    let out = self.define_field(Expr::Var(class_slot), &f, ctx);
+                    ctx.pop();
+                    stmts.extend(out?);
+                }
+                StaticElem::Block(body) => {
+                    ctx.push();
+                    ctx.scopes.last_mut().unwrap().insert("%home".into(), Binding { slot: class_slot, boxed: false, mapped: None });
+                    let lifted = self.lift_arrow(&[], ArrowBody::BlockOwned(body.to_vec()), ctx, LiftOpts::new(FnKind::Method).strict(true));
+                    let (fid, caps) = match lifted {
+                        Ok(x) => x,
+                        Err(e) => {
+                            ctx.pop();
+                            return Err(e);
+                        }
+                    };
+                    let block = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                    ctx.pop();
+                    stmts.push(Stmt::ExprStmt(Expr::Call(Box::new(Expr::Get(Box::new(block), "call".into())), vec![Expr::Var(class_slot)])));
+                }
+            }
+        }
+        ctx.privates = saved_privates;
         ctx.pop();
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(class_slot))))
     }
@@ -1731,7 +1932,7 @@ impl Compiler {
             ArrowBody::Block(s) => scope::analyze(&param_refs, scope::Body::Stmts(s), is_arrow).free,
             ArrowBody::BlockOwned(s) => scope::analyze(&param_refs, scope::Body::Stmts(s), is_arrow).free,
             ArrowBody::Expr(e) => scope::analyze(&param_refs, scope::Body::Expr(e), is_arrow).free,
-            ArrowBody::Fields(fs) => {
+            ArrowBody::Fields(fs, _) => {
                 let stmts = field_value_stmts(fs);
                 scope::analyze(&[], scope::Body::Stmts(&stmts), false).free
             }
@@ -1761,6 +1962,7 @@ impl Compiler {
 
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.ctor = opts.ctor;
+        ctx.privates = enclosing.privates.clone();
         let own_directive = match &body {
             ArrowBody::Block(st) => has_use_strict(st),
             ArrowBody::BlockOwned(st) => has_use_strict(st),
@@ -1789,8 +1991,9 @@ impl Compiler {
                 let ret = ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(e.clone())) });
                 self.lower_function_body(&mut ctx, &param_refs, std::slice::from_ref(&ret), is_arrow)?
             }
-            ArrowBody::Fields(fs) => {
-                // Instance field initializers: define each on `this`, in order.
+            ArrowBody::Fields(fs, brand) => {
+                // InitializeInstanceElements: the private methods' brand, then
+                // each field on `this`, in order.
                 let analysis = field_value_stmts(&fs);
                 let mut body = self.lower_function_body(&mut ctx, &[], &[], false)?;
                 if scope::analyze(&[], scope::Body::Stmts(&analysis), false).nested_free.contains(scope::LEXICAL_THIS)
@@ -1799,17 +2002,22 @@ impl Compiler {
                     let slot = ctx.declare_var(scope::LEXICAL_THIS);
                     body.insert(0, Stmt::Let(slot, Expr::This));
                 }
-                for (key, value) in fs {
-                    let key = self.lower_prop_key(key, &mut ctx)?;
-                    let value = match value {
-                        Some(v) => self.lower_expr(v, &mut ctx)?,
-                        None => Expr::Undefined,
-                    };
+                if let Some(class) = brand {
+                    let b = ctx.resolve_binding("%ibrand").ok_or("internal: private brand not captured")?.read();
                     let this = self.lower_this(&ctx);
-                    body.push(Stmt::ExprStmt(Expr::DefineProps(
-                        Box::new(this),
-                        vec![PropDef::Data { key, value, attrs: DEFAULT_ATTRS }],
-                    )));
+                    body.push(Stmt::If(
+                        Self::coll_call(b.clone(), "has", vec![this.clone()]),
+                        vec![Self::throw_type_error(format!(
+                            "Cannot initialize private methods of class {} twice on the same object",
+                            self.class_names[class]
+                        ))],
+                        vec![],
+                    ));
+                    body.push(Stmt::ExprStmt(Self::coll_call(b, "add", vec![this])));
+                }
+                for f in fs {
+                    let this = self.lower_this(&ctx);
+                    body.extend(self.define_field(this, &f, &mut ctx)?);
                 }
                 body
             }
@@ -2388,8 +2596,9 @@ impl Compiler {
                                     Expr::Index(Box::new(obj.clone()), Box::new(idx.clone()));
                                 out.push(Stmt::SetIndex(obj, idx, Expr::Bin(op, Box::new(to_num(cur)), one)));
                             }
-                            ast::MemberProp::PrivateName(_) => {
-                                return Err("private fields are not supported".into())
+                            ast::MemberProp::PrivateName(p) => {
+                                let e = self.private_update(obj, &p.name, op, true, ctx)?;
+                                out.push(Stmt::ExprStmt(e));
                             }
                         }
                     }
@@ -2477,8 +2686,11 @@ impl Compiler {
                                 });
                                 out.push(Stmt::SetIndex(obj, idx, value));
                             }
-                            ast::MemberProp::PrivateName(_) => {
-                                return Err("private fields are not supported".into())
+                            ast::MemberProp::PrivateName(p) => {
+                                let f = |old: Expr, r: Expr| combine_assign(&op_combine, r, || old);
+                                let combine: Option<&dyn Fn(Expr, Expr) -> Expr> = if op_combine.is_some() { Some(&f) } else { None };
+                                let e = self.private_assign(obj, &p.name, rhs, combine, ctx)?;
+                                out.push(Stmt::ExprStmt(e));
                             }
                         }
                     }
@@ -2527,7 +2739,7 @@ impl Compiler {
                         out.push(Stmt::DeleteIndex(obj, idx));
                     }
                     ast::MemberProp::PrivateName(_) => {
-                        return Err("private fields are not supported".into())
+                        return Err("`delete` of a private name is a SyntaxError".into())
                     }
                 }
             }
@@ -2548,6 +2760,12 @@ impl Compiler {
             ast::Expr::Lit(lit) => lower_lit(lit),
             ast::Expr::Ident(id) => self.lower_ident(id.sym.as_str(), ctx),
             ast::Expr::Paren(p) => self.lower_expr(&p.expr, ctx),
+            // `#x in obj`: does `obj` have the private name?
+            ast::Expr::Bin(b) if b.op == ast::BinaryOp::In && matches!(&*b.left, ast::Expr::PrivateName(_)) => {
+                let ast::Expr::PrivateName(p) = &*b.left else { unreachable!() };
+                let obj = self.lower_expr(&b.right, ctx)?;
+                self.private_in(&p.name, obj, ctx)
+            }
             ast::Expr::Bin(b) => {
                 // Operators we model and constant-fold:
                 let modeled = match b.op {
@@ -2632,7 +2850,7 @@ impl Compiler {
                         let key = match &m.prop {
                             ast::MemberProp::Ident(id) => Expr::Str(id.sym.to_string()),
                             ast::MemberProp::Computed(c) => self.lower_expr(&c.expr, ctx)?,
-                            ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+                            ast::MemberProp::PrivateName(_) => return Err("`delete` of a private name is a SyntaxError".into()),
                         };
                         Ok(Expr::DeleteValue(Box::new(obj), Box::new(key)))
                     }
@@ -2663,7 +2881,7 @@ impl Compiler {
                         let idx = self.lower_expr(&c.expr, ctx)?;
                         Ok(Expr::Index(Box::new(obj), Box::new(idx)))
                     }
-                    ast::MemberProp::PrivateName(_) => Err("private fields are not supported".into()),
+                    ast::MemberProp::PrivateName(p) => self.private_get(obj, &p.name, ctx),
                 }
             }
             ast::Expr::Array(a) => {
@@ -2954,9 +3172,7 @@ impl Compiler {
                                 let idx = self.lower_expr(&c.expr, ctx)?;
                                 Expr::Index(Box::new(obj), Box::new(idx))
                             }
-                            ast::MemberProp::PrivateName(_) => {
-                                return Err("private fields are not supported".into())
-                            }
+                            ast::MemberProp::PrivateName(p) => return self.private_update(obj, &p.name, op, u.prefix, ctx),
                         }
                     }
                     _ => return Err("`++`/`--` on an unsupported target".into()),
@@ -3035,7 +3251,15 @@ impl Compiler {
                         ast::MemberProp::Computed(cp) => {
                             Expr::Index(Box::new(Expr::Var(t)), Box::new(self.lower_expr(&cp.expr, ctx)?))
                         }
-                        ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+                        ast::MemberProp::PrivateName(p) => {
+                            let (pre, f) = self.private_get_on(t, &p.name, ctx)?;
+                            let mut stmts = vec![Stmt::Let(t, o)];
+                            stmts.extend(pre);
+                            let elems: Vec<&ast::ExprOrSpread> = c.args.iter().collect();
+                            let arr = self.lower_spread_array(&elems, ctx)?;
+                            let call = Expr::Call(Box::new(Expr::Get(Box::new(f), "apply".into())), vec![Expr::Var(t), arr]);
+                            return Ok(Expr::Seq(stmts, Box::new(call)));
+                        }
                     };
                     (vec![Stmt::Let(t, o)], func, Expr::Var(t))
                 }
@@ -3061,6 +3285,18 @@ impl Compiler {
                 let mut call_args = vec![self.lower_this(ctx)];
                 call_args.extend(args);
                 return Ok(Expr::Call(Box::new(Expr::Get(Box::new(method), "call".to_string())), call_args));
+            }
+            // `o.#m(args)`: the private member called with `o` as `this`.
+            ast::Callee::Expr(e) if matches!(unparen(e), ast::Expr::Member(m) if matches!(m.prop, ast::MemberProp::PrivateName(_))) => {
+                let ast::Expr::Member(m) = unparen(e) else { unreachable!() };
+                let ast::MemberProp::PrivateName(p) = &m.prop else { unreachable!() };
+                let o = self.lower_expr(&m.obj, ctx)?;
+                let t = ctx.fresh_slot();
+                let (mut pre, f) = self.private_get_on(t, &p.name, ctx)?;
+                pre.insert(0, Stmt::Let(t, o));
+                let mut call_args = vec![Expr::Var(t)];
+                call_args.extend(args);
+                return Ok(Expr::Seq(pre, Box::new(Expr::Call(Box::new(Expr::Get(Box::new(f), "call".to_string())), call_args))));
             }
             ast::Callee::Expr(e) => self.lower_expr(e, ctx)?,
             _ => return Err("`import(...)` is not supported".into()),
@@ -3094,11 +3330,209 @@ impl Compiler {
         self.chain_rest(base, &links, true, ctx)
     }
 
+    /// DefineField: the field `f` on `target` (its value evaluated now, an
+    /// anonymous function named after the key).
+    fn define_field(&mut self, target: Expr, f: &FieldInit, ctx: &mut FnCtx) -> R<Vec<Stmt>> {
+        let named: Option<String> = match &f.key {
+            FieldKey::Name(ast::PropName::Num(n)) => Some(JsNum(n.value).to_js_string()),
+            FieldKey::Name(k) => Some(prop_name(k)?),
+            FieldKey::Private(n) => Some(n.clone()),
+            FieldKey::Computed(_) => None,
+        };
+        let value = match (f.value, named) {
+            (Some(v), Some(n)) => self.lower_named(v, &n, ctx)?,
+            (Some(v), None) => self.lower_expr(v, ctx)?,
+            (None, _) => Expr::Undefined,
+        };
+        Ok(match &f.key {
+            FieldKey::Name(k) => {
+                let key = self.lower_prop_key(k, ctx)?;
+                vec![Stmt::ExprStmt(Expr::DefineProps(Box::new(target), vec![PropDef::Data { key, value, attrs: DEFAULT_ATTRS }]))]
+            }
+            FieldKey::Computed(cell) => {
+                let key = ctx.resolve_binding(cell).ok_or("internal: computed field key not captured")?.read();
+                vec![Stmt::ExprStmt(Expr::DefineProps(
+                    Box::new(target),
+                    vec![PropDef::Data { key: PropKey::Computed(key), value, attrs: DEFAULT_ATTRS }],
+                ))]
+            }
+            // PrivateFieldAdd.
+            FieldKey::Private(n) => {
+                let map = ctx.resolve_binding(n).ok_or("internal: private field not captured")?.read();
+                let (t, v) = (ctx.fresh_slot(), ctx.fresh_slot());
+                vec![
+                    Stmt::Let(t, target),
+                    Stmt::Let(v, value),
+                    Stmt::If(
+                        Self::coll_call(map.clone(), "has", vec![Expr::Var(t)]),
+                        vec![Self::throw_type_error(format!("Cannot initialize {n} twice on the same object"))],
+                        vec![],
+                    ),
+                    Stmt::ExprStmt(Self::coll_call(map, "set", vec![Expr::Var(t), Expr::Var(v)])),
+                ]
+            }
+        })
+    }
+
+    /// The private name `#name` here: what it is and its binding.
+    fn private_binding(&self, name: &str, ctx: &FnCtx) -> R<(PrivInfo, Binding)> {
+        let n = format!("#{name}");
+        let info = ctx.privates.get(&n).copied().ok_or_else(|| format!("private name {n} is not declared in an enclosing class"))?;
+        let b = ctx.resolve_binding(&n).ok_or_else(|| format!("internal: private name {n} has no binding here"))?;
+        Ok((info, b))
+    }
+
+    /// The TypeError of a failed brand check of `#name` (as V8 words it).
+    fn brand_error(&self, info: PrivInfo, name: &str, write: bool) -> String {
+        let class = &self.class_names[info.class];
+        match (info.kind, info.is_static, write) {
+            (PrivKind::Field, _, false) => format!("Cannot read private member #{name} from an object whose class did not declare it"),
+            (PrivKind::Field, _, true) => format!("Cannot write private member #{name} to an object whose class did not declare it"),
+            (_, false, _) => format!("Receiver must be an instance of class {class}"),
+            (_, true, _) => format!("Receiver must be class {class}"),
+        }
+    }
+
+    /// `if (!test) throw new TypeError(msg)`.
+    fn type_error_unless(test: Expr, msg: String) -> Stmt {
+        Stmt::If(Expr::Opaque("!".into(), vec![test]), vec![Self::throw_type_error(msg)], vec![])
+    }
+
+    fn throw_type_error(msg: String) -> Stmt {
+        Stmt::Throw(Expr::New(Box::new(Expr::Global("TypeError".into())), vec![Expr::Str(msg)]))
+    }
+
+    /// `m.call(t, args...)` for a method of a built-in collection.
+    fn coll_call(coll: Expr, m: &str, args: Vec<Expr>) -> Expr {
+        Expr::Call(Box::new(Expr::Get(Box::new(coll), m.into())), args)
+    }
+
+    /// Does the object in `t` have private name `#name` (its brand check)?
+    fn private_has(kind: PrivKind, b: Binding, t: usize) -> Expr {
+        match kind {
+            PrivKind::Field => Self::coll_call(b.read(), "has", vec![Expr::Var(t)]),
+            _ => Self::coll_call(Expr::Get(Box::new(b.read()), "b".into()), "has", vec![Expr::Var(t)]),
+        }
+    }
+
+    /// `t.#name` (PrivateGet), the object already in slot `t`: the statements
+    /// (the brand check) and the value.
+    fn private_get_on(&self, t: usize, name: &str, ctx: &FnCtx) -> R<(Vec<Stmt>, Expr)> {
+        let (info, b) = self.private_binding(name, ctx)?;
+        let kind = info.kind;
+        let mut stmts = vec![Self::type_error_unless(Self::private_has(kind, b, t), self.brand_error(info, name, false))];
+        let v = match kind {
+            PrivKind::Field => Self::coll_call(b.read(), "get", vec![Expr::Var(t)]),
+            PrivKind::Method => Expr::Get(Box::new(b.read()), "f".into()),
+            PrivKind::Accessor { get, .. } => {
+                if !get {
+                    stmts.push(Self::throw_type_error(format!("'#{name}' was defined without a getter")));
+                }
+                Expr::Call(Box::new(Expr::Get(Box::new(Expr::Get(Box::new(b.read()), "g".into())), "call".into())), vec![Expr::Var(t)])
+            }
+        };
+        Ok((stmts, v))
+    }
+
+    /// `t.#name = v` (PrivateSet), the object in slot `t` and the value in
+    /// slot `v` (both evaluated already): the statements.
+    fn private_set_on(&self, t: usize, name: &str, v: usize, ctx: &FnCtx) -> R<Vec<Stmt>> {
+        let (info, b) = self.private_binding(name, ctx)?;
+        let kind = info.kind;
+        let mut stmts = vec![Self::type_error_unless(Self::private_has(kind, b, t), self.brand_error(info, name, true))];
+        match kind {
+            PrivKind::Field => stmts.push(Stmt::ExprStmt(Self::coll_call(b.read(), "set", vec![Expr::Var(t), Expr::Var(v)]))),
+            PrivKind::Method => stmts.push(Self::throw_type_error(format!("Private method '#{name}' is not writable"))),
+            PrivKind::Accessor { set, .. } => {
+                if !set {
+                    stmts.push(Self::throw_type_error(format!("'#{name}' was defined without a setter")));
+                } else {
+                    stmts.push(Stmt::ExprStmt(Expr::Call(
+                        Box::new(Expr::Get(Box::new(Expr::Get(Box::new(b.read()), "s".into())), "call".into())),
+                        vec![Expr::Var(t), Expr::Var(v)],
+                    )));
+                }
+            }
+        }
+        Ok(stmts)
+    }
+
+    /// `obj.#name`.
+    fn private_get(&mut self, obj: Expr, name: &str, ctx: &mut FnCtx) -> R<Expr> {
+        let t = ctx.fresh_slot();
+        let (mut stmts, v) = self.private_get_on(t, name, ctx)?;
+        stmts.insert(0, Stmt::Let(t, obj));
+        Ok(Expr::Seq(stmts, Box::new(v)))
+    }
+
+    /// `obj.#name = <value>` (or a compound form: `combine` makes the new
+    /// value from the old): its value is the value assigned.
+    fn private_assign(&mut self, obj: Expr, name: &str, rhs: Expr, combine: Option<&dyn Fn(Expr, Expr) -> Expr>, ctx: &mut FnCtx) -> R<Expr> {
+        let (t, v) = (ctx.fresh_slot(), ctx.fresh_slot());
+        let mut stmts = vec![Stmt::Let(t, obj)];
+        let value = match combine {
+            Some(f) => {
+                let (pre, old) = self.private_get_on(t, name, ctx)?;
+                stmts.extend(pre);
+                let o = ctx.fresh_slot();
+                stmts.push(Stmt::Let(o, old));
+                f(Expr::Var(o), rhs)
+            }
+            None => rhs,
+        };
+        stmts.push(Stmt::Let(v, value));
+        stmts.extend(self.private_set_on(t, name, v, ctx)?);
+        Ok(Expr::Seq(stmts, Box::new(Expr::Var(v))))
+    }
+
+    /// `++obj.#name` / `obj.#name--` ...: the old value converted to a
+    /// number, then the new one written; the value is the new (prefix) or
+    /// the old (postfix) number.
+    fn private_update(&mut self, obj: Expr, name: &str, op: Bop, prefix: bool, ctx: &mut FnCtx) -> R<Expr> {
+        let (t, old, new) = (ctx.fresh_slot(), ctx.fresh_slot(), ctx.fresh_slot());
+        let mut stmts = vec![Stmt::Let(t, obj)];
+        let (pre, cur) = self.private_get_on(t, name, ctx)?;
+        stmts.extend(pre);
+        stmts.push(Stmt::Let(old, Expr::Bin(Bop::Sub, Box::new(cur), Box::new(Expr::Num(JsNum::int(0))))));
+        stmts.push(Stmt::Let(new, Expr::Bin(op, Box::new(Expr::Var(old)), Box::new(Expr::Num(JsNum::int(1))))));
+        stmts.extend(self.private_set_on(t, name, new, ctx)?);
+        Ok(Expr::Seq(stmts, Box::new(Expr::Var(if prefix { new } else { old }))))
+    }
+
+    /// `#name in obj`.
+    fn private_in(&mut self, name: &str, obj: Expr, ctx: &mut FnCtx) -> R<Expr> {
+        let (info, b) = self.private_binding(name, ctx)?;
+        let kind = info.kind;
+        let t = ctx.fresh_slot();
+        let typeof_is = |k: &str| Expr::Bin(Bop::Eq, Box::new(Expr::Opaque("typeof".into(), vec![Expr::Var(t)])), Box::new(Expr::Str(k.into())));
+        let is_object = Expr::Opaque(
+            "||".into(),
+            vec![
+                Expr::Opaque("&&".into(), vec![typeof_is("object"), Expr::Bin(Bop::Ne, Box::new(Expr::Var(t)), Box::new(Expr::Null))]),
+                typeof_is("function"),
+            ],
+        );
+        let msg = Expr::Bin(
+            Bop::Add,
+            Box::new(Expr::Str(format!("Cannot use 'in' operator to search for '#{name}' in "))),
+            Box::new(Expr::Call(Box::new(Expr::Global("String".into())), vec![Expr::Var(t)])),
+        );
+        let stmts = vec![
+            Stmt::Let(t, obj),
+            Stmt::If(
+                Expr::Opaque("!".into(), vec![is_object]),
+                vec![Stmt::Throw(Expr::New(Box::new(Expr::Global("TypeError".into())), vec![msg]))],
+                vec![],
+            ),
+        ];
+        Ok(Expr::Seq(stmts, Box::new(Self::private_has(kind, b, t))))
+    }
+
     fn chain_member(&mut self, obj: Expr, prop: &ast::MemberProp, ctx: &mut FnCtx) -> R<Expr> {
         Ok(match prop {
             ast::MemberProp::Ident(id) => Expr::Get(Box::new(obj), id.sym.to_string()),
             ast::MemberProp::Computed(c) => Expr::Index(Box::new(obj), Box::new(self.lower_expr(&c.expr, ctx)?)),
-            ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+            ast::MemberProp::PrivateName(p) => self.private_get(obj, &p.name, ctx)?,
         })
     }
 
@@ -3202,18 +3636,39 @@ enum ArrowBody<'a> {
     Block(&'a [ast::Stmt]),
     BlockOwned(Vec<ast::Stmt>),
     Expr(&'a ast::Expr),
-    /// A class's instance field initializers (key, value).
-    Fields(Vec<(&'a ast::PropName, Option<&'a ast::Expr>)>),
+    /// A class's instance initializer: its private methods' brand (when it
+    /// has some: the class, see `Compiler::class_names`), then its fields in
+    /// order.
+    Fields(Vec<FieldInit<'a>>, Option<usize>),
+}
+
+/// A class field: its key and initializer.
+struct FieldInit<'a> {
+    key: FieldKey<'a>,
+    value: Option<&'a ast::Expr>,
+}
+
+enum FieldKey<'a> {
+    /// A literal key.
+    Name(&'a ast::PropName),
+    /// A computed key, evaluated at class definition into this cell.
+    Computed(String),
+    /// A private name (`#x`).
+    Private(String),
+}
+
+/// A class's static element, run in order at class definition with `this`
+/// the class.
+enum StaticElem<'a> {
+    Field(FieldInit<'a>),
+    Block(&'a [ast::Stmt]),
 }
 
 /// Expression statements of field initializer values (for name analysis).
-fn field_value_stmts(fs: &[(&ast::PropName, Option<&ast::Expr>)]) -> Vec<ast::Stmt> {
+fn field_value_stmts(fs: &[FieldInit]) -> Vec<ast::Stmt> {
     let mut out = Vec::new();
-    for (k, v) in fs {
-        if let ast::PropName::Computed(c) = k {
-            out.push(ast::Stmt::Expr(ast::ExprStmt { span: Default::default(), expr: c.expr.clone() }));
-        }
-        if let Some(v) = v {
+    for f in fs {
+        if let Some(v) = &f.value {
             out.push(ast::Stmt::Expr(ast::ExprStmt { span: Default::default(), expr: Box::new((*v).clone()) }));
         }
     }

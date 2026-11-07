@@ -4002,7 +4002,19 @@ fn is_iterator_kind(kind: &str) -> bool {
 /// (`alive` false), so a live iterator's position is unaffected, as in the
 /// spec's entry list.
 fn collection_stride(kind: &str) -> usize {
-    if kind == "Map" { 3 } else { 2 }
+    if matches!(kind, "Map" | "WeakMap") { 3 } else { 2 }
+}
+
+/// The modeled collections: `Map` and `Set`, and `WeakMap` and `WeakSet`
+/// (the same entry lists; their keys are objects, and they are neither
+/// iterable nor sized).
+fn is_collection(kind: &str) -> bool {
+    matches!(kind, "Map" | "Set" | "WeakMap" | "WeakSet")
+}
+
+/// The strong collection whose entry layout and semantics a collection uses.
+fn collection_base(kind: &str) -> &str {
+    kind.strip_prefix("Weak").unwrap_or(kind)
 }
 
 /// `SameValueZero` of two static values; `None` when one is dynamic.
@@ -4227,6 +4239,22 @@ fn builtin_typeof(g: &str) -> Option<&'static str> {
     }
 }
 
+/// The `typeof` of a residual expression's value when its form decides it:
+/// a `+` with a string operand is a string, a comparison a boolean, `typeof`
+/// a string. (The operands still run; this is only the result's type.)
+fn rexpr_typeof(e: &RExpr) -> Option<&'static str> {
+    match e {
+        RExpr::Str(_) => Some("string"),
+        RExpr::Num(_) => Some("number"),
+        RExpr::Bool(_) => Some("boolean"),
+        RExpr::Bin(Bop::Add, a, b) if rexpr_typeof(a) == Some("string") || rexpr_typeof(b) == Some("string") => Some("string"),
+        RExpr::Bin(Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne, _, _) => Some("boolean"),
+        RExpr::Opaque(op, _) if op == "typeof" => Some("string"),
+        RExpr::Opaque(op, xs) if op == "!" && xs.len() == 1 => Some("boolean"),
+        _ => None,
+    }
+}
+
 /// `typeof C.prototype` for a standard built-in constructor `C` (a plain
 /// built-in function has no `prototype`; `Function.prototype` is a function).
 fn builtin_prototype_typeof(g: &str) -> Option<&'static str> {
@@ -4330,7 +4358,7 @@ fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
         let i8proto = RExpr::Get(Box::new(RExpr::Global("Int8Array".into())), "prototype".into());
         return Some(RExpr::Get(Box::new(RExpr::Call(Box::new(get_proto), vec![i8proto])), method.to_string()));
     }
-    if !matches!(base, "Object" | "Function" | "Array" | "String" | "Map" | "Set" | "RegExp") {
+    if !matches!(base, "Object" | "Function" | "Array" | "String" | "Map" | "Set" | "WeakMap" | "WeakSet" | "RegExp") {
         return None;
     }
     Some(RExpr::Get(
@@ -5340,16 +5368,17 @@ impl Client for Js {
                             true
                         }
                         // A modeled Map/Set: `size`, and its methods.
-                        HeapObj::Builtin { kind, data } if kind == "Map" || kind == "Set" => {
+                        HeapObj::Builtin { kind, data } if is_collection(kind) => {
                             let stride = collection_stride(kind);
-                            if k == "size" {
+                            if k == "size" && !kind.starts_with("Weak") {
                                 let n = data.chunks(stride).filter(|c| c[stride - 1] == Abs::Bool(true)).count();
                                 return self.push(s, Abs::Num(JsNum::int(n as i64)));
                             }
-                            let methods: &[&str] = if kind == "Map" {
-                                &["get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries"]
-                            } else {
-                                &["add", "has", "delete", "clear", "forEach", "keys", "values", "entries"]
+                            let methods: &[&str] = match kind.as_str() {
+                                "Map" => &["get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries"],
+                                "Set" => &["add", "has", "delete", "clear", "forEach", "keys", "values", "entries"],
+                                "WeakMap" => &["get", "set", "has", "delete"],
+                                _ => &["add", "has", "delete"],
                             };
                             if methods.contains(&k.as_str()) {
                                 let b = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.{k}"), data: vec![] });
@@ -6140,6 +6169,12 @@ impl Client for Js {
                 if op == "typeof" {
                     if let [Abs::Dyn(RExpr::Global(g))] = operands.as_slice() {
                         if let Some(t) = builtin_typeof(g).filter(|_| self.pristine(g)) {
+                            return self.push(s, Abs::Str(t.to_string()));
+                        }
+                    }
+                    // An expression whose result type is known.
+                    if let [Abs::Dyn(e)] = operands.as_slice() {
+                        if let Some(t) = rexpr_typeof(e) {
                             return self.push(s, Abs::Str(t.to_string()));
                         }
                     }
@@ -7205,6 +7240,8 @@ impl Js {
         }
         match (g, args.first()) {
             ("String", None) => Some(Abs::Str(String::new())),
+            // (A runtime string is itself.)
+            ("String", Some(v @ Abs::Dyn(e))) if rexpr_typeof(e) == Some("string") => Some(v.clone()),
             ("String", Some(v)) => self.to_string_static(s, v).map(Abs::Str),
             ("Number", None) => Some(Abs::Num(JsNum::int(0))),
             ("Number", Some(v)) => self.to_number_static(s, v).map(Abs::Num),
@@ -7347,6 +7384,8 @@ impl Js {
             "Map" if matches!(callee, Abs::Dyn(_)) => Some("Map"),
             "RegExp" if matches!(callee, Abs::Dyn(_)) => Some("RegExp"),
             "Set" if matches!(callee, Abs::Dyn(_)) => Some("Set"),
+            "WeakMap" if matches!(callee, Abs::Dyn(_)) => Some("WeakMap"),
+            "WeakSet" if matches!(callee, Abs::Dyn(_)) => Some("WeakSet"),
             _ => None,
         }
     }
@@ -7406,7 +7445,9 @@ impl Js {
             }
             // `new Map(entries)` / `new Set(values)` from nothing or a static
             // array (of static `[key, value]` arrays for a Map).
-            "Map" | "Set" => {
+            "Map" | "Set" | "WeakMap" | "WeakSet" => {
+                let weak = name.starts_with("Weak");
+                let name = collection_base(name);
                 let items: Vec<Abs> = match args.first() {
                     None | Some(Abs::Undef) | Some(Abs::Null) => vec![],
                     Some(Abs::Ref(a)) => match &s.heap[a] {
@@ -7424,6 +7465,9 @@ impl Js {
                     } else {
                         (it, Abs::Undef)
                     };
+                    if weak && !matches!(k, Abs::Ref(_)) {
+                        return None; // a TypeError at runtime
+                    }
                     let k = collection_key(k);
                     match collection_find(name, &data, &k)? {
                         Some(i) => {
@@ -7440,7 +7484,8 @@ impl Js {
                         }
                     }
                 }
-                let addr = s.alloc(HeapObj::Builtin { kind: name.to_string(), data });
+                let kind = if weak { format!("Weak{name}") } else { name.to_string() };
+                let addr = s.alloc(HeapObj::Builtin { kind, data });
                 Some(Abs::Ref(addr))
             }
             _ => None,
@@ -8180,9 +8225,15 @@ impl Js {
         // A method of a modeled Map/Set.
         if let (Abs::Ref(addr), Abs::Ref(recv)) = (&callee, &this) {
             if let (HeapObj::Builtin { kind: mk, .. }, HeapObj::Builtin { kind: ck, .. }) = (&s.heap[addr], &s.heap[recv]) {
-                if (ck == "Map" || ck == "Set") && mk.starts_with(&format!("{ck}.prototype.")) {
+                if is_collection(ck) && mk.starts_with(&format!("{ck}.prototype.")) {
                     let (ck, m, recv) = (ck.clone(), mk[ck.len() + ".prototype.".len()..].to_string(), *recv);
-                    if m == "forEach" {
+                    // (A weak collection's key must be an object: anything
+                    // else is a TypeError for `set`/`add`, left to runtime.)
+                    let weak_key_ok = !ck.starts_with("Weak") || !matches!(m.as_str(), "set" | "add") || matches!(args.first(), Some(Abs::Ref(_)));
+                    let ck = collection_base(&ck).to_string();
+                    if !weak_key_ok {
+                        // (falls through to the runtime call)
+                    } else if m == "forEach" {
                         if let Some(&fid) = self.collection_prelude.get(&format!("{ck}.forEach")) {
                             let f = s.alloc(HeapObj::closure(fid, vec![]));
                             let n = args.len();
@@ -10495,7 +10546,7 @@ impl Js {
                 out.extend(self.iterator_rebuild(dst, addr, &kind, &data, &data_r));
             }
             // `new Map([[k, v], ...])` / `new Set([v, ...])` of the live entries.
-            HeapObj::Builtin { kind, data } if kind == "Map" || kind == "Set" => {
+            HeapObj::Builtin { kind, data } if is_collection(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let stride = collection_stride(&kind);
                 let mut items = Vec::new();
@@ -10504,7 +10555,7 @@ impl Js {
                         continue;
                     }
                     let k = self.mat_inline(&c[0], heap, out, seen);
-                    if kind == "Map" {
+                    if stride == 3 {
                         let v = self.mat_inline(&c[1], heap, out, seen);
                         let pair = self.aux_var(17, addr, j);
                         out.push(Op::NewArray { dst: pair, elems: vec![k, v] });
@@ -10759,7 +10810,7 @@ impl Js {
                 fills.extend(self.iterator_rebuild(dst, addr, &kind, &data, &data_r));
             }
             // An empty `new Map()` / `new Set()` shell, filled entry by entry.
-            HeapObj::Builtin { kind, data } if kind == "Map" || kind == "Set" => {
+            HeapObj::Builtin { kind, data } if is_collection(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let stride = collection_stride(&kind);
                 shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(kind.clone())), vec![]) });
@@ -10768,7 +10819,7 @@ impl Js {
                         continue;
                     }
                     let k = self.mat_value(&c[0], heap, shells, fills, seen);
-                    let (m, args) = if kind == "Map" {
+                    let (m, args) = if stride == 3 {
                         ("set", vec![k, self.mat_value(&c[1], heap, shells, fills, seen)])
                     } else {
                         ("add", vec![k])
