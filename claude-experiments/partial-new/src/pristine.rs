@@ -15,7 +15,9 @@
 //!   own making, with a static key naming a built-in global (the target could
 //!   be the global object);
 //! - a write with a computed key to such a target: it could write any name
-//!   on the global object ("wild").
+//!   on the global object ("wild");
+//! - a prototype change of a built-in (of any other object, the global one
+//!   included, it rebinds no built-in).
 //!
 //! The driver re-specializes with the written names (all of them, when wild)
 //! treated as unknown runtime values until no assumption conflicts.
@@ -268,9 +270,17 @@ fn scan_expr(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, w: &mut Writes) {
                     write(t, args.get(1).and_then(static_key).as_deref(), defs, w);
                 }
             }
-            Some("Object.defineProperties") | Some("Object.assign") | Some("Object.setPrototypeOf") | Some("Reflect.setPrototypeOf") => {
+            Some("Object.defineProperties") | Some("Object.assign") => {
                 if let Some(t) = args.first() {
                     write(t, None, defs, w);
+                }
+            }
+            // A prototype change binds no property: it changes a built-in
+            // only when its target is one (not the global object, whose
+            // built-ins are own properties).
+            Some("Object.setPrototypeOf") | Some("Reflect.setPrototypeOf") => {
+                if let Some(Target::Builtin { root, global_object: false }) = args.first().map(|t| classify(t, defs, 0)) {
+                    w.names.insert(root);
                 }
             }
             _ => {}

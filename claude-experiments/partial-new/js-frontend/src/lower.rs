@@ -1473,15 +1473,44 @@ impl Compiler {
         let caps = self.capture_exprs(&caps, ctx)?;
         stmts.push(Stmt::Let(class_slot, Expr::Closure(fid, caps)));
         if derived {
+            // ClassDefinitionEvaluation: `extends null` gives the prototype
+            // no parent (the constructor keeps `Function.prototype`); else
+            // the superclass must be a constructor whose `prototype` is an
+            // object or null: C.__proto__ = Super, C.prototype.__proto__ =
+            // Super.prototype.
             let sup = ctx.resolve("%super").unwrap();
-            // C.__proto__ = Super; C.prototype.__proto__ = Super.prototype
-            stmts.push(Stmt::ExprStmt(Expr::DefineProps(
-                Box::new(Expr::Var(class_slot)),
-                vec![PropDef::Proto(Expr::Var(sup))],
-            )));
+            let parent = ctx.fresh_slot();
+            let type_error = |msg: &str| {
+                Stmt::Throw(Expr::New(Box::new(Expr::Global("TypeError".into())), vec![Expr::Str(msg.into())]))
+            };
+            let typeof_is = |e: Expr, t: &str| {
+                Expr::Bin(Bop::Eq, Box::new(Expr::Opaque("typeof".into(), vec![e])), Box::new(Expr::Str(t.into())))
+            };
+            let not = |e: Expr| Expr::Opaque("!".into(), vec![e]);
+            stmts.push(Stmt::Let(parent, Expr::Null));
+            stmts.push(Stmt::If(
+                Expr::Bin(Bop::Eq, Box::new(Expr::Var(sup)), Box::new(Expr::Null)),
+                vec![],
+                vec![
+                    Stmt::If(not(typeof_is(Expr::Var(sup), "function")), vec![type_error("Class extends value is not a constructor or null")], vec![]),
+                    Stmt::Set(parent, Expr::Get(Box::new(Expr::Var(sup)), "prototype".into())),
+                    Stmt::If(
+                        not(Expr::Opaque(
+                            "||".into(),
+                            vec![
+                                Expr::Bin(Bop::Eq, Box::new(Expr::Var(parent)), Box::new(Expr::Null)),
+                                Expr::Opaque("||".into(), vec![typeof_is(Expr::Var(parent), "object"), typeof_is(Expr::Var(parent), "function")]),
+                            ],
+                        )),
+                        vec![type_error("Class extends value does not have valid prototype property")],
+                        vec![],
+                    ),
+                    Stmt::ExprStmt(Expr::DefineProps(Box::new(Expr::Var(class_slot)), vec![PropDef::Proto(Expr::Var(sup))])),
+                ],
+            ));
             stmts.push(Stmt::ExprStmt(Expr::DefineProps(
                 Box::new(Expr::Get(Box::new(Expr::Var(class_slot)), "prototype".into())),
-                vec![PropDef::Proto(Expr::Get(Box::new(Expr::Var(sup)), "prototype".into()))],
+                vec![PropDef::Proto(Expr::Var(parent))],
             )));
         }
         let proto_slot = ctx.declare_boxed("%proto", false);

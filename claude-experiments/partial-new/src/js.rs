@@ -3244,6 +3244,31 @@ impl Js {
         rfid
     }
 
+    /// Is `v` an unmodified built-in object: a standard global function or
+    /// namespace, or a standard constructor's `prototype`?
+    fn builtin_object(&self, v: &Abs) -> bool {
+        match v {
+            Abs::Dyn(RExpr::Global(g)) => matches!(builtin_typeof(g), Some("function" | "object")) && self.pristine(g),
+            Abs::Dyn(RExpr::Get(c, k)) => matches!((&**c, k.as_str()), (RExpr::Global(g), "prototype")
+                if builtin_prototype_typeof(g).is_some() && self.pristine(g)),
+            _ => false,
+        }
+    }
+
+    /// `may_throw`, knowing the built-ins assumed unmodified: reading a
+    /// standard constructor's `prototype` (a data property of a function)
+    /// cannot throw then.
+    fn throws(&self, e: &RExpr) -> bool {
+        if let RExpr::Get(c, k) = e {
+            if let (RExpr::Global(g), "prototype") = (&**c, k.as_str()) {
+                if builtin_prototype_typeof(g).is_some() && self.pristine(g) {
+                    return false;
+                }
+            }
+        }
+        may_throw(e)
+    }
+
     /// See `ResidualFn::args_var`.
     fn args_var(&self, fid: usize, rfid: usize) -> Option<usize> {
         if self.arguments_slot[fid].is_none() || self.ncaptured[fid] == 0 {
@@ -4169,6 +4194,20 @@ fn builtin_typeof(g: &str) -> Option<&'static str> {
     }
 }
 
+/// `typeof C.prototype` for a standard built-in constructor `C` (a plain
+/// built-in function has no `prototype`; `Function.prototype` is a function).
+fn builtin_prototype_typeof(g: &str) -> Option<&'static str> {
+    match g {
+        "Function" => Some("function"),
+        "Object" | "Array" | "Number" | "Boolean" | "String" | "Symbol" | "Date" | "Promise" | "RegExp" | "Error"
+        | "AggregateError" | "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError" | "URIError"
+        | "ArrayBuffer" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array"
+        | "Float32Array" | "Float64Array" | "Uint8ClampedArray" | "BigUint64Array" | "BigInt64Array" | "DataView"
+        | "Map" | "BigInt" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "TextDecoder" | "TextEncoder" => Some("object"),
+        _ => None,
+    }
+}
+
 /// The elements of an array-like whose list this model knows
 /// (CreateListFromArrayLike): an array's elements (a hole reads `undefined`),
 /// or an arguments object's while its `length` is a static index and every
@@ -4971,7 +5010,7 @@ impl Client for Js {
                 //     conditionally/late-read store delays it past intervening
                 //     effects — both observable divergences. Emitting the whole RHS
                 //     (not the inner access) keeps short-circuiting intact.
-                let throws = matches!(&v, Abs::Dyn(e) if may_throw(e));
+                let throws = matches!(&v, Abs::Dyn(e) if self.throws(e));
                 let eager = self.eager_stores.get() && s.frames.len() == 1;
                 //  3. a LARGE dynamic RHS: binding it once keeps every later use of
                 //     the slot from copying the whole expression (copies multiply,
@@ -5029,7 +5068,7 @@ impl Client for Js {
                 // the residual would silently skip the exception the original
                 // raises. A discarded value that cannot throw is dropped as before.
                 if let Abs::Dyn(rexpr) = &v {
-                    if may_throw(rexpr) {
+                    if self.throws(rexpr) {
                         self.forbid_residual_in_try(s, "a discarded may-throw expression");
                         let dst = Js::discard_var(pc);
                         out.push(Op::Eval { dst, expr: rexpr.clone() });
@@ -5060,6 +5099,15 @@ impl Client for Js {
                 {
                     let eq = static_strict_eq(&a, &b);
                     return self.push(s, Abs::Bool(if *op == Bop::Eq { eq } else { !eq }));
+                }
+                // An unmodified built-in function or namespace object is no
+                // primitive: strictly unequal to every one.
+                if matches!(op, Bop::Eq | Bop::Ne) {
+                    let builtin_obj = |v: &Abs| self.builtin_object(v);
+                    let primitive = |v: &Abs| matches!(v, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null);
+                    if (builtin_obj(&a) && primitive(&b)) || (primitive(&a) && builtin_obj(&b)) {
+                        return self.push(s, Abs::Bool(*op == Bop::Ne));
+                    }
                 }
                 // Otherwise a heap object reaching a primitive context escapes to
                 // a residual reference and the operator residualizes.
@@ -5811,7 +5859,8 @@ impl Client for Js {
                             RExpr::Bin(Bop::Eq, Box::new(RExpr::Opaque("typeof".into(), vec![p_r.clone()])), Box::new(RExpr::Str(k.into())))
                         };
                         let guard = RExpr::Opaque("||".into(), vec![ty("object"), ty("function")]);
-                        out.push(Op::Eval { dst: self.aux_var(9, pc, 0), expr: RExpr::Opaque("&&".into(), vec![guard, call]) });
+                        let expr = if self.builtin_object(&proto) { call } else { RExpr::Opaque("&&".into(), vec![guard, call]) };
+                        out.push(Op::Eval { dst: self.aux_var(9, pc, 0), expr });
                         *s.top_mut().ostack.last_mut().unwrap() = Abs::Dyn(obj_r);
                     }
                 }
@@ -6015,6 +6064,14 @@ impl Client for Js {
                             return self.push(s, Abs::Str(t.to_string()));
                         }
                     }
+                    // A built-in constructor's `prototype`.
+                    if let [Abs::Dyn(RExpr::Get(c, k))] = operands.as_slice() {
+                        if let (RExpr::Global(g), "prototype") = (&**c, k.as_str()) {
+                            if let Some(t) = builtin_prototype_typeof(g).filter(|_| self.pristine(g)) {
+                                return self.push(s, Abs::Str(t.to_string()));
+                            }
+                        }
+                    }
                 }
                 // `key in obj` folds to a static boolean when both are static:
                 // the membership decision is exactly what an interpreter's memo
@@ -6184,7 +6241,7 @@ impl Client for Js {
                 // residualized and the exception caught at runtime). Taint the
                 // probe before the handlers are discarded below; a no-op when no
                 // handler is active.
-                if matches!(&v, Abs::Dyn(e) if may_throw(e)) {
+                if matches!(&v, Abs::Dyn(e) if self.throws(e)) {
                     self.forbid_residual_in_try(s, "a may-throw return value");
                 }
                 // A `return` out of a `try` discards that frame's handlers.
@@ -8255,7 +8312,7 @@ impl Js {
                         "parseInt" => 2,
                         _ => usize::MAX,
                     };
-                    let droppable = |a: &Abs| !matches!(a, Abs::Dyn(e) if may_throw(e));
+                    let droppable = |a: &Abs| !matches!(a, Abs::Dyn(e) if self.throws(e));
                     if used != usize::MAX
                         && self.pristine(g)
                         && list.iter().skip(used).all(droppable)
@@ -10870,7 +10927,7 @@ impl Js {
     /// may never be materialized (a dead object), so the exception the read
     /// raises in the original must be committed here, at the write.
     fn emit_if_maythrow(&self, s: &mut State, pc: usize, i: usize, v: Abs, out: &mut Vec<Op>) -> Abs {
-        if matches!(&v, Abs::Dyn(e) if may_throw(e)) {
+        if matches!(&v, Abs::Dyn(e) if self.throws(e)) {
             self.forbid_residual_in_try(s, "a may-throw heap write/element");
             let dst = Js::elem_var(pc, i);
             self.emit_temp(s, dst, v.to_rexpr(), pc, out);
