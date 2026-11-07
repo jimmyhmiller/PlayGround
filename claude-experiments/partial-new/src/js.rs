@@ -2794,6 +2794,7 @@ impl Js {
         let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
         keep.insert(self.input_var());
         keep.insert(ARGUMENTS_VAR_ID);
+        crate::inline::drop_number_coercions(main, &keep);
         crate::inline::inline_temps(main, &keep);
         crate::coalesce::coalesce_vars(main, &keep);
         for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
@@ -2805,6 +2806,7 @@ impl Js {
             for j in 0..rf.nparams {
                 keep.insert(residual_param_var_id(rfid, j));
             }
+            crate::inline::drop_number_coercions(&mut rf.body, &keep);
             crate::inline::inline_temps(&mut rf.body, &keep);
             crate::coalesce::coalesce_vars(&mut rf.body, &keep);
         }

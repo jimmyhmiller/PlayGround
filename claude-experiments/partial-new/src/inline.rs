@@ -300,3 +300,129 @@ fn inline_program(
         }
     }
 }
+
+/// Drop `x - 0` (ToNumber) where `x` is certainly a Number.
+///
+/// A variable is a Number when every definition of it assigns a Number
+/// expression, found as the greatest fixpoint: start from every variable
+/// defined only by assignments, drop any with a definition that is not a
+/// Number expression given the rest, repeat. Parameters and other variables
+/// bound from outside (`keep`) are unknown. `x - 0` is exactly `x` for a
+/// Number (including `-0` and `NaN`); for a BigInt it would throw, which is
+/// why a merely numeric operand does not qualify.
+pub fn drop_number_coercions(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
+    let mut defs: HashMap<usize, Vec<Option<RExpr>>> = HashMap::new();
+    collect_defs(prog, &mut defs);
+    let mut num: HashSet<usize> = defs
+        .iter()
+        .filter(|(v, ds)| !keep.contains(v) && ds.iter().all(|d| d.is_some()))
+        .map(|(v, _)| *v)
+        .collect();
+    loop {
+        let drop: Vec<usize> = num
+            .iter()
+            .copied()
+            .filter(|v| defs[v].iter().any(|d| !is_number(d.as_ref().unwrap(), &num)))
+            .collect();
+        if drop.is_empty() {
+            break;
+        }
+        for v in drop {
+            num.remove(&v);
+        }
+    }
+    rewrite_program(prog, &num);
+}
+
+/// Each variable's definitions: the assigned expression, or `None` for a
+/// definition that is not an expression (a fresh object or array, a catch
+/// binding).
+fn collect_defs(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, Vec<Option<RExpr>>>) {
+    for b in &prog.blocks {
+        for op in &b.ops {
+            match op {
+                Op::Assign { var, expr } | Op::Eval { dst: var, expr } => defs.entry(*var).or_default().push(Some(expr.clone())),
+                Op::NewObject { dst, .. } | Op::NewArray { dst, .. } => defs.entry(*dst).or_default().push(None),
+                Op::Try { body, catch_slot, catch_body } => {
+                    if let Some(c) = catch_slot {
+                        defs.entry(*c).or_default().push(None);
+                    }
+                    collect_defs(body, defs);
+                    collect_defs(catch_body, defs);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Is `e` certainly a Number (when it evaluates without throwing)?
+fn is_number(e: &RExpr, num: &HashSet<usize>) -> bool {
+    use crate::js::Bop;
+    match e {
+        RExpr::Num(_) => true,
+        RExpr::Var(v) => num.contains(v),
+        // With a Number operand the result is a Number (mixing in a BigInt
+        // throws); `>>>` never yields a BigInt.
+        RExpr::Bin(Bop::UShr, _, _) => true,
+        RExpr::Bin(Bop::Sub | Bop::Mul | Bop::Shl | Bop::Shr | Bop::BitAnd | Bop::BitOr | Bop::BitXor, a, b) => {
+            is_number(a, num) || is_number(b, num)
+        }
+        RExpr::Bin(Bop::Add, a, b) => is_number(a, num) && is_number(b, num),
+        RExpr::Opaque(op, xs) => match (op.as_str(), xs.as_slice()) {
+            ("/" | "%" | "**", [a, b]) => is_number(a, num) || is_number(b, num),
+            ("+", [_]) => true,
+            ("-" | "~", [a]) => is_number(a, num),
+            ("?:", [_, a, b]) => is_number(a, num) && is_number(b, num),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn rewrite(e: &mut RExpr, num: &HashSet<usize>) {
+    for_each_child_mut(e, &mut |c| rewrite(c, num));
+    if let RExpr::Bin(crate::js::Bop::Sub, a, b) = e {
+        if matches!(&**b, RExpr::Num(n) if n.f() == 0.0 && !n.f().is_sign_negative()) && is_number(a, num) {
+            *e = std::mem::replace(&mut **a, RExpr::Undef);
+        }
+    }
+}
+
+fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
+    match e {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) => {}
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
+            f(a);
+            f(b);
+        }
+        RExpr::Get(o, _) | RExpr::Yield(o) => f(o),
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter_mut().for_each(|x| f(x)),
+        RExpr::Call(c, xs) | RExpr::New(c, xs) => {
+            f(c);
+            xs.iter_mut().for_each(|x| f(x));
+        }
+        RExpr::BoundMethod { func, recv } => {
+            f(func);
+            f(recv);
+        }
+        RExpr::ObjectLit(fs) => fs.iter_mut().for_each(|(_, x)| f(x)),
+    }
+}
+
+fn rewrite_program(prog: &mut Program<Op, Cond>, num: &HashSet<usize>) {
+    for b in &mut prog.blocks {
+        for op in b.ops.iter_mut() {
+            if let Op::Try { body, catch_body, .. } = op {
+                rewrite_program(body, num);
+                rewrite_program(catch_body, num);
+            }
+            for e in op_exprs_mut(op) {
+                rewrite(e, num);
+            }
+        }
+        if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &mut b.term {
+            rewrite(e, num);
+        }
+    }
+}
