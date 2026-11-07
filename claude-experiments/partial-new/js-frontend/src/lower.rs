@@ -12,7 +12,7 @@
 //! `for..of`/`for..in`, `&&`/`||`, `/`, `%`, classes, `try`, regex, `null`,
 //! non-integer numbers, destructuring). No silent fallbacks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use partial::js::{
     Bop, Clause, Expr, FnKind, FuncDef, PropDef, PropKey, Stmt, ATTR_CONFIGURABLE, ATTR_ENUMERABLE, ATTR_WRITABLE,
@@ -35,6 +35,35 @@ pub fn compile(src: &str) -> R<Vec<FuncDef>> {
 /// the dynamic input). The entry becomes function 0, named `main` for the
 /// engine; a script's own `main` (if any) is then an ordinary function.
 pub fn compile_with_entry(src: &str, entry: &str) -> R<Vec<FuncDef>> {
+    compile_full(src, entry).map(|(fs, _)| fs)
+}
+
+/// The source of a lifted function, for emitting an escaped closure as its
+/// original code (see `codegen`): the AST node, the captured variables in
+/// capture order with whether each is a boxed cell, the globals it names, and
+/// whether it is strict code.
+#[derive(Clone)]
+pub struct FnSource {
+    pub node: FnNode,
+    pub captures: Vec<(String, bool)>,
+    pub globals: BTreeSet<String>,
+    pub strict: bool,
+}
+
+/// The syntactic form of a lifted function.
+#[derive(Clone)]
+pub enum FnNode {
+    /// A function declaration (`own_name: None`: its name is a binding of the
+    /// enclosing scope) or expression (`own_name`: bound inside it).
+    Function { func: ast::Function, own_name: Option<ast::Ident> },
+    Arrow(ast::ArrowExpr),
+    /// A method of an object literal.
+    Method(ast::MethodProp),
+}
+
+/// `compile_with_entry`, with each function's source (`None` for declared
+/// top-level functions and synthesized ones), indexed by fid.
+pub fn compile_full(src: &str, entry: &str) -> R<(Vec<FuncDef>, Vec<Option<FnSource>>)> {
     let module = crate::parse(src)?;
     reject_unsupported(&module)?;
     let script_strict = {
@@ -70,7 +99,7 @@ pub fn compile_with_entry(src: &str, entry: &str) -> R<Vec<FuncDef>> {
         c.script_input = true;
         c.add_prelude()?;
         c.lower_declared()?;
-        return Ok(c.finish());
+        return Ok(c.finish_with_sources());
     }
     if explicit_main {
     } else if !module_body.is_empty() {
@@ -83,7 +112,7 @@ pub fn compile_with_entry(src: &str, entry: &str) -> R<Vec<FuncDef>> {
     }
     c.add_prelude()?;
     c.lower_declared()?;
-    Ok(c.finish())
+    Ok(c.finish_with_sources())
 }
 
 /// Constructs that are not modeled at all, rejected up front (rather than
@@ -149,6 +178,8 @@ struct Compiler {
     /// Lowered declared functions (fid 0..decls.len()), then lifted functions.
     declared: Vec<FuncDef>,
     lifted: Vec<FuncDef>,
+    /// The source of each lifted function (aligned with `lifted`).
+    lifted_sources: Vec<Option<FnSource>>,
 }
 
 struct DeclFn {
@@ -266,11 +297,13 @@ struct LiftOpts {
     /// Bindings to capture although the body's names don't mention them
     /// (`%init`, `%super`, which constructor lowering references).
     extra_free: Vec<String>,
+    /// The function's syntax, when it can be emitted as source.
+    source: Option<FnNode>,
 }
 
 impl LiftOpts {
     fn new(kind: FnKind) -> Self {
-        LiftOpts { kind, is_async: false, name: String::new(), strict: false, ctor: None, extra_free: vec![] }
+        LiftOpts { kind, is_async: false, name: String::new(), strict: false, ctor: None, extra_free: vec![], source: None }
     }
     fn named(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
@@ -282,6 +315,10 @@ impl LiftOpts {
     }
     fn asynchronous(mut self, is_async: bool) -> Self {
         self.is_async = is_async;
+        self
+    }
+    fn source(mut self, node: FnNode) -> Self {
+        self.source = Some(node);
         self
     }
 }
@@ -1384,9 +1421,11 @@ impl Compiler {
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(class_slot))))
     }
 
-    fn finish(mut self) -> Vec<FuncDef> {
+    fn finish_with_sources(mut self) -> (Vec<FuncDef>, Vec<Option<FnSource>>) {
+        let mut sources: Vec<Option<FnSource>> = vec![None; self.declared.len()];
+        sources.append(&mut self.lifted_sources);
         self.declared.append(&mut self.lifted);
-        self.declared
+        (self.declared, sources)
     }
 
     /// Create the `{value: undefined}` cells for this function's own boxed vars,
@@ -1456,7 +1495,10 @@ impl Compiler {
             None => return Err(format!("function `{name}` without a body")),
         };
         let kind = if f.function.is_generator { FnKind::Generator } else { FnKind::Normal };
-        let opts = LiftOpts::new(kind).named(name).asynchronous(f.function.is_async);
+        let opts = LiftOpts::new(kind)
+            .named(name)
+            .asynchronous(f.function.is_async)
+            .source(FnNode::Function { func: (*f.function).clone(), own_name: None });
         let (fid, captures) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, opts)?;
         let caps = self.capture_exprs(&captures, ctx)?;
         Ok(Expr::Closure(fid, caps))
@@ -1561,6 +1603,7 @@ impl Compiler {
         }
         free.sort();
         let visible = enclosing.visible_names();
+        let globals: BTreeSet<String> = free.iter().filter(|n| !visible.contains(*n)).cloned().collect();
         let captures: Vec<(String, bool)> = free
             .into_iter()
             .filter(|n| visible.contains(n))
@@ -1617,6 +1660,12 @@ impl Compiler {
             }
         };
         let fid = self.decls.len() + self.lifted.len();
+        self.lifted_sources.push(opts.source.clone().map(|node| FnSource {
+            node,
+            captures: captures.clone(),
+            globals: globals.clone(),
+            strict: ctx.strict,
+        }));
         self.lifted.push(FuncDef {
             name: leak(opts.name.clone()),
             nslots: ctx.max_slot.max(ncaptured + nparams),
@@ -2463,7 +2512,10 @@ impl Compiler {
                                 let params: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
                                 let body = m.function.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
                                 let mkind = if m.function.is_generator { FnKind::Generator } else { FnKind::Method };
-                                let opts = LiftOpts::new(mkind).named(method_name(&key, "")).asynchronous(m.function.is_async);
+                                let opts = LiftOpts::new(mkind)
+                                    .named(method_name(&key, ""))
+                                    .asynchronous(m.function.is_async)
+                                    .source(FnNode::Method(m.clone()));
                                 let (fid, caps) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, opts)?;
                                 let value = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
                                 defs.push(PropDef::Data { key, value, attrs: DEFAULT_ATTRS });
@@ -2504,7 +2556,7 @@ impl Compiler {
                     ast::BlockStmtOrExpr::Expr(e) => ArrowBody::Expr(e),
                 };
                 let hint = ctx.name_hint.take().unwrap_or_default();
-                let opts = LiftOpts::new(FnKind::Arrow).named(hint).asynchronous(a.is_async);
+                let opts = LiftOpts::new(FnKind::Arrow).named(hint).asynchronous(a.is_async).source(FnNode::Arrow(a.clone()));
                 let (fid, captures) = self.lift_arrow(&a.params, body, ctx, opts)?;
                 let caps = self.capture_exprs(&captures, ctx)?;
                 Ok(Expr::Closure(fid, caps))
@@ -2534,7 +2586,10 @@ impl Compiler {
                         let hint = ctx.name_hint.take().unwrap_or_default();
                         let name = f.ident.as_ref().map(|i| i.sym.to_string()).unwrap_or(hint);
                         let kind = if f.function.is_generator { FnKind::Generator } else { FnKind::Normal };
-                        let opts = LiftOpts::new(kind).named(name).asynchronous(f.function.is_async);
+                        let opts = LiftOpts::new(kind)
+                            .named(name)
+                            .asynchronous(f.function.is_async)
+                            .source(FnNode::Function { func: (*f.function).clone(), own_name: f.ident.clone() });
                         self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx, opts)?
                     };
                 let caps = self.capture_exprs(&captures, ctx)?;

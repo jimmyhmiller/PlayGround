@@ -2503,6 +2503,9 @@ impl Js {
 
 /// A generated residual function: `function __rf{id}(cap.., param..) { body }`.
 pub struct ResidualFn {
+    /// The source function it specializes (`None` for a generator's resume
+    /// function, which starts mid-body).
+    pub fid: Option<usize>,
     pub ncaptured: usize,
     pub nparams: usize,
     /// The residual variables bound to its parameters, in order: the
@@ -2523,6 +2526,9 @@ pub struct ResidualFn {
     pub generator: bool,
     /// An async function.
     pub is_async: bool,
+    /// Strict code (its residual must be too: `this`, writes to undeclared or
+    /// read-only targets).
+    pub strict: bool,
 }
 
 impl Js {
@@ -2861,6 +2867,11 @@ impl Js {
         true
     }
 
+    /// Is the entry function strict code (then `main` is emitted strict)?
+    pub fn main_is_strict(&self) -> bool {
+        self.fn_strict[self.main]
+    }
+
     /// Is the entry function async (then `main` is emitted `async`)?
     pub fn main_is_async(&self) -> bool {
         self.is_async[self.main]
@@ -2921,6 +2932,7 @@ impl Js {
         let mut param_vars: Vec<usize> = (0..self.ncaptured[fid]).map(|i| residual_cap_var_id(rfid, i)).collect();
         param_vars.extend((0..self.nparams[fid]).map(|j| residual_param_var_id(rfid, j)));
         self.residual_fns.borrow_mut().push(ResidualFn {
+            fid: Some(fid),
             ncaptured: self.ncaptured[fid],
             nparams: self.nparams[fid],
             param_vars,
@@ -2931,6 +2943,7 @@ impl Js {
             used_as_value: false,
             generator: self.fn_kinds[fid] == FnKind::Generator,
             is_async: self.is_async[fid],
+            strict: self.fn_strict[fid],
         });
 
         let ncap = self.ncaptured[fid];
@@ -3041,6 +3054,7 @@ impl Js {
         let param_vars: Vec<usize> = (0..nslots + nostack).map(|j| self.aux_var(30, rfid, j)).collect();
         let sent = self.aux_var(31, rfid, 0);
         self.residual_fns.borrow_mut().push(ResidualFn {
+            fid: None,
             ncaptured: 0,
             nparams: nslots + nostack,
             param_vars: param_vars.clone(),
@@ -3051,6 +3065,7 @@ impl Js {
             used_as_value: false,
             generator: true,
             is_async: false,
+            strict: self.fn_strict[fid],
         });
         let locals: Vec<Abs> = param_vars[..nslots].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
         let mut ostack: Vec<Abs> = param_vars[nslots..].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
@@ -7574,6 +7589,13 @@ impl Js {
                         a.extend(arg_rs);
                         RExpr::Call(Box::new(RExpr::Get(Box::new(callee_r), "call".to_string())), a)
                     }
+                    // A call without a receiver whose callee is a member read
+                    // (a function held in a cell, `var f = o.m; f()`) is a
+                    // plain call: `(0, o.m)(args)`, not the method call.
+                    None if matches!(&callee_r, RExpr::Get(..) | RExpr::Index(..)) => RExpr::Call(
+                        Box::new(RExpr::Opaque(",".into(), vec![RExpr::Num(JsNum::int(0)), callee_r])),
+                        arg_rs,
+                    ),
                     _ => RExpr::Call(Box::new(callee_r), arg_rs),
                 };
                 let dst = Js::opaque_call_var(pc);

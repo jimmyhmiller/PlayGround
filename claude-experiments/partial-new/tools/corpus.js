@@ -8,6 +8,7 @@
 // Each corpus file is a plain script defining `main(input)`. Header comments:
 //   // inputs: [<JSON values>]     inputs main is called with (required)
 //   // async: true                 main's result is awaited (microtasks run) before comparing
+//   // after: <expression>         evaluated after main in the same context (runs escaped functions at runtime)
 //   // forbid: <regex>             the residual must not match (a folding claim)
 //   // max-lines: <n>              the residual must have at most n lines
 //
@@ -70,7 +71,7 @@ async function observeAsync(code, input) {
   return { ok: vm.runInContext('JSON.stringify(__out) === undefined ? "<" + typeof __out + ">" : JSON.stringify(__out)', ctx) };
 }
 
-function observe(code, input) {
+function observe(code, input, after) {
   const sandbox = { console: { log() {} } };
   const ctx = vm.createContext(sandbox);
   try {
@@ -81,10 +82,17 @@ function observe(code, input) {
   try {
     ctx.__in = JSON.parse(JSON.stringify(input));
     vm.runInContext('globalThis.__out = __main(__in);', ctx, { timeout: TIMEOUT_MS });
-    const out = vm.runInContext(
+    let out = vm.runInContext(
       'Object.is(__out, -0) ? "-0" : (typeof __out === "number" && !isFinite(__out)) ? String(__out) : JSON.stringify(__out) === undefined ? "<" + typeof __out + ">" : JSON.stringify(__out)',
       ctx,
     );
+    if (after) {
+      try {
+        out += ' | after: ' + JSON.stringify(vm.runInContext(after, ctx, { timeout: TIMEOUT_MS }));
+      } catch (e) {
+        out += ' | after threw: ' + String((e && e.message) || e);
+      }
+    }
     return { ok: out };
   } catch (e) {
     if (e && e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return { timeout: true };
@@ -136,8 +144,9 @@ for (const f of files) {
   let detail = '';
   for (const inp of inputs) {
     const isAsync = header(src, 'async') === 'true';
-    const a = isAsync ? await observeAsync(src, inp) : observe(src, inp);
-    const b = isAsync ? await observeAsync(residual, inp) : observe(residual, inp);
+    const after = header(src, 'after');
+    const a = isAsync ? await observeAsync(src, inp) : observe(src, inp, after);
+    const b = isAsync ? await observeAsync(residual, inp) : observe(residual, inp, after);
     if (b.loaderr) {
       verdict = 'CRASH';
       detail = 'residual failed to load: ' + b.loaderr;

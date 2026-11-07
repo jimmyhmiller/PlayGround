@@ -31,7 +31,16 @@ fn base_js(e: &RExpr) -> String {
 ///
 /// With `short_names`, each function's variables and labels get the shortest
 /// names free in it (see `ShortNames`); otherwise variables print as `v<id>`.
-pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, short_names: bool) -> String {
+/// `sources` holds each function's source (by fid, see `lower::compile_full`):
+/// an escaped closure is emitted from it when that is smaller than its
+/// specialized body (see `source_mode`).
+pub fn program_to_js(
+    vm: &Js,
+    main_prog: &Program<Op, Cond>,
+    input_var: usize,
+    short_names: bool,
+    sources: &[Option<crate::lower::FnSource>],
+) -> String {
     let mut s = String::new();
     // Residual functions some code calls directly (`__rf<id>(captures...,
     // args...)`), as opposed to only through closure values.
@@ -67,12 +76,29 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
             && !flat_refs.contains(&rfid)
             && !program_reads_var(&rf.body, partial::js::ARGUMENTS_VAR_ID)
             && matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator);
+        let src = rf.fid.and_then(|f| sources.get(f)).and_then(|o| o.as_ref());
+        // A closure used only as a value can be its original source instead.
+        let from_source = if rf.used_as_value && rf.ncaptured > 0 && !flat_refs.contains(&rfid) {
+            src.and_then(|src| crate::source_mode::factory(rfid, &rf.js_name, src))
+        } else {
+            None
+        };
         if nested {
-            let _ = writeln!(s, "{}", nested_factory(rfid, rf, short_names));
+            let spec = nested_factory(rfid, rf, short_names);
+            let pick = match from_source {
+                Some(f) if js_size(&f) < js_size(&spec) => f,
+                _ => spec,
+            };
+            let _ = writeln!(s, "{pick}");
+            continue;
+        }
+        if let Some(f) = from_source {
+            // (The specialized form here is a flat function plus a factory.)
+            let _ = writeln!(s, "{f}");
             continue;
         }
         if !rf.used_as_value || rf.ncaptured > 0 {
-            let _ = writeln!(s, "{}", render_function(&flat, &params, usize::MAX, &rf.body, short_names));
+            let _ = writeln!(s, "{}", render_function(&flat, &params, usize::MAX, &rf.body, short_names, rf.strict));
             if rf.used_as_value {
                 let _ = writeln!(s, "{}", closure_factory(rfid, rf));
             }
@@ -84,25 +110,29 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
         let globals = program_globals(&rf.body);
         let name = rf.js_name.as_str();
         let len = rf.js_length;
+        // Strict code: the directive in the function itself, or (when its
+        // parameters past `length` are defaulted) in an enclosing function.
+        let wrap_strict = rf.strict && len < params.len();
         let value = match rf.kind {
             // Arrows and methods are not constructors and have no
             // `prototype`: a method of a literal is the same kind of function,
             // and its key gives it any name.
             FnKind::Arrow | FnKind::Method => {
                 let (key, access) = method_key(name);
-                let f = render_function(&format!("{asy}{star}{key}"), &params, len, &rf.body, short_names);
-                format!("var __rf{rfid} = {{{}}}{access};", f.trim_end())
+                let f = render_function(&format!("{asy}{star}{key}"), &params, len, &rf.body, short_names, rf.strict);
+                strict_value(rfid, &format!("{{{}}}{access}", f.trim_end()), wrap_strict)
             }
             _ if name.is_empty() => {
-                let f = render_function(&format!("{asy}function{star}"), &params, len, &rf.body, short_names);
-                format!("var __rf{rfid} = (0, {});", f.trim_end())
+                let f = render_function(&format!("{asy}function{star}"), &params, len, &rf.body, short_names, rf.strict);
+                strict_value(rfid, &format!("(0, {})", f.trim_end()), wrap_strict)
             }
             _ if binding_name_ok(name) && !globals.contains(name) => {
-                let f = render_function(&format!("{asy}function{star} {name}"), &params, len, &rf.body, short_names);
-                format!("var __rf{rfid} = {};", f.trim_end())
+                let f = render_function(&format!("{asy}function{star} {name}"), &params, len, &rf.body, short_names, rf.strict);
+                strict_value(rfid, f.trim_end(), wrap_strict)
             }
             _ => {
-                let f = render_function(&flat, &params, len, &rf.body, short_names);
+                // (No defaults here: a declaration takes its own directive.)
+                let f = render_function(&flat, &params, usize::MAX, &rf.body, short_names, rf.strict);
                 format!(
                     "{}\nObject.defineProperty(__rf{rfid}, \"name\", {{ value: {} }});",
                     f.trim_end(),
@@ -110,10 +140,14 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
                 )
             }
         };
+        let value = match src.and_then(|src| crate::source_mode::value(rfid, name, src)) {
+            Some(v) if js_size(&v) < js_size(&value) => v,
+            _ => value,
+        };
         let _ = writeln!(s, "{value}\n");
     }
     let main_head = if vm.main_is_async() { "async function main" } else { "function main" };
-    let _ = write!(s, "{}", render_function(main_head, &[input_var], usize::MAX, main_prog, short_names));
+    let _ = write!(s, "{}", render_function(main_head, &[input_var], usize::MAX, main_prog, short_names, vm.main_is_strict()));
     // Runtime helpers the residual uses.
     if s.contains("__pe_forInKeys(") {
         s = format!(
@@ -121,6 +155,21 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
         );
     }
     s
+}
+
+/// `var __rf<rfid> = <expr>;`, the expression created in a strict function
+/// when `wrap_strict` (so a function with defaulted parameters is strict code).
+fn strict_value(rfid: usize, expr: &str, wrap_strict: bool) -> String {
+    if wrap_strict {
+        format!("var __rf{rfid} = (function () {{\n  \"use strict\";\n  return {expr};\n}})();")
+    } else {
+        format!("var __rf{rfid} = {expr};")
+    }
+}
+
+/// The size of JavaScript text without whitespace (how output size is compared).
+fn js_size(code: &str) -> usize {
+    code.chars().filter(|c| !c.is_whitespace()).count()
 }
 
 /// `__mk<rfid>(captures...)` holding the closure's body: it returns a
@@ -151,6 +200,7 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
         let reserved: Vec<&str> = if own_name { vec![name] } else { vec![] };
         SHORT.with(|n| *n.borrow_mut() = Some(ShortNames::for_function(&all, &rf.body, &reserved)));
     }
+    STRICT.with(|c| c.set(rf.strict));
     let cap_list: Vec<String> = caps.iter().map(|v| var_js(*v)).collect();
     let param_list: Vec<String> = params
         .iter()
@@ -166,6 +216,11 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
     SHORT.with(|n| *n.borrow_mut() = None);
     let ps = param_list.join(", ");
     let mut out = format!("function __mk{rfid}({}) {{\n", cap_list.join(", "));
+    if rf.strict {
+        // (The returned function may have defaulted parameters: it inherits
+        // the factory's strictness.)
+        out.push_str("  \"use strict\";\n");
+    }
     if is_method {
         let (key, access) = method_key(name);
         let _ = write!(out, "  return {{{asy}{star}{key}({ps}) {{\n{body}  }}}}{access};\n");
@@ -300,13 +355,16 @@ fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
     }
     let params = ps.join(", ");
     let fwd = format!("__rf{rfid}.call(this, {cs}, ...arguments)");
+    // A strict function's wrapper is strict too (a sloppy one would pass the
+    // global object as an undefined `this`).
+    let directive = if rf.strict { "\"use strict\";\n  " } else { "" };
     if rf.is_async {
         // An async function: not a constructor, an `AsyncFunction` (by its
         // prototype), returning the residual function's own promise (an
         // `async` wrapper would add microtask ticks).
         let (key, access) = method_key(name);
         return format!(
-            "function __mk{rfid}({cs}) {{\n  return Object.setPrototypeOf({{{key}({params}) {{ return {fwd}; }}}}{access}, Object.getPrototypeOf(async function () {{}}));\n}}\n"
+            "function __mk{rfid}({cs}) {{\n  {directive}return Object.setPrototypeOf({{{key}({params}) {{ return {fwd}; }}}}{access}, Object.getPrototypeOf(async function () {{}}));\n}}\n"
         );
     }
     let (head, body) = match rf.kind {
@@ -314,7 +372,7 @@ fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
             let (key, access) = method_key(name);
             let star = if rf.generator { "*" } else { "" };
             let body = if rf.generator { format!("return yield* {fwd};") } else { format!("return {fwd};") };
-            return format!("function __mk{rfid}({cs}) {{\n  return {{{star}{key}({params}) {{ {body} }}}}{access};\n}}\n");
+            return format!("function __mk{rfid}({cs}) {{\n  {directive}return {{{star}{key}({params}) {{ {body} }}}}{access};\n}}\n");
         }
         FnKind::Generator => ("function*", format!("return yield* {fwd};")),
         // Called without `new`, `Reflect.construct` throws its TypeError.
@@ -329,10 +387,10 @@ fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
     let reserved_here = ["Reflect", "arguments", "eval"];
     if name.is_empty() || (binding_name_ok(name) && !reserved_here.contains(&name) && !name.starts_with("__")) {
         let sp = if name.is_empty() { String::new() } else { format!(" {name}") };
-        format!("function __mk{rfid}({cs}) {{\n  return {head}{sp}({params}) {{ {body} }};\n}}\n")
+        format!("function __mk{rfid}({cs}) {{\n  {directive}return {head}{sp}({params}) {{ {body} }};\n}}\n")
     } else {
         format!(
-            "function __mk{rfid}({cs}) {{\n  const f = {head} ({params}) {{ {body} }};\n  Object.defineProperty(f, \"name\", {{ value: {} }});\n  return f;\n}}\n",
+            "function __mk{rfid}({cs}) {{\n  {directive}const f = {head} ({params}) {{ {body} }};\n  Object.defineProperty(f, \"name\", {{ value: {} }});\n  return f;\n}}\n",
             js_string(name)
         )
     }
@@ -495,7 +553,11 @@ fn render_blocks(prog: &Program<Op, Cond>, ind: &str, in_try: bool) -> String {
 /// Render one residual program as `{head}(params...) { body }` (`head` is
 /// `function name`, `function*`, a method key, ...). Parameters from index
 /// `defaults_from` on are written `p = void 0`.
-fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Program<Op, Cond>, short_names: bool) -> String {
+///
+/// `strict`: strict code. The body starts with a `"use strict"` directive
+/// unless parameters are defaulted (such a function may not carry its own:
+/// the caller then creates it inside a strict function).
+fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Program<Op, Cond>, short_names: bool, strict: bool) -> String {
     let mut decls: BTreeSet<usize> = BTreeSet::new();
     collect_decls(prog, &mut decls);
     for p in params {
@@ -504,6 +566,7 @@ fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Pr
     if short_names {
         SHORT.with(|n| *n.borrow_mut() = Some(ShortNames::for_function(params, prog, &[])));
     }
+    STRICT.with(|c| c.set(strict));
     let mut s = String::new();
     let param_list: Vec<String> = params
         .iter()
@@ -511,6 +574,9 @@ fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Pr
         .map(|(i, v)| if i >= defaults_from { format!("{} = void 0", var_js(*v)) } else { var_js(*v) })
         .collect();
     let _ = writeln!(s, "{head}({}) {{", param_list.join(", "));
+    if strict && defaults_from >= params.len() {
+        let _ = writeln!(s, "  \"use strict\";");
+    }
     if !decls.is_empty() {
         let names: Vec<String> = decls.iter().map(|v| var_js(*v)).collect();
         let _ = writeln!(s, "  let {};", names.join(", "));
@@ -524,6 +590,8 @@ fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Pr
 thread_local! {
     /// The short names of the function being rendered, when enabled.
     static SHORT: RefCell<Option<ShortNames>> = const { RefCell::new(None) };
+    /// The function being rendered is strict code.
+    static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Short names for one residual function: its variables, most used first,
@@ -754,6 +822,11 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
                 format!("{js};")
             }
         }
+        // (In strict code an assignment to an undeclared name throws: the
+        // write is the global object's property, which is what it models.)
+        Op::AssignGlobal { name, expr } if STRICT.with(|c| c.get()) => {
+            format!("globalThis{} = {};", member_suffix(name), js_assign(expr))
+        }
         Op::AssignGlobal { name, expr } => format!("{name} = {};", js_assign(expr)),
         Op::Try { body, catch_slot, catch_body } => {
             let cs = catch_slot.map(var_js).unwrap_or_else(|| "__e".to_string());
@@ -794,6 +867,7 @@ const P_ATOM: u8 = 20;
 /// does not know (it is then printed fully parenthesized).
 fn binary_prec(op: &str) -> Option<u8> {
     Some(match op {
+        "," => 1,
         "??" => 3,
         "||" => 4,
         "&&" => 5,

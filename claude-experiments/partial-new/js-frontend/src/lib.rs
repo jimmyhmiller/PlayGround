@@ -13,6 +13,7 @@ use partial::residual::Program;
 mod codegen;
 mod lower;
 mod scope;
+mod source_mode;
 mod structured;
 pub use lower::{compile, compile_with_entry};
 
@@ -29,7 +30,7 @@ pub fn to_js_with_entry(src: &str, entry: &str) -> Result<String, String> {
 /// `to_js_with_entry`, with each function's variables and labels given short
 /// names when `short_names` (see `codegen::program_to_js`).
 pub fn to_js_opts(src: &str, entry: &str, short_names: bool) -> Result<String, String> {
-    let funcs = compile_with_entry(src, entry)?;
+    let (funcs, sources) = lower::compile_full(src, entry)?;
     let vm = Js::new(&funcs);
     let mut prog = vm.specialize_program();
     if std::env::var_os("SPEC_STEPS").is_some() {
@@ -42,7 +43,7 @@ pub fn to_js_opts(src: &str, entry: &str, short_names: bool) -> Result<String, S
     }
     partial::residual::simplify(&mut prog);
     vm.coalesce(&mut prog);
-    Ok(codegen::program_to_js(&vm, &prog, vm.input_var(), short_names))
+    Ok(codegen::program_to_js(&vm, &prog, vm.input_var(), short_names, &sources))
 }
 
 /// Parse + lower + specialize a JS source file. Returns the built `Js` client
@@ -76,7 +77,7 @@ pub fn specialize_with_budget(
 
 /// Emit an already-specialized (and simplified) residual as JavaScript text.
 pub fn residual_to_js(vm: &Js, prog: &Program<Op, Cond>) -> String {
-    codegen::program_to_js(vm, prog, vm.input_var(), false)
+    codegen::program_to_js(vm, prog, vm.input_var(), false, &[])
 }
 
 /// Run the residual program produced from `src` on a single dynamic input.
@@ -650,7 +651,7 @@ mod tests {
             vm.set_force_escape_all(true);
             let mut prog = vm.specialize_program();
             partial::residual::simplify(&mut prog);
-            let js = codegen::program_to_js(&vm, &prog, vm.input_var(), false);
+            let js = codegen::program_to_js(&vm, &prog, vm.input_var(), false, &[]);
             assert_valid_js(&js);
             ran |= run_under_node(&js, &vm, &[0, 1, 2, 3, 5, 8, 13]);
         }

@@ -13,13 +13,15 @@
 //   function main(input) {
 //     var __ai = 0; function __abstract(type, src) { return input[__ai++]; }
 //     <the script>
-//     return inspect();
 //   }
 //
 // with `global.__abstract ? X : fallback` reduced to `X`, so every abstract
-// value is a dynamic input. The residual runs with the concrete values the
-// test itself names (each `__abstract`'s source string, evaluated in the
-// residual's context), and its `inspect()` must equal the plain script's.
+// value is a dynamic input. The residual's main runs with the concrete values
+// the test itself names (each `__abstract`'s source string, evaluated in the
+// residual's context); then, as in Prepack's protocol, the test calls the
+// residual's `inspect()` (twice), which must equal the plain script's calls.
+// `inspect` is not run at specialization time: it is a function the residual
+// defines.
 // `__optimize` is a no-op here: partial-new specializes everything.
 //
 // Status per test (as in prepack's hard-scoreboard): PASS (correct, markers
@@ -141,9 +143,6 @@ function abstractSources(reduced, runtime) {
   return { srcs };
 }
 
-// Run the script and call `inspect()` twice: the second call is what the
-// residual's own `inspect` (the residual function main leaves behind) must
-// give after main has run the first.
 // An abstract value's source string evaluated in `ctx`. A source naming a
 // binding not defined yet (a nested `__abstract` inside an outer one's
 // template, such as "obj1.x" while obj1 is being defined) is undefined: the
@@ -156,50 +155,111 @@ function evalSource(s, ctx) {
   }
 }
 
-function runPlain(src, runtime) {
-  const ctx = vm.createContext({ console: { log() {}, error() {}, warn() {} }, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask });
-  ctx.global = ctx;
-  let r;
-  try {
-    vm.runInContext(runtime.join('\n') + '\n' + src, ctx, { timeout: 5000 });
-    r = { ok: String(vm.runInContext('inspect()', ctx, { timeout: 5000 })) };
-  } catch (e) {
-    return { threw: String((e && e.message) || e) };
-  }
-  try {
-    r.second = String(vm.runInContext('inspect()', ctx, { timeout: 5000 }));
-  } catch (e) {
-    r.second = 'throw: ' + String((e && e.message) || e);
-  }
-  return r;
+// Execution mirrors prepack-revived's scripts/hard-scoreboard.js
+// (execInContext): run the code, drain microtasks, call `inspect()`; a
+// promise result is awaited (5 s); the value compared is the result followed
+// by everything logged to the console. `inspect()` is called a second time
+// too (the residual's escaped functions must keep working).
+function makeContext() {
+  const st = { log: '' };
+  const write = (prefix, values) => {
+    st.log += '\n' + prefix + values.join('');
+  };
+  const ctx = vm.createContext({
+    setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask,
+    console: { log: (...v) => write('', v), warn: (...v) => write('WARN:', v), error: (...v) => write('ERROR:', v) },
+  });
+  vm.runInContext('var global = this;\nvar self = this;', ctx);
+  return { ctx, st };
 }
 
-function runResidual(residual, srcs, runtime) {
-  const ctx = vm.createContext({ console: { log() {}, error() {}, warn() {} }, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask });
-  ctx.global = ctx;
+function drainMicrotasks() {
+  if (typeof process._tickCallback === 'function') process._tickCallback();
+}
+
+async function settle(result, st) {
+  if (result && typeof result.then === 'function') {
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ value: 'Error: inspect() promise timed out', threw: true }), 5000);
+    });
+    const done = result.then(
+      (v) => ({ value: (v + st.log).trim(), threw: false }),
+      (e) => ({ value: '' + e, threw: true }),
+    );
+    const r = await Promise.race([done, timeout]);
+    clearTimeout(timer);
+    return r;
+  }
+  return { value: (result + st.log).trim(), threw: false };
+}
+
+async function callInspect(ctx, st) {
+  let result;
+  try {
+    result = vm.runInContext('inspect()', ctx, { timeout: 5000 });
+    drainMicrotasks();
+  } catch (e) {
+    return { value: '' + e, threw: true };
+  }
+  return settle(result, st);
+}
+
+async function runPlain(src, runtime) {
+  const { ctx, st } = makeContext();
+  try {
+    vm.runInContext(runtime.join('\n') + '\n' + src, ctx, { timeout: 5000 });
+    drainMicrotasks();
+  } catch (e) {
+    return { first: { value: '' + e, threw: true } };
+  }
+  const first = await callInspect(ctx, st);
+  st.log = '';
+  const second = await callInspect(ctx, st);
+  return { first, second };
+}
+
+// The residual's main runs the script's init with the inputs; then the test
+// calls the residual's `inspect()`.
+async function runResidual(residual, srcs, runtime) {
+  const { ctx, st } = makeContext();
   try {
     vm.runInContext(runtime.join('\n') + '\n' + residual + '\n;globalThis.__main = main;', ctx, { timeout: 5000 });
   } catch (e) {
     return { loaderr: String((e && e.message) || e) };
   }
-  let r;
   try {
-    const inputs = srcs.map((s) => evalSource(s, ctx));
-    ctx.__inputs = inputs;
-    r = { ok: String(vm.runInContext('__main(__inputs)', ctx, { timeout: 5000 })) };
+    ctx.__inputs = srcs.map((s) => evalSource(s, ctx));
+    vm.runInContext('__main(__inputs)', ctx, { timeout: 5000 });
+    drainMicrotasks();
   } catch (e) {
-    return { threw: String((e && e.message) || e) };
+    return { first: { value: '' + e, threw: true } };
   }
-  try {
-    r.second = String(vm.runInContext('inspect()', ctx, { timeout: 5000 }));
-  } catch (e) {
-    r.second = 'throw: ' + String((e && e.message) || e);
-  }
-  return r;
+  const first = await callInspect(ctx, st);
+  st.log = '';
+  const second = await callInspect(ctx, st);
+  return { first, second };
 }
 
-// Size without comments and whitespace (a rough stand-in for minified size).
+// Minified size, as prepack-revived measures it (Babel's compact, minified
+// output, from the checkout's own Babel when present); otherwise without
+// comments and whitespace.
+let babel = null;
+try {
+  babel = {
+    parse: require(require.resolve('@babel/parser', { paths: [root] })).parse,
+    generate: require(require.resolve('@babel/generator', { paths: [root] })).default,
+  };
+} catch (e) {
+  babel = null;
+}
 function size(code) {
+  if (babel) {
+    try {
+      const ast = babel.parse(code, { sourceType: 'script', allowReturnOutsideFunction: true });
+      return babel.generate(ast, { comments: false, compact: true, minified: true }).code.length;
+    } catch (e) {}
+  }
   return code.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '').replace(/\s+/g, '').length;
 }
 
@@ -209,11 +269,12 @@ const files = walk(hardDir)
   .sort();
 const results = [];
 const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pphard-'));
+(async () => {
 for (const file of files) {
   const rel = path.relative(hardDir, file);
   const src = fs.readFileSync(file, 'utf8');
   const mk = markers(src);
-  const expected = runPlain(src, mk.runtime);
+  const expected = await runPlain(src, mk.runtime);
   const reduced = reduceAbstracts(src);
   const rec = abstractSources(reduced, mk.runtime);
   if (rec.error) {
@@ -223,7 +284,7 @@ for (const file of files) {
   const wrapped =
     'function __pe_entry(__pe_input) {\n  var __pe_ai = 0;\n  function __abstract(type, src) { return __pe_input[__pe_ai++]; }\n  function __optimize(f) { return f; }\n' +
     reduced +
-    '\n  return inspect();\n}\n';
+    '\n}\n';
   const wfile = path.join(tmp, rel.replace(/[\/]/g, '__'));
   fs.writeFileSync(wfile, wrapped);
   const r = spawnSync(bin, ['--js', '--entry', '__pe_entry', wfile], { encoding: 'utf8', timeout: 60000 });
@@ -235,20 +296,18 @@ for (const file of files) {
     continue;
   }
   const residual = r.stdout.replace(/^--- residual as JavaScript.*\n/, '');
-  const got = runResidual(residual, rec.srcs, mk.runtime);
+  const got = await runResidual(residual, rec.srcs, mk.runtime);
   let status = 'PASS';
   let detail = '';
-  const show = (o) => (o.loaderr ? 'loaderr: ' + o.loaderr : o.threw ? 'throw: ' + o.threw : o.ok);
   if (got.loaderr) {
     status = 'CRASH';
     detail = 'residual failed to load: ' + got.loaderr;
-  } else if (!!expected.threw !== !!got.threw || (expected.ok !== undefined && expected.ok !== got.ok)) {
+  } else if (expected.first.value !== got.first.value) {
     status = 'WRONG';
-    detail = `expected ${show(expected).slice(0, 80)}, got ${show(got).slice(0, 80)}`;
-  } else if (expected.second !== undefined && expected.second !== got.second) {
-    // The residual's escaped `inspect` (a residual function) ran wrong.
+    detail = `expected ${JSON.stringify(expected.first.value.slice(0, 70))}, got ${JSON.stringify(got.first.value.slice(0, 70))}`;
+  } else if (expected.second && got.second && expected.second.value !== got.second.value) {
     status = 'WRONG';
-    detail = `second inspect(): expected ${String(expected.second).slice(0, 70)}, got ${String(got.second).slice(0, 70)}`;
+    detail = `second inspect(): expected ${JSON.stringify(expected.second.value.slice(0, 60))}, got ${JSON.stringify(got.second.value.slice(0, 60))}`;
   } else {
     const ratio = size(residual) / Math.max(1, size(src));
     const failedMarker =
@@ -291,3 +350,4 @@ console.log(
 if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify(results, null, 2));
 // A test's timers (setInterval in its context) would keep Node running.
 process.exit(0);
+})();

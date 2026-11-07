@@ -1,0 +1,335 @@
+//! Emit an escaped closure as its original source.
+//!
+//! A residual function is normally the closure's body specialized with its
+//! captures unknown. That can be larger than the code it came from (Prepack
+//! emits such functions from source). This module rebuilds the original
+//! function as a JavaScript expression over its captured variables, so codegen
+//! can emit `function __mkN(captures...) { return <source>; }` when that is
+//! smaller:
+//!
+//! - captured variables are the factory's parameters, named as in the source,
+//!   so the body's references resolve to them exactly as in the original
+//!   scope;
+//! - a capture that is a boxed cell (`{value}`, for a variable some closure
+//!   assigns) is read and written as `x.value`;
+//! - an arrow's lexical `this` (the `%this` capture) is supplied by creating
+//!   the arrow inside a function called with that `this`;
+//! - the function keeps its JS `name` (a property-definition wrapper names an
+//!   anonymous function) and its strictness (a directive in the factory).
+//!
+//! Functions this cannot express exactly are refused (`None`): class members
+//! and anything using `super`, other pseudo-captures (`%home`, `%super`, ...),
+//! a captured `arguments`, a direct `eval`, a body that declares a name it
+//! captures as a cell (the rewrite would have to respect the shadowing), or a
+//! global the residual itself defines (`main`, `__...`).
+
+use std::collections::BTreeSet;
+
+use swc_common::{sync::Lrc, SourceMap, DUMMY_SP};
+use swc_ecma_ast as ast;
+use swc_ecma_codegen::{text_writer::JsWriter, Config, Emitter, Node};
+use swc_ecma_visit::{Visit, VisitMut, VisitMutWith, VisitWith};
+
+use crate::lower::{FnNode, FnSource};
+
+/// The pseudo-capture holding an arrow's lexical `this`.
+const LEXICAL_THIS: &str = "%this";
+
+/// `function __mk<rfid>(captures...) { return <source>; }` for a closure
+/// with captures, or `None` if its source cannot be emitted exactly.
+pub fn factory(rfid: usize, js_name: &str, src: &FnSource) -> Option<String> {
+    let (params, expr) = closure_expr(js_name, src)?;
+    let directive = if needs_directive(src) { "\"use strict\";\n  " } else { "" };
+    Some(format!("function __mk{rfid}({}) {{\n  {directive}return {expr};\n}}\n", params.join(", ")))
+}
+
+/// `var __rf<rfid> = <source>;` for a closure without captures, or `None`.
+pub fn value(rfid: usize, js_name: &str, src: &FnSource) -> Option<String> {
+    if !src.captures.is_empty() {
+        return None;
+    }
+    let (_, expr) = closure_expr(js_name, src)?;
+    if needs_directive(src) {
+        Some(format!("var __rf{rfid} = (function () {{\n  \"use strict\";\n  return {expr};\n}})();"))
+    } else {
+        Some(format!("var __rf{rfid} = {expr};"))
+    }
+}
+
+/// Strict code whose own body does not say so: the directive goes in the
+/// factory.
+fn needs_directive(src: &FnSource) -> bool {
+    if !src.strict {
+        return false;
+    }
+    let body = match &src.node {
+        FnNode::Function { func, .. } => func.body.as_ref().map(|b| &b.stmts),
+        FnNode::Method(m) => m.function.body.as_ref().map(|b| &b.stmts),
+        FnNode::Arrow(a) => match &*a.body {
+            ast::BlockStmtOrExpr::BlockStmt(b) => Some(&b.stmts),
+            ast::BlockStmtOrExpr::Expr(_) => None,
+        },
+    };
+    !body.is_some_and(|stmts| {
+        stmts.iter().take_while(|s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(_))))).any(
+            |s| matches!(s, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Lit(ast::Lit::Str(st)) if st.value == *"use strict")),
+        )
+    })
+}
+
+/// The factory's parameters and the expression it returns.
+fn closure_expr(js_name: &str, src: &FnSource) -> Option<(Vec<String>, String)> {
+    // Captures: identifiers, or the lexical `this` of an arrow.
+    let mut params = Vec::new();
+    let mut boxed: BTreeSet<String> = BTreeSet::new();
+    let mut has_this = false;
+    for (name, is_boxed) in &src.captures {
+        if name == LEXICAL_THIS {
+            has_this = true;
+            params.push("__this".to_string());
+            continue;
+        }
+        if name.starts_with('%') || name == "arguments" || !is_identifier(name) {
+            return None;
+        }
+        if *is_boxed {
+            boxed.insert(name.clone());
+        }
+        params.push(name.clone());
+    }
+    if src.globals.iter().any(|g| g == "main" || g.starts_with("__") || g == "eval") {
+        return None;
+    }
+    let mut node = src.node.clone();
+    // Refuse what the rewrite cannot express.
+    let mut check = Check { boxed: &boxed, refuse: false };
+    match &node {
+        FnNode::Function { func, own_name } => {
+            if own_name.as_ref().is_some_and(|n| boxed.contains(&n.sym.to_string())) {
+                return None;
+            }
+            func.visit_with(&mut check);
+        }
+        FnNode::Arrow(a) => a.visit_with(&mut check),
+        FnNode::Method(m) => {
+            if !matches!(m.key, ast::PropName::Ident(_) | ast::PropName::Str(_)) {
+                return None;
+            }
+            m.function.visit_with(&mut check);
+        }
+    }
+    if check.refuse {
+        return None;
+    }
+    // Rewrite the cells.
+    let mut rw = Rewrite { boxed: &boxed };
+    match &mut node {
+        FnNode::Function { func, .. } => func.visit_mut_with(&mut rw),
+        FnNode::Arrow(a) => a.visit_mut_with(&mut rw),
+        FnNode::Method(m) => m.function.visit_mut_with(&mut rw),
+    }
+    let named = |text: String| -> String {
+        if js_name.is_empty() {
+            text
+        } else {
+            let k = json_string(js_name);
+            format!("{{{k}: {text}}}[{k}]")
+        }
+    };
+    let expr = match node {
+        // A declaration's name is a binding of its scope (a capture, if the
+        // body uses it), not of the function: an anonymous function named by
+        // its property definition.
+        FnNode::Function { func, own_name: None } => {
+            named(print(&ast::Expr::Fn(ast::FnExpr { ident: None, function: Box::new(func) }))?)
+        }
+        FnNode::Function { func, own_name: Some(id) } => {
+            print(&ast::Expr::Fn(ast::FnExpr { ident: Some(id), function: Box::new(func) }))?
+        }
+        FnNode::Arrow(a) => {
+            let text = named(print(&ast::Expr::Arrow(a))?);
+            if has_this {
+                format!("function () {{ return {text}; }}.call(__this)")
+            } else {
+                text
+            }
+        }
+        FnNode::Method(m) => {
+            let access = match &m.key {
+                ast::PropName::Ident(i) => format!(".{}", i.sym),
+                ast::PropName::Str(s) => format!("[{}]", json_string(&s.value.to_string_lossy())),
+                _ => unreachable!("checked above"),
+            };
+            let obj = ast::Expr::Object(ast::ObjectLit {
+                span: DUMMY_SP,
+                props: vec![ast::PropOrSpread::Prop(Box::new(ast::Prop::Method(m)))],
+            });
+            format!("{}{access}", print(&obj)?)
+        }
+    };
+    if has_this && !matches!(src.node, FnNode::Arrow(_)) {
+        return None;
+    }
+    Some((params, expr))
+}
+
+/// Finds what the source form cannot express.
+struct Check<'a> {
+    boxed: &'a BTreeSet<String>,
+    refuse: bool,
+}
+
+impl Visit for Check<'_> {
+    fn visit_super(&mut self, _: &ast::Super) {
+        self.refuse = true;
+    }
+    fn visit_super_prop_expr(&mut self, _: &ast::SuperPropExpr) {
+        self.refuse = true;
+    }
+    // A binding of a cell's name anywhere inside would shadow it.
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        if self.boxed.contains(&b.id.sym.to_string()) {
+            self.refuse = true;
+        }
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        if self.boxed.contains(&f.ident.sym.to_string()) {
+            self.refuse = true;
+        }
+        f.visit_children_with(self);
+    }
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        if f.ident.as_ref().is_some_and(|i| self.boxed.contains(&i.sym.to_string())) {
+            self.refuse = true;
+        }
+        f.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        if self.boxed.contains(&c.ident.sym.to_string()) {
+            self.refuse = true;
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
+        if c.ident.as_ref().is_some_and(|i| self.boxed.contains(&i.sym.to_string())) {
+            self.refuse = true;
+        }
+        c.visit_children_with(self);
+    }
+    // `{x = 1} = o` targeting a cell would need a key-value rewrite.
+    fn visit_assign_pat_prop(&mut self, p: &ast::AssignPatProp) {
+        if self.boxed.contains(&p.key.id.sym.to_string()) {
+            self.refuse = true;
+        }
+        p.visit_children_with(self);
+    }
+    // A direct `eval` sees (and could rebind) the local scope.
+    fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+        if let ast::Callee::Expr(e) = &c.callee {
+            if matches!(&**e, ast::Expr::Ident(i) if i.sym == *"eval") {
+                self.refuse = true;
+            }
+        }
+        c.visit_children_with(self);
+    }
+}
+
+/// Reads and writes of a cell's name become `name.value`.
+struct Rewrite<'a> {
+    boxed: &'a BTreeSet<String>,
+}
+
+fn cell_member(id: &ast::Ident) -> ast::MemberExpr {
+    ast::MemberExpr {
+        span: DUMMY_SP,
+        obj: Box::new(ast::Expr::Ident(id.clone())),
+        prop: ast::MemberProp::Ident(ast::IdentName::new("value".into(), DUMMY_SP)),
+    }
+}
+
+impl VisitMut for Rewrite<'_> {
+    fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
+        if let ast::Expr::Ident(id) = e {
+            if self.boxed.contains(&id.sym.to_string()) {
+                *e = ast::Expr::Member(cell_member(id));
+                return;
+            }
+        }
+        e.visit_mut_children_with(self);
+    }
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        if let ast::Prop::Shorthand(id) = p {
+            if self.boxed.contains(&id.sym.to_string()) {
+                *p = ast::Prop::KeyValue(ast::KeyValueProp {
+                    key: ast::PropName::Ident(ast::IdentName::new(id.sym.clone(), DUMMY_SP)),
+                    value: Box::new(ast::Expr::Member(cell_member(id))),
+                });
+                return;
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+    fn visit_mut_simple_assign_target(&mut self, t: &mut ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Ident(b) = t {
+            if self.boxed.contains(&b.id.sym.to_string()) {
+                *t = ast::SimpleAssignTarget::Member(cell_member(&b.id));
+                return;
+            }
+        }
+        t.visit_mut_children_with(self);
+    }
+    // In a destructuring assignment a cell's name is a target (bindings of
+    // it were refused).
+    fn visit_mut_pat(&mut self, p: &mut ast::Pat) {
+        if let ast::Pat::Ident(b) = p {
+            if self.boxed.contains(&b.id.sym.to_string()) {
+                *p = ast::Pat::Expr(Box::new(ast::Expr::Member(cell_member(&b.id))));
+                return;
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+    // Labels are not variables.
+    fn visit_mut_labeled_stmt(&mut self, l: &mut ast::LabeledStmt) {
+        l.body.visit_mut_with(self);
+    }
+    fn visit_mut_break_stmt(&mut self, _: &mut ast::BreakStmt) {}
+    fn visit_mut_continue_stmt(&mut self, _: &mut ast::ContinueStmt) {}
+}
+
+/// Print an expression.
+fn print(e: &ast::Expr) -> Option<String> {
+    let cm: Lrc<SourceMap> = Default::default();
+    let mut buf = Vec::new();
+    {
+        let mut emitter = Emitter {
+            cfg: Config::default(),
+            cm: cm.clone(),
+            comments: None,
+            wr: JsWriter::new(cm, "\n", &mut buf, None),
+        };
+        e.emit_with(&mut emitter).ok()?;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn is_identifier(n: &str) -> bool {
+    let mut cs = n.chars();
+    matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_' || c == '$') && cs.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+fn json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
