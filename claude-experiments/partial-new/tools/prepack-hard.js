@@ -78,11 +78,15 @@ function markers(src) {
 }
 
 // `global.__abstract ? __abstract(...) : fallback` -> `__pe_abstract(...)`
-// (a runtime global the harness defines: `global.__abstract` stays unset).
+// (a runtime global the harness defines: `global.__abstract` stays unset);
+// the same for `__abstractOrNull`, `__abstractOrUndefined` and
+// `__abstractOrNullOrUndefined`.
 function reduceAbstracts(src) {
   let out = '';
   let i = 0;
-  const re = /global\.__abstract\s*\?\s*__abstract\(/g;
+  // (`__abstractOrNull` and the like too: their value is the source's as
+  // well; the call may be written `global.__abstract(...)`.)
+  const re = /global\.(__abstract(?:OrNull|OrUndefined|OrNullOrUndefined)?)\s*\?\s*(?:global\.)?\1\(/g;
   let m;
   while ((m = re.exec(src))) {
     out += src.slice(i, m.index);
@@ -100,7 +104,16 @@ function reduceAbstracts(src) {
       else if (c === ')') depth--;
       j++;
     }
-    const call = '__pe_abstract(' + src.slice(m.index + m[0].length, j);
+    const args = src.slice(m.index + m[0].length, j);
+    // (A source naming the function's own `this` cannot be evaluated in the
+    // global scope: that one keeps its fallback.)
+    if (/,\s*(["'])this\1\s*\)$/.test(args)) {
+      out += src.slice(m.index, j);
+      i = j;
+      re.lastIndex = j;
+      continue;
+    }
+    const call = '__pe_abstract(' + args;
     // Skip `: fallback` up to the end of the conditional expression.
     let k = j;
     while (/\s/.test(src[k])) k++;
