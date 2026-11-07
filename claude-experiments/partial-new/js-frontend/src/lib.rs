@@ -30,13 +30,15 @@ pub fn to_js_with_entry(src: &str, entry: &str) -> Result<String, String> {
 /// `to_js_with_entry`, with each function's variables and labels given short
 /// names when `short_names` (see `codegen::program_to_js`).
 pub fn to_js_opts(src: &str, entry: &str, short_names: bool) -> Result<String, String> {
-    to_js_env(src, entry, short_names, false)
+    to_js_env(src, entry, short_names, false, false)
 }
 
 /// `to_js_opts`, for an environment that may define Prepack's intrinsics
-/// (`__abstract`, `__optimize`, ...) with their runtime meaning.
-pub fn to_js_env(src: &str, entry: &str, short_names: bool, prepack_intrinsics: bool) -> Result<String, String> {
-    let (funcs, sources) = lower::compile_full(src, entry)?;
+/// (`__abstract`, `__optimize`, ...) with their runtime meaning, and where
+/// (`closed_script`) no other script reads this one's top-level lexical
+/// bindings (see `lower::compile_full_opts`).
+pub fn to_js_env(src: &str, entry: &str, short_names: bool, prepack_intrinsics: bool, closed_script: bool) -> Result<String, String> {
+    let (funcs, sources) = lower::compile_full_opts(src, entry, closed_script)?;
     let mut vm = Js::new(&funcs);
     if prepack_intrinsics {
         vm.set_prepack_intrinsics();

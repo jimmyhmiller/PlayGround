@@ -69,6 +69,14 @@ pub enum FnNode {
 /// `compile_with_entry`, with each function's source (`None` for declared
 /// top-level functions and synthesized ones), indexed by fid.
 pub fn compile_full(src: &str, entry: &str) -> R<(Vec<FuncDef>, Vec<Option<FnSource>>)> {
+    compile_full_opts(src, entry, false)
+}
+
+/// `compile_full`. With `closed_script`, no other script reads this one's
+/// top-level `let`/`const`/`class` bindings: one no function of the script
+/// mentions (and with no `eval` in the script) is a plain local of the
+/// top-level code.
+pub fn compile_full_opts(src: &str, entry: &str, closed_script: bool) -> R<(Vec<FuncDef>, Vec<Option<FnSource>>)> {
     let module = crate::parse(src)?;
     reject_unsupported(&module)?;
     let script_strict = {
@@ -84,7 +92,7 @@ pub fn compile_full(src: &str, entry: &str) -> R<(Vec<FuncDef>, Vec<Option<FnSou
         // keeps that name.)
         // The script is one function (top-level declarations are its locals
         // and nested functions), ending in `return main(input)`.
-        let mut c = Compiler::default();
+        let mut c = Compiler { closed_script, ..Compiler::default() };
         let mut stmts: Vec<ast::Stmt> = Vec::new();
         for item in &module.body {
             match item {
@@ -193,6 +201,8 @@ const SCRIPT_INPUT: &str = "%input";
 
 #[derive(Default)]
 struct Compiler {
+    /// See `compile_full_opts`.
+    closed_script: bool,
     /// A whole script's entry function (not one of its globals: the
     /// residual's `main` stands for it).
     script_entry: Option<String>,
@@ -666,7 +676,19 @@ impl Compiler {
                 decls.push((n.clone(), false));
             }
         }
+        // (In a closed script a top-level lexical binding no function
+        // mentions is a local: nothing else can observe it.)
+        let mentions_eval = {
+            let mut v = MentionsIdent { name: "eval".to_string(), found: false };
+            for st in stmts {
+                swc_ecma_visit::VisitWith::visit_with(st, &mut v);
+            }
+            v.found
+        };
         for n in &info.top_lexical {
+            if self.closed_script && !mentions_eval && !info.nested_free.contains(n) {
+                continue;
+            }
             if !decls.iter().any(|(d, _)| d == n) {
                 decls.push((n.clone(), true));
             }

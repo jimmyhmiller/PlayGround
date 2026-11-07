@@ -3477,6 +3477,10 @@ impl Js {
         crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
         crate::inline::hoist_common_prefix(main);
         crate::inline::inline_temps(main, &keep);
+        if crate::inline::fold_literals(main, &keep) {
+            crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
+            crate::inline::inline_temps(main, &keep);
+        }
         crate::coalesce::coalesce_vars(main, &keep);
         for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
             let _ = rfid;
@@ -3489,6 +3493,10 @@ impl Js {
             crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
             crate::inline::hoist_common_prefix(&mut rf.body);
             crate::inline::inline_temps(&mut rf.body, &keep);
+            if crate::inline::fold_literals(&mut rf.body, &keep) {
+                crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
+                crate::inline::inline_temps(&mut rf.body, &keep);
+            }
             crate::coalesce::coalesce_vars(&mut rf.body, &keep);
         }
     }
@@ -7099,6 +7107,12 @@ impl Js {
                 }
                 // `c ? x : y`: each side as its side of `c` makes it.
                 let operands = if op == "?:" && operands.len() == 3 && !self.facts_off {
+                    let mut operands = operands;
+                    if let Abs::Dyn(c) = &operands[0] {
+                        if let Some(c2) = self.condition_through_cases(&s.facts, c) {
+                            operands[0] = Abs::Dyn(c2);
+                        }
+                    }
                     if let Abs::Dyn(c) = &operands[0] {
                         let side = |v: &Abs, truth: bool| -> Abs {
                             let Abs::Dyn(e) = v else { return v.clone() };
@@ -7155,6 +7169,10 @@ impl Js {
             Instr::Jmp(t) => self.jump_to(*t, s, out),
             Instr::JmpIfFalsy(t) => {
                 let c = s.top_mut().ostack.pop().unwrap();
+                let c = match &c {
+                    Abs::Dyn(e) if !self.facts_off => self.condition_through_cases(&s.facts, e).map(Abs::Dyn).unwrap_or(c),
+                    _ => c,
+                };
                 let truth = self.truthy_in(s, &c);
                 if let Some(&head) = self.loop_cond_of.get(&pc) {
                     let dynamic = truth.is_none();
@@ -7946,6 +7964,19 @@ impl Js {
     /// constant).
     fn simplify_under(&self, st: &State, e: &RExpr) -> RExpr {
         self.simplify_with(&st.facts, e)
+    }
+
+    /// A condition that is a choice whose sides have opposite truthiness
+    /// (`ob = c ? null : {...}` tested as `ob`): the choice's own condition
+    /// (or its negation), so the choice itself may go unused.
+    fn condition_through_cases(&self, facts: &crate::facts::Facts, e: &RExpr) -> Option<RExpr> {
+        let RExpr::Var(v) = e else { return None };
+        let cases = facts.get(v)?.cases.clone()?;
+        match (cases.1.truthiness(), cases.2.truthiness()) {
+            (Some(true), Some(false)) => Some(cases.0.clone()),
+            (Some(false), Some(true)) => Some(RExpr::Opaque("!".into(), vec![cases.0.clone()])),
+            _ => None,
+        }
     }
 
     /// `simplify_under`, with the facts given.

@@ -787,3 +787,181 @@ pub fn strip_bound_methods(prog: &mut Program<Op, Cond>) {
         }
     }
 }
+
+/// Propagate and fold literal values. A variable the function defines once,
+/// in its entry block before any read of it there, to a primitive literal
+/// holds that literal at every read; then operators over literals fold
+/// (`true ? a : b`, `!false`, `{} == null`, `typeof 1`, `1 === 1`) and a
+/// branch on a literal goes its one way. (The definitions stay, for
+/// `drop_dead_defs`.) Whether anything changed.
+pub fn fold_literals(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) -> bool {
+    let mut ndefs: HashMap<usize, usize> = HashMap::new();
+    fn count_defs(prog: &Program<Op, Cond>, n: &mut HashMap<usize, usize>) {
+        for b in &prog.blocks {
+            for op in &b.ops {
+                if let Some(d) = op_def(op) {
+                    *n.entry(d).or_insert(0) += 1;
+                }
+                if let Op::Try { body, catch_body, finally_body, .. } = op {
+                    count_defs(body, n);
+                    count_defs(catch_body, n);
+                    if let Some(f) = finally_body {
+                        count_defs(f, n);
+                    }
+                }
+            }
+        }
+    }
+    count_defs(prog, &mut ndefs);
+    let mut consts: HashMap<usize, RExpr> = HashMap::new();
+    // (Variables certainly holding an object: truthy, never nullish.)
+    let mut objs: HashSet<usize> = HashSet::new();
+    let mut read: HashSet<usize> = HashSet::new();
+    for op in &prog.blocks[prog.entry.0].ops {
+        for e in op_exprs(op) {
+            visit(e, &mut |x| {
+                if let RExpr::Var(v) = x {
+                    read.insert(*v);
+                }
+            });
+        }
+        if let Op::Assign { var, expr } | Op::Eval { dst: var, expr } = op {
+            if ndefs.get(var) == Some(&1) && !keep.contains(var) && !read.contains(var) {
+                if matches!(expr, RExpr::ObjectLit(_) | RExpr::ArrayLit(_) | RExpr::New(..)) {
+                    objs.insert(*var);
+                } else if literal_truthy(expr).is_some() {
+                    consts.insert(*var, expr.clone());
+                }
+            }
+        }
+        if let Op::NewObject { dst, .. } | Op::NewArray { dst, .. } = op {
+            if ndefs.get(dst) == Some(&1) && !keep.contains(dst) && !read.contains(dst) {
+                objs.insert(*dst);
+            }
+        }
+        if matches!(op, Op::Try { .. }) {
+            break;
+        }
+    }
+    let mut changed = false;
+    for b in prog.blocks.iter_mut() {
+        for op in b.ops.iter_mut() {
+            for e in op_exprs_mut(op) {
+                changed |= subst_consts(e, &consts);
+                changed |= fold_expr(e, &objs);
+            }
+        }
+        if let Terminator::Cond { cond: Cond::Falsy(e), t, f } = &mut b.term {
+            changed |= subst_consts(e, &consts);
+            changed |= fold_expr(e, &objs);
+            if let (Some(truth), true) = (literal_truthy_in(e, &objs), pure_literal(e)) {
+                b.term = Terminator::Br(if truth { *f } else { *t });
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn subst_consts(e: &mut RExpr, consts: &HashMap<usize, RExpr>) -> bool {
+    if consts.is_empty() {
+        return false;
+    }
+    if let RExpr::Var(v) = e {
+        if let Some(c) = consts.get(v) {
+            *e = c.clone();
+            return true;
+        }
+        return false;
+    }
+    let mut changed = false;
+    for_each_child_mut(e, &mut |c| changed |= subst_consts(c, consts));
+    changed
+}
+
+/// The truthiness of a literal (an object or array literal is truthy).
+fn literal_truthy(e: &RExpr) -> Option<bool> {
+    Some(match e {
+        RExpr::Num(n) => n.truthy(),
+        RExpr::Str(s) => !s.is_empty(),
+        RExpr::Bool(b) => *b,
+        RExpr::Undef | RExpr::Null => false,
+        RExpr::ObjectLit(_) | RExpr::ArrayLit(_) => true,
+        _ => return None,
+    })
+}
+
+/// `literal_truthy`, where a variable of `objs` holds an object.
+fn literal_truthy_in(e: &RExpr, objs: &HashSet<usize>) -> Option<bool> {
+    match e {
+        RExpr::Var(v) if objs.contains(v) => Some(true),
+        e => literal_truthy(e),
+    }
+}
+
+/// A literal whose evaluation does nothing but make its value.
+fn pure_literal(e: &RExpr) -> bool {
+    match e {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::Var(_) | RExpr::Hole => true,
+        RExpr::ObjectLit(fs) => fs.iter().all(|(_, x)| pure_literal(x)),
+        RExpr::ArrayLit(xs) => xs.iter().all(pure_literal),
+        _ => false,
+    }
+}
+
+fn prim_strict_eq(a: &RExpr, b: &RExpr) -> Option<bool> {
+    Some(match (a, b) {
+        (RExpr::Num(x), RExpr::Num(y)) => x.f() == y.f(),
+        (RExpr::Str(x), RExpr::Str(y)) => x == y,
+        (RExpr::Bool(x), RExpr::Bool(y)) => x == y,
+        (RExpr::Undef, RExpr::Undef) | (RExpr::Null, RExpr::Null) => true,
+        (RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null, RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null) => false,
+        _ => return None,
+    })
+}
+
+/// Fold operators over literals in `e` (children first).
+fn fold_expr(e: &mut RExpr, objs: &HashSet<usize>) -> bool {
+    let mut changed = false;
+    for_each_child_mut(e, &mut |c| changed |= fold_expr(c, objs));
+    let literal_truthy = |x: &RExpr| literal_truthy_in(x, objs);
+    let folded = match e {
+        RExpr::Opaque(op, xs) => match (op.as_str(), xs.as_mut_slice()) {
+            ("?:", [c, x, y]) if pure_literal(c) => literal_truthy(c).map(|t| if t { x.clone() } else { y.clone() }),
+            ("!", [c]) if pure_literal(c) => literal_truthy(c).map(|t| RExpr::Bool(!t)),
+            ("&&", [a, b]) if pure_literal(a) => literal_truthy(a).map(|t| if t { b.clone() } else { a.clone() }),
+            ("||", [a, b]) if pure_literal(a) => literal_truthy(a).map(|t| if t { a.clone() } else { b.clone() }),
+            ("==" | "!=", [a, b]) if pure_literal(a) && pure_literal(b) => {
+                let nullish = |x: &RExpr| matches!(x, RExpr::Null | RExpr::Undef);
+                let object = |x: &RExpr| matches!(x, RExpr::ObjectLit(_) | RExpr::ArrayLit(_)) || matches!(x, RExpr::Var(v) if objs.contains(v));
+                let r = if nullish(a) && nullish(b) {
+                    Some(true)
+                } else if (nullish(a) && (object(b) || prim_strict_eq(b, b).is_some())) || (nullish(b) && (object(a) || prim_strict_eq(a, a).is_some())) {
+                    Some(false)
+                } else {
+                    None
+                };
+                r.map(|r| RExpr::Bool(if op == "==" { r } else { !r }))
+            }
+            ("typeof", [x]) => match x {
+                RExpr::Num(_) => Some(RExpr::Str("number".into())),
+                RExpr::Str(_) => Some(RExpr::Str("string".into())),
+                RExpr::Bool(_) => Some(RExpr::Str("boolean".into())),
+                RExpr::Undef => Some(RExpr::Str("undefined".into())),
+                RExpr::Null => Some(RExpr::Str("object".into())),
+                RExpr::ObjectLit(_) | RExpr::ArrayLit(_) if pure_literal(x) => Some(RExpr::Str("object".into())),
+                _ => None,
+            },
+            _ => None,
+        },
+        RExpr::Bin(op @ (crate::js::Bop::Eq | crate::js::Bop::Ne), a, b) => {
+            prim_strict_eq(a, b).map(|r| RExpr::Bool(if *op == crate::js::Bop::Eq { r } else { !r }))
+        }
+        _ => None,
+    };
+    if let Some(f) = folded {
+        *e = f;
+        changed = true;
+    }
+    changed
+}

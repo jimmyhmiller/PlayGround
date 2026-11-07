@@ -19,6 +19,9 @@ fn main() -> ExitCode {
     // (`__abstract(type, name)`, `__optimize(f)`, ...) with their runtime
     // meaning, and the specializer may use what they declare.
     let prepack_intrinsics = raw.iter().any(|a| a == "--prepack-intrinsics");
+    // `--closed-script`: no other script reads this one's top-level
+    // let/const/class bindings.
+    let closed_script = raw.iter().any(|a| a == "--closed-script");
     // `--entry NAME`: specialize the function NAME (default `main`).
     let entry = match raw.iter().position(|a| a == "--entry") {
         Some(i) if i + 1 < raw.len() => {
@@ -28,12 +31,13 @@ fn main() -> ExitCode {
         }
         _ => "main".to_string(),
     };
-    let args: Vec<String> = raw.into_iter().filter(|a| a != "--js" && a != "--long-names" && a != "--prepack-intrinsics").collect();
+    let args: Vec<String> = raw.into_iter().filter(|a| a != "--js" && a != "--long-names" && a != "--prepack-intrinsics" && a != "--closed-script").collect();
     if args.len() < 2 {
         eprintln!("usage: {} [--js] <file.js> [input ...]", args[0]);
         eprintln!("  --js          print the residual as JavaScript instead of the IR");
         eprintln!("  --long-names  keep the residual's v<id> variable names");
         eprintln!("  --prepack-intrinsics  the environment defines Prepack's intrinsics (__abstract, ...)");
+        eprintln!("  --closed-script  no other script reads this one's top-level let/const/class");
         return ExitCode::FAILURE;
     }
     let path = &args[1];
@@ -46,7 +50,7 @@ fn main() -> ExitCode {
     };
 
     if emit_js && entry != "main" {
-        match js_frontend::to_js_env(&src, &entry, short_names, prepack_intrinsics) {
+        match js_frontend::to_js_env(&src, &entry, short_names, prepack_intrinsics, closed_script) {
             Ok(js) => {
                 println!("--- residual as JavaScript ---");
                 print!("{js}");
