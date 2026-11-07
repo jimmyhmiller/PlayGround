@@ -2846,7 +2846,12 @@ impl Js {
                 dyn_ctl: false,
                 // A residual function's parameters are all dynamic.
                 entry_skel: vec![Skel::Dyn; nparams],
-                this: Abs::Dyn(RExpr::This),
+                // A derived constructor has no `this` until its `super(...)`.
+                this: if matches!(self.fn_kinds[fid], FnKind::ClassCtor { derived: true }) {
+                    Abs::Undef
+                } else {
+                    Abs::Dyn(RExpr::This)
+                },
                 ret: RetMode::Value,
                 // The runtime `new.target` meta-property.
                 new_target: Abs::Dyn(RExpr::Global("new.target".to_string())),
@@ -5289,8 +5294,18 @@ impl Client for Js {
                     return Step::Continue;
                 }
                 if s.frames.is_empty() {
-                    // The program's globals are written out before it ends.
                     let mut v = v;
+                    // A derived class constructor's body (a residual function
+                    // called through `Reflect.construct`): its result is the
+                    // `this` its `super(...)` produced unless it returns an
+                    // object, so return that explicitly (a plain function's own
+                    // `this` is not the object `super` built).
+                    if matches!(self.fn_kinds[f.func], FnKind::ClassCtor { derived: true }) {
+                        s.frames.push(f.clone());
+                        v = self.construct_result(s, v, f.this.clone(), pc, out);
+                        s.frames.pop();
+                    }
+                    // The program's globals are written out before it ends.
                     if !s.globals.is_empty() {
                         s.frames.push(f.clone());
                         s.top_mut().ostack.push(v);
@@ -9030,7 +9045,10 @@ impl Js {
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
                     self.exposed_fns.borrow_mut().insert(fid);
                 }
-                fills.push(Op::Assign { var: dst, expr: RExpr::FnRef { rfid, caps } });
+                // Created with the shells: its captured objects' shells exist
+                // now (captures hold them by reference), and every fill may
+                // then use the function (a cell holding its own closure).
+                shells.push(Op::Assign { var: dst, expr: RExpr::FnRef { rfid, caps } });
                 let kids: Vec<RExpr> =
                     o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
                 let mut ops = Vec::new();
