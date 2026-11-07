@@ -552,7 +552,11 @@ pub fn drop_dead_defs(
             RExpr::Var(v) => objs.contains(v),
             x => crate::js::makes_object(x),
         };
-        let effect = |e: &RExpr| has_effect(e, &|c| pure_call(c, &num, &defs1)) || crate::js::coerces_object(e, &is_object);
+        // (So does converting a value of unknown type: it can throw, for a
+        // Symbol, or run an object's `valueOf`.)
+        let effect = |e: &RExpr| {
+            has_effect(e, &|c| pure_call(c, &num, &defs1)) || crate::js::coerces_object(e, &is_object) || crate::js::converts_unknown(e)
+        };
         let a = drop_dead_in(prog, keep, &uses, &effect);
         let b = drop_dead_stores(prog, keep, &effect);
         if !a && !b {

@@ -5699,8 +5699,11 @@ impl Client for Js {
                 // as a statement) must still run for effect, in program order, or
                 // the residual would silently skip the exception the original
                 // raises. A discarded value that cannot throw is dropped as before.
+                // (A conversion of a value of unknown type counts everywhere,
+                // not only inside a try: `-v;` throws for a Symbol and runs an
+                // object's `valueOf`, and nothing else would evaluate it.)
                 if let Abs::Dyn(rexpr) = &v {
-                    if self.throws_in(s, rexpr) {
+                    if self.throws(rexpr) || converts_unknown(rexpr) {
                         self.forbid_residual_in_try(s, "a discarded may-throw expression");
                         let dst = Js::discard_var(pc);
                         out.push(Op::Eval { dst, expr: rexpr.clone() });

@@ -299,7 +299,6 @@ function size(code) {
 }
 
 const files = walk(hardDir)
-  .filter((f) => !f.includes('/fuzz/'))
   .filter((f) => filters.length === 0 || filters.some((x) => f.includes(x)))
   .sort();
 const results = [];
