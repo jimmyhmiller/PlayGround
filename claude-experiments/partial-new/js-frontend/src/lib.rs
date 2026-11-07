@@ -15,7 +15,8 @@ mod lower;
 mod scope;
 mod source_mode;
 mod structured;
-pub use lower::{compile, compile_with_entry};
+pub mod ts;
+pub use lower::{compile, compile_with_entry, LowerOpts};
 
 /// Parse + lower + specialize `src`, then emit the residual as JavaScript text.
 pub fn to_js(src: &str) -> Result<String, String> {
@@ -38,7 +39,12 @@ pub fn to_js_opts(src: &str, entry: &str, short_names: bool) -> Result<String, S
 /// (`closed_script`) no other script reads this one's top-level lexical
 /// bindings (see `lower::compile_full_opts`).
 pub fn to_js_env(src: &str, entry: &str, short_names: bool, prepack_intrinsics: bool, closed_script: bool) -> Result<String, String> {
-    let (funcs, sources) = lower::compile_full_opts(src, entry, closed_script)?;
+    to_js_with(src, entry, short_names, prepack_intrinsics, &LowerOpts { closed_script, ..LowerOpts::default() })
+}
+
+/// `to_js_env`, with all the lowering options (TypeScript input among them).
+pub fn to_js_with(src: &str, entry: &str, short_names: bool, prepack_intrinsics: bool, opts: &LowerOpts) -> Result<String, String> {
+    let (funcs, sources) = lower::compile_full_opts(src, entry, opts)?;
     let mut vm = Js::new(&funcs);
     if prepack_intrinsics {
         vm.set_prepack_intrinsics();
@@ -102,6 +108,18 @@ pub fn run_reference(src: &str, input: i64) -> Result<DeepVal, String> {
     let funcs = compile(src)?;
     let vm = Js::new(&funcs);
     Ok(vm.run_reference(input))
+}
+
+/// Parse a TypeScript source string into an SWC module with its types
+/// erased (see `ts`), or a human-readable error.
+pub fn parse_ts(src: &str) -> Result<Module, String> {
+    let cm: Lrc<SourceMap> = Default::default();
+    let fm = cm.new_source_file(Lrc::new(FileName::Custom("input.ts".into())), src.to_string());
+    let lexer = Lexer::new(Syntax::Typescript(Default::default()), EsVersion::EsNext, StringInput::from(&*fm), None);
+    let mut parser = Parser::new_from(lexer);
+    let mut m = parser.parse_module().map_err(|e| format!("parse error: {:?}", e.kind()))?;
+    ts::erase(&mut m)?;
+    Ok(m)
 }
 
 /// Parse a JS source string into an SWC module, or a human-readable error.
@@ -1025,6 +1043,32 @@ mod tests {
         let out = Command::new("node").arg("-e").arg(&harness).output().expect("spawn node");
         assert!(out.status.success(), "node failed on `{expr}`: {}", String::from_utf8_lossy(&out.stderr));
         Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    /// TypeScript: an enum is the object TypeScript makes (numeric members
+    /// map back to their names), a parameter property assigns `this.x`
+    /// (after `super()` in a derived class), and annotations erase. (Node
+    /// cannot run these unstripped, so the expected values are spelled out.)
+    #[test]
+    fn typescript_enums_and_parameter_properties() {
+        let src = r#"
+            enum Dir { Up, Down = 4, Left, Name = "n" }
+            const enum Bits { A = 1, B = -2 }
+            class Base { constructor(public tag: string) {} }
+            class Pt extends Base {
+                constructor(private x: number, readonly y: number = 2) { super("pt"); }
+                sum(this: Pt): number { return this.x + this.y; }
+            }
+            function main(n: number) {
+                const p = new Pt(n);
+                return [Dir.Up, Dir[4], Dir.Left, Dir.Name, Dir[5], Bits.B, p.sum(), p.tag, Object.keys(Dir).join("")].join(",");
+            }"#;
+        let opts = LowerOpts { typescript: true, trust_types: true, ..LowerOpts::default() };
+        let js = to_js_with(src, "main", true, false, &opts).unwrap();
+        assert_valid_js(&js);
+        if let Some(got) = node_eval_expr(&js, "main(3)") {
+            assert_eq!(got, "0,Down,5,n,Left,-2,5,pt,045UpDownLeftName", "residual:\n{js}");
+        }
     }
 
     /// A closure that ESCAPES (is returned) becomes a residual function, bound

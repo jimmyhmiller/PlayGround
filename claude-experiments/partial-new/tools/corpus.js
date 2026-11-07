@@ -118,7 +118,7 @@ function show(o) {
 const dir = path.join(root, 'corpus');
 const files = fs
   .readdirSync(dir)
-  .filter((f) => f.endsWith('.js'))
+  .filter((f) => f.endsWith('.js') || f.endsWith('.ts'))
   .filter((f) => filters.length === 0 || filters.some((x) => f.includes(x)))
   .sort();
 
@@ -126,7 +126,9 @@ const results = [];
 (async () => {
 for (const f of files) {
   const file = path.join(dir, f);
-  const src = fs.readFileSync(file, 'utf8');
+  // (A TypeScript probe runs, for reference, as Node strips its types.)
+  const text = fs.readFileSync(file, 'utf8');
+  const src = f.endsWith('.ts') ? require('node:module').stripTypeScriptTypes(text) : text;
   const inputsH = header(src, 'inputs');
   if (!inputsH) {
     results.push({ file: f, verdict: 'CRASH', detail: 'missing // inputs: header' });

@@ -69,22 +69,35 @@ pub enum FnNode {
 /// `compile_with_entry`, with each function's source (`None` for declared
 /// top-level functions and synthesized ones), indexed by fid.
 pub fn compile_full(src: &str, entry: &str) -> R<(Vec<FuncDef>, Vec<Option<FnSource>>)> {
-    compile_full_opts(src, entry, false)
+    compile_full_opts(src, entry, &LowerOpts::default())
 }
 
-/// `compile_full`. With `closed_script`, no other script reads this one's
-/// top-level `let`/`const`/`class` bindings: one no function of the script
-/// mentions (and with no `eval` in the script) is a plain local of the
-/// top-level code.
-pub fn compile_full_opts(src: &str, entry: &str, closed_script: bool) -> R<(Vec<FuncDef>, Vec<Option<FnSource>>)> {
-    let module = crate::parse(src)?;
+/// How a program is lowered.
+#[derive(Clone, Default)]
+pub struct LowerOpts {
+    /// No other script reads this one's top-level `let`/`const`/`class`
+    /// bindings: one no function of the script mentions (and with no `eval`
+    /// in the script) is a plain local of the top-level code.
+    pub closed_script: bool,
+    /// The source is TypeScript (its types are erased; see `ts`).
+    pub typescript: bool,
+    /// Trust the TypeScript annotations: a parameter or variable annotated
+    /// `number` holds a number (see `Stmt::AssumeType`).
+    pub trust_types: bool,
+}
+
+/// `compile_full`, with the lowering options.
+pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<FuncDef>, Vec<Option<FnSource>>)> {
+    let closed_script = opts.closed_script;
+    let trust_types = opts.typescript && opts.trust_types;
+    let module = if opts.typescript { crate::parse_ts(src)? } else { crate::parse(src)? };
     reject_unsupported(&module)?;
     let script_strict = {
         let stmts: Vec<ast::Stmt> =
             module.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s.clone()) } else { None }).collect();
         has_use_strict(&stmts)
     };
-    let mut c = Compiler::default();
+    let mut c = Compiler { trust_types, ..Compiler::default() };
     let (module_body, explicit_main) = c.collect_fns(&module, script_strict, entry)?;
     if explicit_main && (!module_body.is_empty() || entry != "main") {
         // A whole script: its top-level code runs first, then `main(input)`.
@@ -92,7 +105,7 @@ pub fn compile_full_opts(src: &str, entry: &str, closed_script: bool) -> R<(Vec<
         // keeps that name.)
         // The script is one function (top-level declarations are its locals
         // and nested functions), ending in `return main(input)`.
-        let mut c = Compiler { closed_script, ..Compiler::default() };
+        let mut c = Compiler { closed_script, trust_types, ..Compiler::default() };
         let mut stmts: Vec<ast::Stmt> = Vec::new();
         for item in &module.body {
             match item {
@@ -201,8 +214,10 @@ const SCRIPT_INPUT: &str = "%input";
 
 #[derive(Default)]
 struct Compiler {
-    /// See `compile_full_opts`.
+    /// See `LowerOpts`.
     closed_script: bool,
+    /// See `LowerOpts`.
+    trust_types: bool,
     /// A whole script's entry function (not one of its globals: the
     /// residual's `main` stands for it).
     script_entry: Option<String>,
@@ -868,6 +883,29 @@ impl Compiler {
                     self.bind_pat(&r.arg, Expr::Var(acc), BindKind::Var, ctx, &mut body)?;
                 }
                 p => self.bind_pat(p, Expr::Var(slot), BindKind::Var, ctx, &mut body)?,
+            }
+        }
+        // A parameter's type annotation, trusted: what its value is.
+        if self.trust_types {
+            for p in params {
+                let (b, defaulted) = match p {
+                    ast::Pat::Ident(b) => (b, false),
+                    ast::Pat::Assign(a) => match &*a.left {
+                        ast::Pat::Ident(b) => (b, true),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let Some(ann) = &b.type_ann else { continue };
+                let Some(mut mask) = crate::ts::type_mask(&ann.type_ann) else { continue };
+                if b.id.optional && !defaulted {
+                    mask |= partial::facts::T_UNDEF;
+                }
+                if let Some(binding) = ctx.scopes[0].get(&*b.id.sym).copied() {
+                    if !binding.boxed && binding.mapped.is_none() {
+                        body.push(Stmt::AssumeType(binding.slot, mask));
+                    }
+                }
             }
         }
         body.extend(self.lower_fn_decls(stmts, ctx)?);
@@ -2722,6 +2760,18 @@ impl Compiler {
                 }
                 let slot = ctx.declare(name);
                 out.push(Stmt::Let(slot, init.unwrap_or(Expr::Undefined)));
+            }
+            // A declared type, trusted, of an initialized variable.
+            if self.trust_types && d.init.is_some() {
+                if let ast::Pat::Ident(b) = &d.name {
+                    if let Some(mask) = b.type_ann.as_ref().and_then(|a| crate::ts::type_mask(&a.type_ann)) {
+                        if let Some(binding) = ctx.resolve_binding(name) {
+                            if !binding.boxed && binding.mapped.is_none() {
+                                out.push(Stmt::AssumeType(binding.slot, mask));
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())

@@ -272,6 +272,9 @@ pub enum Stmt {
     /// `throw expr` — transfer control to the nearest enclosing `catch`,
     /// unwinding inlined call frames, binding the value to the catch parameter.
     Throw(Expr),
+    /// The local `slot` holds a value of one of the types `mask` (`facts`
+    /// bits) from here on: a trusted TypeScript annotation. Nothing runs.
+    AssumeType(usize, u16),
     /// `try { body } catch (e?) { handler }`. Exceptions are modeled as control
     /// flow: a `throw` reached during specialization becomes a jump to the
     /// catch. `finally` is not yet modeled.
@@ -465,6 +468,8 @@ enum Instr {
     JmpIfFalsy(usize),
     Ret,
     Pop,
+    /// `[] -> []`: see `Stmt::AssumeType`.
+    AssumeType(usize, u16),
 }
 
 // ---------------------------------------------------------------------------
@@ -1522,7 +1527,7 @@ fn analyze_loop_mutations(
             }
             Instr::NewRegExp { .. } => stack.push(None),
             Instr::JmpIfFalsy(_) => popn!(1),
-            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler => {}
+            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) => {}
         }
     }
     (bases, true)
@@ -1725,7 +1730,7 @@ fn analyze_dispatch_drivers(
             Instr::DeletePropOp(_) => {
                 let _ = pop!();
             }
-            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler => {}
+            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) => {}
         }
     }
     drivers
@@ -1986,6 +1991,7 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
                     .push(j);
             }
             Stmt::Switch(disc, clauses) => compile_switch(disc, clauses, code, aux),
+            Stmt::AssumeType(slot, mask) => code.push(Instr::AssumeType(*slot, *mask)),
             Stmt::Throw(e) => {
                 compile_expr(e, code, aux);
                 code.push(Instr::Throw);
@@ -3740,7 +3746,7 @@ impl Js {
     /// object whose `valueOf` throws). (Outside a try such a throw propagates
     /// from the residual expression as it would from the original.)
     fn throws_in(&self, s: &State, e: &RExpr) -> bool {
-        self.throws(e) || (!s.handlers.is_empty() && converts_unknown(e))
+        self.throws(e) || (!s.handlers.is_empty() && self.converts_unknown_in(s, e))
     }
 
     /// `may_throw`, knowing the built-ins assumed unmodified: reading a
@@ -5867,6 +5873,19 @@ impl Js {
                 };
                 self.push(s, v)
             }
+            Instr::AssumeType(slot, mask) => {
+                // What the variable's value is known to be (a residual
+                // variable's facts; a static value already is what it is).
+                if let Abs::Dyn(RExpr::Var(v)) = &s.top().locals[*slot] {
+                    let v = *v;
+                    let mut i = s.facts.get(&v).cloned().unwrap_or_else(Info::top);
+                    i.types &= *mask;
+                    if !i.is_top() {
+                        s.facts.insert(v, i);
+                    }
+                }
+                self.advance(s)
+            }
             Instr::Pop => {
                 let v = s.top_mut().ostack.pop().unwrap();
                 // A discarded expression that can throw (e.g. `undefined.length;`
@@ -5877,7 +5896,7 @@ impl Js {
                 // not only inside a try: `-v;` throws for a Symbol and runs an
                 // object's `valueOf`, and nothing else would evaluate it.)
                 if let Abs::Dyn(rexpr) = &v {
-                    if self.throws(rexpr) || converts_unknown(rexpr) {
+                    if self.throws(rexpr) || self.converts_unknown_in(s, rexpr) {
                         self.forbid_residual_in_try(s, "a discarded may-throw expression");
                         let dst = Js::discard_var(pc);
                         out.push(Op::Eval { dst, expr: rexpr.clone() });
@@ -5931,6 +5950,40 @@ impl Js {
                     let br = self.operand_rexpr(s, &b, &mut escaped, out);
                     let r = self.runtime_eval(s, RExpr::Bin(*op, Box::new(ar), Box::new(br)), pc, out);
                     return self.push(s, r);
+                }
+                // `(c ? "x" : "y") === "x"`: a test of `c` itself.
+                if matches!(op, Bop::Eq | Bop::Ne) {
+                    let choice = |v: &Abs| match v {
+                        Abs::Dyn(RExpr::Opaque(o, xs)) if o == "?:" && xs.len() == 3 => {
+                            let (x, y) = (Abs::from_const_rexpr(&xs[1])?, Abs::from_const_rexpr(&xs[2])?);
+                            Some((xs[0].clone(), x, y))
+                        }
+                        _ => None,
+                    };
+                    let (ch, k) = match (choice(&a), choice(&b)) {
+                        (Some(ch), None) if !b.is_dynamic() && !matches!(b, Abs::Ref(_)) => (Some(ch), b.clone()),
+                        (None, Some(ch)) if !a.is_dynamic() && !matches!(a, Abs::Ref(_)) => (Some(ch), a.clone()),
+                        _ => (None, Abs::Undef),
+                    };
+                    if let Some((c, x, y)) = ch {
+                        let (rx, ry) = (static_strict_eq(&x, &k), static_strict_eq(&y, &k));
+                        let (rx, ry) = if *op == Bop::Eq { (rx, ry) } else { (!rx, !ry) };
+                        let v = match (rx, ry) {
+                            (true, true) => Abs::Bool(true),
+                            (false, false) => Abs::Bool(false),
+                            (true, false) => Abs::Dyn(RExpr::Opaque("!".into(), vec![RExpr::Opaque("!".into(), vec![c])])),
+                            (false, true) => Abs::Dyn(RExpr::Opaque("!".into(), vec![c])),
+                        };
+                        let v = match v {
+                            // (`!!c` is `c` when `c` is a boolean already.)
+                            Abs::Dyn(RExpr::Opaque(n, xs)) if n == "!" && matches!(&xs[0], RExpr::Opaque(m, ys) if m == "!" && rexpr_typeof(&ys[0]) == Some("boolean")) => {
+                                let RExpr::Opaque(_, ys) = &xs[0] else { unreachable!() };
+                                Abs::Dyn(ys[0].clone())
+                            }
+                            v => v,
+                        };
+                        return self.push(s, v);
+                    }
                 }
                 // Decided by what the path knows of the operands.
                 if let Some(v) = self.decide_bin(s, *op, &a, &b) {
@@ -7174,6 +7227,11 @@ impl Js {
                     _ => c,
                 };
                 let truth = self.truthy_in(s, &c);
+                // (A runtime condition the facts decide still runs for what
+                // it does: it may throw, or convert a value with user code.)
+                if truth.is_some() && c.truthy().is_none() {
+                    self.keep_effects(s, &[&c], pc, out);
+                }
                 if let Some(&head) = self.loop_cond_of.get(&pc) {
                     let dynamic = truth.is_none();
                     let key = self.loop_ctx(s, head);
@@ -7866,7 +7924,7 @@ impl Js {
             e if Info::of_const(e).is_some() => cond.clone(),
             // (Reading it again does nothing: it stays itself, so what later
             // branches learn of its parts applies.)
-            e if !self.throws(e) && !converts_unknown(e) => cond.clone(),
+            e if !self.throws(e) && !self.converts_unknown_in(&m, e) => cond.clone(),
             e => {
                 let t = fresh(49, 0, &mut busy);
                 self.emit_temp(&mut m, t, e.clone(), pc, out);
@@ -8006,12 +8064,44 @@ impl Js {
         }
     }
 
+    /// `converts_unknown`, where what the path knows of a value's type
+    /// counts: converting a value that cannot be an object, a function, a
+    /// Symbol or a BigInt runs no code and cannot throw.
+    fn converts_unknown_in(&self, s: &State, e: &RExpr) -> bool {
+        if !converts_unknown(e) {
+            return false;
+        }
+        let lookup = |x: usize| s.facts.get(&x).cloned();
+        let risky = |x: &RExpr| {
+            crate::facts::info_of(x, &lookup, self.typed_intrinsics()).types
+                & (crate::facts::T_OBJ | crate::facts::T_FUNC | crate::facts::T_SYM | crate::facts::T_BIGINT)
+                != 0
+        };
+        fn walk(e: &RExpr, risky: &dyn Fn(&RExpr) -> bool) -> bool {
+            let here = match e {
+                RExpr::Bin(op, a, b) => !matches!(op, Bop::Eq | Bop::Ne) && (risky(a) || risky(b)),
+                RExpr::Opaque(op, args) => {
+                    !matches!(op.as_str(), "!" | "typeof" | "void" | "?:" | "&&" | "||" | "??" | "," | "in" | "instanceof")
+                        && args.iter().any(|a| risky(a))
+                }
+                _ => false,
+            };
+            here || match e {
+                RExpr::Bin(_, a, b) | RExpr::Index(a, b) => walk(a, risky) || walk(b, risky),
+                RExpr::Opaque(_, xs) | RExpr::ArrayLit(xs) => xs.iter().any(|x| walk(x, risky)),
+                RExpr::Get(o, _) => walk(o, risky),
+                _ => false,
+            }
+        }
+        walk(e, &risky)
+    }
+
     /// Run the operands a decision drops for what they do: one that can
     /// throw or converts a value of unknown type (its `valueOf` runs).
     fn keep_effects(&self, s: &mut State, operands: &[&Abs], pc: usize, out: &mut Vec<Op>) {
         for v in operands {
             if let Abs::Dyn(e) = v {
-                if self.throws(e) || converts_unknown(e) {
+                if self.throws(e) || self.converts_unknown_in(s, e) {
                     self.forbid_residual_in_try(s, "a discarded may-throw expression");
                     out.push(Op::Eval { dst: Js::discard_var(pc), expr: e.clone() });
                 }
@@ -14378,6 +14468,7 @@ impl Js {
                     "the Rust reference interpreter cannot run a function kept as source; validate with the Node oracle"
                 ),
                 Instr::PushBool(b) => ostack.push(JsVal::Bool(*b)),
+                Instr::AssumeType(..) => {}
                 Instr::PushUndef => ostack.push(JsVal::Undef),
                 Instr::PushNull => ostack.push(JsVal::Null),
                 Instr::PushThis => panic!(

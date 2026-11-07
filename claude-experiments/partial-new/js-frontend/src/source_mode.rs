@@ -388,8 +388,11 @@ impl VisitMut for Rewrite<'_> {
     fn visit_mut_continue_stmt(&mut self, _: &mut ast::ContinueStmt) {}
 }
 
-/// Print an expression.
+/// Print an expression (without TypeScript annotations).
 fn print(e: &ast::Expr) -> Option<String> {
+    let mut e = e.clone();
+    crate::ts::strip_annotations(&mut e);
+    let e = &e;
     let cm: Lrc<SourceMap> = Default::default();
     let mut buf = Vec::new();
     {
