@@ -60,6 +60,50 @@ pub fn program_to_js(
             program_fn_refs(&fns[r].body, &mut work);
         }
     }
+    // Fresh capture-free closures that can be a plain function expression
+    // render inline where they are made (inner ones first: an inline body may
+    // make another).
+    INLINE.with(|m| m.borrow_mut().clear());
+    // (A sloppy function made inside strict code would turn strict inline:
+    // only one that no strict function makes is inlined.)
+    let mut made_in_strict: HashSet<usize> = HashSet::new();
+    let mut strict_bodies: Vec<&Program<Op, Cond>> = fns.iter().filter(|rf| rf.strict).map(|rf| &rf.body).collect();
+    if vm.main_is_strict() {
+        strict_bodies.push(main_prog);
+    }
+    for body in strict_bodies {
+        let mut refs = Vec::new();
+        program_fn_refs(body, &mut refs);
+        made_in_strict.extend(refs);
+    }
+    let candidates: HashSet<usize> = fns
+        .iter()
+        .enumerate()
+        .filter(|(i, rf)| rf.fresh_values && rf.ncaptured == 0 && (rf.strict || !made_in_strict.contains(i)))
+        .map(|(i, _)| i)
+        .collect();
+    loop {
+        let mut progress = false;
+        for &rfid in &candidates {
+            if INLINE.with(|m| m.borrow().contains_key(&rfid)) {
+                continue;
+            }
+            let mut deps = Vec::new();
+            program_fn_refs(&fns[rfid].body, &mut deps);
+            let ready = deps.iter().all(|d| *d == rfid || !candidates.contains(d) || INLINE.with(|m| m.borrow().contains_key(d)));
+            if !ready || deps.contains(&rfid) {
+                continue;
+            }
+            if let Some(text) = inline_fn_expr(&fns[rfid], short_names) {
+                let globals = program_globals(&fns[rfid].body);
+                INLINE.with(|m| m.borrow_mut().insert(rfid, (text, globals)));
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
     // Each function's text, and whether it is its source (which refers to
     // no residual function): reachability is decided again after.
     let mut segments: Vec<(usize, usize, usize)> = Vec::new();
@@ -79,7 +123,13 @@ pub fn program_to_js(
         // something refers to it).
         if rf.fresh_values && rf.ncaptured == 0 {
             let nestable = matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator);
-            if nestable {
+            if INLINE.with(|m| m.borrow().contains_key(&rfid)) {
+                // (Rendered where it is made; its body's references count.)
+                specialized_factory.insert(rfid);
+                if !flat_refs.contains(&rfid) {
+                    continue;
+                }
+            } else if nestable {
                 let _ = writeln!(s, "{}", nested_factory(rfid, rf, short_names));
                 specialized_factory.insert(rfid);
                 if !flat_refs.contains(&rfid) {
@@ -314,6 +364,70 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
     }
     out.push_str("}\n");
     out
+}
+
+/// The function expression a fresh capture-free closure of `rf` is, when it
+/// can be a plain expression (a nested form without a factory's own strict
+/// directive or `name` definition); else `None` (it keeps its factory).
+fn inline_fn_expr(rf: &ResidualFn, short_names: bool) -> Option<String> {
+    if !matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator) || rf.args_var.is_some() {
+        return None;
+    }
+    let params: Vec<usize> = rf.param_vars.clone();
+    // (A strict function needs its own directive, which defaulted
+    // parameters rule out.)
+    if rf.strict && rf.js_length < params.len() {
+        return None;
+    }
+    let globals = program_globals(&rf.body);
+    let name = rf.js_name.as_str();
+    let is_method = matches!(rf.kind, FnKind::Arrow | FnKind::Method);
+    let own_name = !name.is_empty()
+        && binding_name_ok(name)
+        && !globals.contains(name)
+        && !(name.starts_with('v') && name[1..].chars().all(|c| c.is_ascii_digit()));
+    if !is_method && !name.is_empty() && !own_name {
+        return None;
+    }
+    let star = if rf.generator { "*" } else { "" };
+    let asy = if rf.is_async { "async " } else { "" };
+    let mut decls: BTreeSet<usize> = BTreeSet::new();
+    collect_decls(&rf.body, &mut decls);
+    for p in &params {
+        decls.remove(p);
+    }
+    // (Rendered with its own names, restoring the enclosing state after.)
+    let saved_short = SHORT.with(|n| n.borrow_mut().take());
+    let saved_strict = STRICT.with(|c| c.get());
+    if short_names {
+        let reserved: Vec<&str> = if own_name { vec![name] } else { vec![] };
+        SHORT.with(|n| *n.borrow_mut() = Some(ShortNames::for_function(&params, &rf.body, &reserved)));
+    }
+    STRICT.with(|c| c.set(rf.strict));
+    let param_list: Vec<String> = params
+        .iter()
+        .enumerate()
+        .map(|(i, v)| if i >= rf.js_length { format!("{} = void 0", var_js(*v)) } else { var_js(*v) })
+        .collect();
+    let mut body = String::new();
+    if rf.strict {
+        let _ = writeln!(body, "  \"use strict\";");
+    }
+    if !decls.is_empty() {
+        let names: Vec<String> = decls.iter().map(|v| var_js(*v)).collect();
+        let _ = writeln!(body, "  let {};", names.join(", "));
+    }
+    body.push_str(&render_blocks(&rf.body, "  ", false));
+    SHORT.with(|n| *n.borrow_mut() = saved_short);
+    STRICT.with(|c| c.set(saved_strict));
+    let ps = param_list.join(", ");
+    Some(if is_method {
+        let (key, access) = method_key(name);
+        format!("{{{asy}{star}{key}({ps}) {{\n{body}}}}}{access}")
+    } else {
+        let sp = if name.is_empty() { String::new() } else { format!(" {name}") };
+        format!("{asy}function{star}{sp}({ps}) {{\n{body}}}")
+    })
 }
 
 /// Record every residual function `prog` refers to directly (a `FnRef`
@@ -686,6 +800,10 @@ thread_local! {
     static SHORT: RefCell<Option<ShortNames>> = const { RefCell::new(None) };
     /// The function being rendered is strict code.
     static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The fresh capture-free closures rendered inline where they are made:
+    /// each one's function expression, and the globals it refers to (which a
+    /// local of the enclosing function must not shadow).
+    static INLINE: RefCell<HashMap<usize, (String, HashSet<String>)>> = RefCell::new(HashMap::new());
 }
 
 /// Short names for one residual function: its variables, most used first,
@@ -822,7 +940,12 @@ fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, g
 fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut HashSet<String>) {
     match e {
         RExpr::Var(v) => *counts.entry(*v).or_insert(0) += 1,
-        RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
+        RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
+        RExpr::NewFn { rfid } => INLINE.with(|m| {
+            if let Some((_, gs)) = m.borrow().get(rfid) {
+                globals.extend(gs.iter().cloned());
+            }
+        }),
         RExpr::Global(g) => {
             // `a.b` style global paths count by their first identifier.
             let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
@@ -1055,7 +1178,10 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::Global(name) => name.clone(),
         RExpr::RegexLit(p, f) => format!("/{}/{f}", partial::js::regex_literal_source(p)),
         RExpr::BigInt(d) => format!("{d}n"),
-        RExpr::NewFn { rfid } => format!("__mk{rfid}()"),
+        RExpr::NewFn { rfid } => match INLINE.with(|m| m.borrow().get(rfid).map(|(t, _)| t.clone())) {
+            Some(text) => format!("({text})"),
+            None => format!("__mk{rfid}()"),
+        },
         RExpr::Get(o, k) => render_get(o, js(o, 0), k),
         RExpr::Call(callee, args) => {
             let a: Vec<String> = args.iter().map(|x| js(x, P_ASSIGN)).collect();
