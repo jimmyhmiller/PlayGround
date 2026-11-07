@@ -56,6 +56,16 @@ pub fn value(rfid: usize, js_name: &str, src: &FnSource) -> Option<String> {
     }
 }
 
+/// The source of a closure without captures as an expression (to render
+/// where it is made), or `None`.
+pub fn expr(js_name: &str, src: &FnSource) -> Option<String> {
+    if !src.captures.is_empty() {
+        return None;
+    }
+    let (_, expr) = closure_expr(js_name, src)?;
+    Some(if needs_directive(src) { format!("(function () {{\n  \"use strict\";\n  return {expr};\n}})()") } else { expr })
+}
+
 /// Strict code whose own body does not say so: the directive goes in the
 /// factory.
 fn needs_directive(src: &FnSource) -> bool {

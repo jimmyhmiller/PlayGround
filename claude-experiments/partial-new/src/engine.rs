@@ -202,6 +202,10 @@ fn resolve_jump<C: Client>(
                 // key), otherwise we would loop forever resolving the same key.
                 let gk = client.key(&general);
                 if gk == k {
+                    // `target` is already the general state (a forward join
+                    // whose other path is the more specific one): `seen` may
+                    // still generalize up to it.
+                    generalize_upward(client, &seen_state, &target, &general, &gk, cx);
                     return create_or_get(client, target, cx);
                 }
                 generalize_upward(client, &seen_state, &target, &general, &gk, cx);

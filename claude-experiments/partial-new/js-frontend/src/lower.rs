@@ -94,18 +94,19 @@ pub fn compile_full(src: &str, entry: &str) -> R<(Vec<FuncDef>, Vec<Option<FnSou
             type_args: None,
         });
         stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(call)) }));
-        c.name_to_fid.insert("main".to_string(), 0);
+        // (The script body is `main` to the engine, but no name in the script
+        // refers to it: a global `main` the script defines is its own.)
         c.decls.push(DeclFn { name: "main".to_string(), strict: script_strict, function: None, module_body: Some(stmts) });
         c.script_input = true;
+        c.script_entry = Some(entry.to_string());
         c.add_prelude()?;
         c.lower_declared()?;
         return Ok(c.finish_with_sources());
     }
     if explicit_main {
     } else if !module_body.is_empty() {
-        // Synthesize `main` from the program's top-level statements.
-        let fid = c.decls.len();
-        c.name_to_fid.insert("main".to_string(), fid);
+        // Synthesize `main` from the program's top-level statements (a name
+        // the program itself cannot refer to it by).
         c.decls.push(DeclFn { name: "main".to_string(), strict: script_strict, function: None, module_body: Some(module_body) });
     } else {
         return Err("no `function main(input)` and no top-level code to specialize".into());
@@ -185,6 +186,12 @@ const SCRIPT_INPUT: &str = "%input";
 
 #[derive(Default)]
 struct Compiler {
+    /// A whole script's entry function (not one of its globals: the
+    /// residual's `main` stands for it).
+    script_entry: Option<String>,
+    /// The script's top-level declarations, (name, lexical), which the
+    /// residual declares at its top level.
+    script_decls: Vec<(String, bool)>,
     /// The names of the classes declaring private names (`PrivInfo::class`),
     /// for the brand-check errors.
     class_names: Vec<String>,
@@ -302,6 +309,13 @@ struct FnCtx {
     /// The private names visible here (`#x`: what the enclosing classes
     /// declare it as; its binding is the `#x` local).
     privates: HashMap<String, PrivInfo>,
+    /// A script's top-level declarations (in the body that runs the script):
+    /// properties of the global object (`var`, functions) or global lexical
+    /// bindings (`let`, `const`, `class`), written and read as globals.
+    script_globals: HashSet<String>,
+    /// Of those, the functions also kept in a local (the program never
+    /// assigns the name, so the two stay the same).
+    script_fn_aliases: HashSet<String>,
     /// The binding name an anonymous function or class being lowered right
     /// now is assigned to (`var f = function () {}` names it "f").
     name_hint: Option<String>,
@@ -425,6 +439,8 @@ impl FnCtx {
             mapped_arguments: false,
             ctor: None,
             privates: HashMap::new(),
+            script_globals: HashSet::new(),
+            script_fn_aliases: HashSet::new(),
             name_hint: None,
             iter_stack: Vec::new(),
             labels: Vec::new(),
@@ -496,6 +512,15 @@ impl FnCtx {
         self.max_slot = self.max_slot.max(self.next_slot);
         self.scopes[0].insert(name.to_string(), Binding { slot, boxed, mapped: None });
         slot
+    }
+    /// `var name = value` (or a `var` pattern's name): a write of the
+    /// function-scoped binding, or of the global for a script's top level.
+    fn var_write(&mut self, name: &str, value: Expr) -> Stmt {
+        if self.script_globals.contains(name) && !self.scopes[0].contains_key(name) {
+            return Stmt::SetGlobal(name.to_string(), value);
+        }
+        self.declare_var(name);
+        self.scopes[0][name].write(value)
     }
     fn resolve(&self, name: &str) -> Option<usize> {
         self.scopes.iter().rev().find_map(|s| s.get(name).map(|b| b.slot))
@@ -599,6 +624,8 @@ impl Compiler {
                 slot_names: vec![],
                 arguments_slot,
                 mapped_arguments,
+                script_globals: if self.decls[i].module_body.is_some() { std::mem::take(&mut self.script_decls) } else { vec![] },
+                script_entry: if self.decls[i].module_body.is_some() { self.script_entry.clone() } else { None },
                 kind: if self.decls[i].function.as_ref().is_some_and(|f| f.is_generator) {
                     FnKind::Generator
                 } else {
@@ -618,6 +645,29 @@ impl Compiler {
     fn lower_module_main(&mut self, stmts: &[ast::Stmt]) -> R<(usize, usize, (Option<usize>, bool), Vec<Stmt>)> {
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.strict = self.strict_now;
+        // The script's top-level declarations are globals (all but the entry
+        // function the residual's `main` stands for).
+        let info = scope::analyze(&[], scope::Body::Stmts(stmts), false);
+        let mut vars = Vec::new();
+        for st in stmts {
+            collect_vars(st, &mut vars);
+        }
+        let fns = fn_decl_names(stmts);
+        let mut decls: Vec<(String, bool)> = Vec::new();
+        for n in vars.iter().chain(fns.iter()) {
+            if Some(n.as_str()) != self.script_entry.as_deref() && !decls.iter().any(|(d, _)| d == n) {
+                decls.push((n.clone(), false));
+            }
+        }
+        for n in &info.top_lexical {
+            if !decls.iter().any(|(d, _)| d == n) {
+                decls.push((n.clone(), true));
+            }
+        }
+        for (n, _) in &decls {
+            ctx.script_globals.insert(n.clone());
+        }
+        self.script_decls = decls;
         let pname = if self.script_input { SCRIPT_INPUT } else { "input" };
         let input = ast::Pat::Ident(ast::BindingIdent::from(ast::Ident::new_no_ctxt(pname.into(), Default::default())));
         let body = self.lower_function_body(&mut ctx, &[&input], stmts, false)?;
@@ -716,13 +766,17 @@ impl Compiler {
                 if name == "arguments" || param_names.contains(&name.as_str()) || ctx.annex_b.contains(&name) {
                     continue;
                 }
+                if ctx.script_globals.contains(&name) {
+                    return Err(format!("a block-level function `{name}` also bound at a script's top level is not supported"));
+                }
                 ctx.declare_var(&name);
                 ctx.annex_b.insert(name);
             }
         }
         // A boxed body-level `let`/`const`/`class` gets its cell at entry (a
         // hoisted function may capture it before its declaration runs).
-        let mut lexical: Vec<&String> = info.top_lexical.iter().filter(|n| ctx.boxed_set.contains(*n)).collect();
+        let mut lexical: Vec<&String> =
+            info.top_lexical.iter().filter(|n| ctx.boxed_set.contains(*n) && !ctx.script_globals.contains(*n)).collect();
         lexical.sort();
         for name in lexical {
             ctx.declare_var(name);
@@ -804,6 +858,11 @@ impl Compiler {
     /// Declare a block-scoped binding initialized to `value` (a boxed
     /// body-level binding writes its entry-created cell).
     fn bind_lexical(&mut self, name: &str, value: Expr, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
+        // A script's top-level `let`/`const`/`class`: the global binding.
+        if ctx.scopes.len() == 1 && ctx.script_globals.contains(name) {
+            out.push(Stmt::SetGlobal(name.to_string(), value));
+            return Ok(());
+        }
         if ctx.boxed_set.contains(name) {
             self.init_boxed_lexical(name, value, ctx, out);
             return Ok(());
@@ -863,10 +922,7 @@ impl Compiler {
             ast::Pat::Ident(b) => {
                 let name = b.id.sym.to_string();
                 match kind {
-                    BindKind::Var => {
-                        ctx.declare_var(&name);
-                        out.push(ctx.scopes[0][&name].write(value));
-                    }
+                    BindKind::Var => out.push(ctx.var_write(&name, value)),
                     BindKind::Lexical => self.bind_lexical(&name, value, ctx, out)?,
                     BindKind::Assign => self.assign_name(&name, value, ctx, out),
                 }
@@ -1889,7 +1945,11 @@ impl Compiler {
     /// after `ctx.boxed_set` is set (so the slot picks up the boxed flag).
     fn hoist_fn_decls(&self, stmts: &[ast::Stmt], ctx: &mut FnCtx) {
         for name in fn_decl_names(stmts) {
-            ctx.declare_var(&name);
+            // (A script's top-level function is a global, also kept in a
+            // local when the program never assigns it.)
+            if !ctx.script_globals.contains(&name) || ctx.script_fn_aliases.contains(&name) {
+                ctx.declare_var(&name);
+            }
             ctx.hoisted_fns.insert(name);
         }
     }
@@ -1906,6 +1966,16 @@ impl Compiler {
             };
             let name = f.ident.sym.to_string();
             let closure = self.fn_decl_closure(f, ctx)?;
+            if ctx.script_globals.contains(&name) && ctx.scopes.len() == 1 {
+                match ctx.scopes[0].get(&name).copied() {
+                    Some(b) => {
+                        out.push(b.write(closure));
+                        out.push(Stmt::SetGlobal(name.clone(), b.read()));
+                    }
+                    None => out.push(Stmt::SetGlobal(name.clone(), closure)),
+                }
+                continue;
+            }
             let b = ctx
                 .resolve_binding(&name)
                 .expect("fn-decl slot declared by hoist_fn_decls");
@@ -2132,6 +2202,8 @@ impl Compiler {
             slot_names: vec![],
             arguments_slot: ctx.arguments_slot,
             mapped_arguments: ctx.mapped_arguments,
+            script_globals: vec![],
+            script_entry: None,
             kind,
             is_async: opts.is_async,
             strict: ctx.strict,
@@ -2451,7 +2523,10 @@ impl Compiler {
             }
             let name = pat_ident(&d.name)?;
             // `var x = c ? a : b` is an `if` (see `lower_cond_assign`).
-            if let (true, Some(e)) = (is_var && !ctx.boxed_set.contains(name) && !ctx.scopes[0].get(name).is_some_and(|b| b.boxed), &d.init) {
+            if let (true, Some(e)) = (
+                is_var && !ctx.boxed_set.contains(name) && !ctx.scopes[0].get(name).is_some_and(|b| b.boxed) && !ctx.script_globals.contains(name),
+                &d.init,
+            ) {
                 if is_cond(e) {
                     let slot = ctx.declare_var(name);
                     self.lower_cond_assign(e, ctx, &|v| Stmt::Set(slot, v), out)?;
@@ -2461,7 +2536,8 @@ impl Compiler {
             // A boxed lexical binding not created by its block's entry (a
             // loop head's) gets its cell before the initializer runs, which
             // may capture it.
-            if !is_var && ctx.boxed_set.contains(name) && !ctx.scopes.last().unwrap().get(name).is_some_and(|b| b.boxed) {
+            let script_global = !is_var && ctx.scopes.len() == 1 && ctx.script_globals.contains(name);
+            if !is_var && !script_global && ctx.boxed_set.contains(name) && !ctx.scopes.last().unwrap().get(name).is_some_and(|b| b.boxed) {
                 let slot = ctx.declare_boxed(name, true);
                 out.push(Stmt::Let(slot, Expr::Object(vec![("value".to_string(), Expr::Undefined)])));
             }
@@ -2473,12 +2549,17 @@ impl Compiler {
                 // Hoisted: the slot already holds `undefined` (or a `{value}` cell
                 // if boxed), created at function entry; only an explicit
                 // initializer assigns (a bare `var x;` after a write is a no-op).
-                ctx.declare_var(name);
-                let b = ctx.scopes[0][name];
                 if let Some(e) = init {
-                    out.push(b.write(e));
+                    out.push(ctx.var_write(name, e));
+                } else if !ctx.script_globals.contains(name) {
+                    ctx.declare_var(name);
                 }
             } else {
+                // A script's top-level `let`/`const`: the global binding.
+                if script_global {
+                    out.push(Stmt::SetGlobal(name.to_string(), init.unwrap_or(Expr::Undefined)));
+                    continue;
+                }
                 if ctx.boxed_set.contains(name) {
                     self.init_boxed_lexical(name, init.unwrap_or(Expr::Undefined), ctx, out);
                     continue;
@@ -4584,7 +4665,10 @@ fn hoist_vars(stmts: &[ast::Stmt], ctx: &mut FnCtx) {
         collect_vars(s, &mut names);
     }
     for name in names {
-        ctx.declare_var(&name);
+        // (A script's top-level `var` is a global.)
+        if !ctx.script_globals.contains(&name) {
+            ctx.declare_var(&name);
+        }
     }
 }
 

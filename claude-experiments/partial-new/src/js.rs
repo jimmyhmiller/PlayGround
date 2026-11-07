@@ -306,6 +306,14 @@ pub struct FuncDef {
     /// arguments object): deleting or redefining a mapped element would
     /// break that, so it is a hard error.
     pub mapped_arguments: bool,
+    /// For the body of a whole script: its top-level declarations, (name,
+    /// lexical), which the residual declares at its own top level (the
+    /// specialized code writes them as globals).
+    pub script_globals: Vec<(String, bool)>,
+    /// For the body of a whole script: its entry function's name, which the
+    /// residual's entry takes (the script defines no global of that name, so
+    /// the two cannot collide).
+    pub script_entry: Option<String>,
     pub kind: FnKind,
     /// An async function (or async arrow or method): calls of it are never
     /// inlined, its body is a residual `async` function.
@@ -757,7 +765,8 @@ enum ObjClass {
 }
 
 /// A dynamic `if` whose arms assign primitive slots differently: on reaching
-/// its join (`end`) the slots `mods` merge. It is pending while control is in
+/// its join (`end`) the slots `mods` merge, and the tracked globals it
+/// assigns (`globals`) are written out and no longer tracked. It is pending while control is in
 /// the `if` (after the branch at `start`, up to `end`) of the activation at
 /// `depth`; control leaving it otherwise (a `break`, `continue` or `return` in
 /// an arm) never reaches the join, so the entry is dropped then.
@@ -767,6 +776,7 @@ struct PendingJoin {
     end: usize,
     depth: usize,
     mods: Vec<usize>,
+    globals: Vec<String>,
 }
 
 /// Drop the pending joins `s`'s control has left (see `PendingJoin`).
@@ -1063,6 +1073,10 @@ pub struct State {
     /// out before any runtime code runs (which could read them) and at the
     /// end; runtime code may change globals, so the map is then forgotten.
     globals: im::OrdMap<String, (Abs, bool)>,
+    /// The objects escaped on this path (their runtime variables assigned):
+    /// a reference a step still holds after an escape names the same runtime
+    /// object, not a second copy. NOT part of the state's identity.
+    escaped: im::OrdSet<usize>,
 }
 
 impl PartialEq for State {
@@ -2441,6 +2455,8 @@ pub struct Js {
     loop_head: Vec<bool>,
     loop_modified: Vec<Vec<usize>>,
     if_join: Vec<Option<(usize, Vec<usize>)>>,
+    /// Per `if` (by its branch pc): the globals its arms assign.
+    if_global_mods: Vec<Vec<String>>,
     /// per `if` branch pc, the slots whose heap object is mutated in an arm;
     /// these escape to residual variables before a dynamic branch so the arms
     /// merge instead of path-splitting.
@@ -2451,6 +2467,9 @@ pub struct Js {
     /// Per loop-head pc: slots in the loop's header condition (induction-variable
     /// candidates). The growth whistle keeps a differing static guard UNROLLING.
     loop_guards: Vec<Vec<usize>>,
+    /// Per loop-head pc: the globals its header condition reads (a guard that
+    /// is a script's global).
+    loop_guard_globals: Vec<Vec<String>>,
     /// Per function, the slots that guard some loop in it (the union of its
     /// loop heads' `loop_guards`).
     fn_guards: Vec<Vec<bool>>,
@@ -2498,6 +2517,11 @@ pub struct Js {
     /// The loop head whose condition each `JmpIfFalsy` decides (the first
     /// branch after the head).
     loop_cond_of: HashMap<usize, usize>,
+    /// The conditional jumps guarding an exit from a loop whose own test is a
+    /// constant, with the loop heads (see `Js::new`).
+    loop_exit_branch_of: HashMap<usize, Vec<usize>>,
+    /// The loop heads one of whose exit branches has decided dynamically.
+    loop_exit_dynamic: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Specializing a residual function's body (its globals are runtime).
     in_residual_body: std::cell::Cell<bool>,
     /// Compiled regular expressions by (source, flags).
@@ -2519,6 +2543,10 @@ pub struct Js {
     fn_strict: Vec<bool>,
     /// Per function: its parameters alias its `arguments` (`FuncDef::mapped_arguments`).
     mapped_arguments: Vec<bool>,
+    /// The script's top-level declarations (see `FuncDef::script_globals`).
+    script_decls: Vec<(String, bool)>,
+    /// What the residual names its entry (see `FuncDef::script_entry`).
+    entry_name: String,
     /// Residual temps known to hold objects (results of `new`,
     /// `Object.create`): a coercion of one can run user code (`valueOf`).
     object_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
@@ -2806,6 +2834,7 @@ impl Js {
         }
 
         let mut if_join: Vec<Option<(usize, Vec<usize>)>> = vec![None; code.len()];
+        let mut if_global_mods: Vec<Vec<String>> = vec![Vec::new(); code.len()];
         for (jz, end) in aux.ifs {
             let mut m: Vec<usize> = code[jz + 1..end]
                 .iter()
@@ -2817,6 +2846,16 @@ impl Js {
             m.sort_unstable();
             m.dedup();
             if_join[jz] = Some((end, m));
+            let mut gm: Vec<String> = code[jz + 1..end]
+                .iter()
+                .filter_map(|ins| match ins {
+                    Instr::SetGlobalOp(n) => Some(n.clone()),
+                    _ => None,
+                })
+                .collect();
+            gm.sort_unstable();
+            gm.dedup();
+            if_global_mods[jz] = gm;
         }
 
         let mut if_heap_modified: Vec<Vec<usize>> = vec![Vec::new(); code.len()];
@@ -2859,18 +2898,26 @@ impl Js {
         // data-dependent loop grows unboundedly and must generalize. Used by the
         // growth whistle to tell the two apart.
         let mut loop_guards: Vec<Vec<usize>> = vec![Vec::new(); code.len()];
+        // (And the globals the condition reads: a script's top-level loop
+        // counts in a global.)
+        let mut loop_guard_globals: Vec<Vec<String>> = vec![Vec::new(); code.len()];
         for pc in 0..code.len() {
             if loop_head[pc] {
                 let mut g = Vec::new();
+                let mut gg = Vec::new();
                 for j in pc..(pc + 16).min(code.len()) {
                     match &code[j] {
                         Instr::Load(s) => g.push(*s),
+                        Instr::PushGlobal(n) => gg.push(n.clone()),
                         Instr::JmpIfFalsy(_) => break,
                         _ => {}
                     }
                 }
                 g.sort_unstable();
                 g.dedup();
+                gg.sort_unstable();
+                gg.dedup();
+                loop_guard_globals[pc] = gg;
                 if std::env::var_os("GUARD_DEBUG").is_some() {
                     eprintln!("[GUARD] loop_head pc={} guards={:?} window={:?}", pc, g,
                         (pc..(pc+16).min(code.len())).map(|j| (j, &code[j])).collect::<Vec<_>>());
@@ -2901,6 +2948,32 @@ impl Js {
             }
             m
         };
+        // For a loop whose own test is a constant (`for (;;)`, `while (true)`),
+        // the conditional jumps in its body that guard an exit from it (a
+        // `break` or `return` in the `if`): only those end it, so one deciding
+        // dynamically puts the loop under dynamic control.
+        let mut loop_exit_branch_of: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (&test, &head) in &loop_cond_of {
+            let constant = test == head + 1 && matches!(code[head], Instr::PushBool(true));
+            if !constant {
+                continue;
+            }
+            let back = loop_back[head];
+            for jz in head..=back {
+                if jz == test {
+                    continue;
+                }
+                let Some((end, _)) = &if_join[jz] else { continue };
+                let exits = code[jz + 1..*end].iter().any(|ins| match ins {
+                    Instr::Jmp(t) => *t < head || *t > back,
+                    Instr::Ret => true,
+                    _ => false,
+                });
+                if exits {
+                    loop_exit_branch_of.entry(jz).or_default().push(head);
+                }
+            }
+        }
         let fn_guards: Vec<Vec<bool>> = (0..program.len())
             .map(|f| {
                 let lo = entries[f];
@@ -2943,9 +3016,11 @@ impl Js {
             loop_head,
             loop_modified,
             if_join,
+            if_global_mods,
             if_heap_modified,
             drives_dispatch,
             loop_guards,
+            loop_guard_globals,
             fn_guards,
             loop_invariant,
             loop_mut_bases,
@@ -2972,6 +3047,8 @@ impl Js {
             in_residual_body: std::cell::Cell::new(false),
             loop_cond_seen: std::cell::RefCell::new(HashMap::new()),
             loop_cond_of,
+            loop_exit_branch_of,
+            loop_exit_dynamic: std::cell::RefCell::new(std::collections::HashSet::new()),
             collection_prelude: program
                 .iter()
                 .enumerate()
@@ -2987,6 +3064,8 @@ impl Js {
             escaped_accessors: std::cell::Cell::new(false),
             fn_strict: program.iter().map(|f| f.strict).collect(),
             mapped_arguments: program.iter().map(|f| f.mapped_arguments).collect(),
+            script_decls: program.iter().flat_map(|f| f.script_globals.iter().cloned()).collect(),
+            entry_name: program.iter().find_map(|f| f.script_entry.clone()).unwrap_or_else(|| "main".to_string()),
             object_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             shared_fn_objects: std::cell::RefCell::new(HashMap::new()),
             is_recursive,
@@ -3065,6 +3144,23 @@ impl Js {
     /// Is the entry function async (then `main` is emitted `async`)?
     pub fn main_is_async(&self) -> bool {
         self.is_async[self.main]
+    }
+
+    /// The script's top-level declarations the residual declares, (name,
+    /// lexical).
+    pub fn script_decls(&self) -> &[(String, bool)] {
+        &self.script_decls
+    }
+
+    /// The name of the residual's entry function.
+    pub fn entry_name(&self) -> &str {
+        &self.entry_name
+    }
+
+    /// Is `name` a script's top-level `let`/`const`/`class` (a global
+    /// binding that is not a property of the global object)?
+    fn is_lexical_global(&self, name: &str) -> bool {
+        self.script_decls.iter().any(|(n, lexical)| *lexical && n == name)
     }
 
     pub fn residual_fns(&self) -> std::cell::Ref<'_, Vec<ResidualFn>> {
@@ -3190,6 +3286,7 @@ impl Js {
             handlers: Vec::new(),
             fns: im::OrdMap::new(),
             globals: im::OrdMap::new(),
+            escaped: im::OrdSet::new(),
         };
         let mut start = start;
         // The body runs at runtime, at any point: what the top-level
@@ -3275,6 +3372,7 @@ impl Js {
             handlers: Vec::new(),
             fns: im::OrdMap::new(),
             globals: im::OrdMap::new(),
+            escaped: im::OrdSet::new(),
         };
         self.alloc_fn_objects(&mut start, false);
         let saved_probing = self.probing.replace(false);
@@ -3515,6 +3613,7 @@ impl Js {
             handlers: Vec::new(),
             fns: im::OrdMap::new(),
             globals: im::OrdMap::new(),
+            escaped: im::OrdSet::new(),
         };
         self.alloc_fn_objects(&mut s, true);
         s
@@ -5445,8 +5544,9 @@ impl Client for Js {
                     let name = self.well_known_symbol(&o).unwrap();
                     return self.push(s, Abs::Str(format!("Symbol.{name}")));
                 }
-                // `globalThis.x` for a tracked global `x`.
-                if is_global_object(&o) {
+                // `globalThis.x` for a tracked global `x` (a script's lexical
+                // global is no property).
+                if is_global_object(&o) && !self.is_lexical_global(k) {
                     if let Some((v, _)) = s.globals.get(k) {
                         let v = v.clone();
                         return self.push(s, v);
@@ -5700,7 +5800,9 @@ impl Client for Js {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let o = s.top_mut().ostack.pop().unwrap();
                 // `globalThis.x = v`: a tracked global (in the entry function).
-                if is_global_object(&o) && !self.in_residual_body.get() {
+                // (Not a script's top-level `let`/`const`/`class` name: that
+                // global binding is no property of the global object.)
+                if is_global_object(&o) && !self.in_residual_body.get() && !self.is_lexical_global(k) {
                     s.globals.insert(k.clone(), (v, true));
                     return self.advance(s);
                 }
@@ -6559,6 +6661,11 @@ impl Client for Js {
                     let e = seen.entry(head).or_insert(false);
                     *e = *e || dynamic;
                 }
+                if c.truthy().is_none() {
+                    if let Some(heads) = self.loop_exit_branch_of.get(&pc) {
+                        self.loop_exit_dynamic.borrow_mut().extend(heads.iter().copied());
+                    }
+                }
                 match c.truthy() {
                     Some(falsy) => {
                         // falsy => take the jump (to else / past loop)
@@ -6606,8 +6713,9 @@ impl Client for Js {
                         // array), a marker would just make the arms' states differ
                         // by the un-popped stack and block the natural merge.
                         if let Some((end, mods)) = &self.if_join[pc] {
-                            if !mods.is_empty() {
-                                let j = PendingJoin { start: pc, end: *end, depth: s.frames.len(), mods: mods.clone() };
+                            let globals = &self.if_global_mods[pc];
+                            if !mods.is_empty() || !globals.is_empty() {
+                                let j = PendingJoin { start: pc, end: *end, depth: s.frames.len(), mods: mods.clone(), globals: globals.clone() };
                                 tstate.pending_joins.push(j.clone());
                                 fstate.pending_joins.push(j);
                             }
@@ -6704,7 +6812,7 @@ impl Client for Js {
         // only if the consumer resumes it: runtime control, like a dynamic
         // condition.)
         let yielded = seen.frames.len() == cand.frames.len() && seen.top().yields != cand.top().yields;
-        let fired = seen != cand && (yielded || self.dynamically_controlled(cand) || self.loop_diverges(seen, cand));
+        let fired = seen != cand && (yielded || self.dynamically_controlled(cand) || self.loop_diverges(seen, cand) || self.join_mergeable(seen, cand));
         if fired && std::env::var_os("WHISTLE_DEBUG").is_some() {
             eprintln!(
                 "[WHISTLE] pc={} dyn_ctl={} diverges={} instr={:?}",
@@ -6718,6 +6826,12 @@ impl Client for Js {
     }
 
     fn generalize(&self, seen: &State, from: &State, out: &mut Vec<Op>) -> State {
+        // Two paths that differ only in what runtime code may have done on
+        // one of them (escapes, forgotten functions, globals): the precise
+        // forward join.
+        if self.join_mergeable(seen, from) {
+            return self.join_generalize(seen, from, out);
+        }
         // Only local primitive slots of the top frame are generalized (loop
         // induction variables). Heap divergence is out of scope.
         let mut g = from.clone();
@@ -6942,6 +7056,16 @@ impl Js {
                 || matches!(c, Abs::Ref(_))
             {
                 return false;
+            }
+        }
+        // A guard that is a tracked global with two different static values:
+        // an induction variable, as for a guard slot.
+        let guard_globals = self.loop_guard_globals.get(cf.pc).map(Vec::as_slice).unwrap_or(&[]);
+        for name in guard_globals {
+            if let (Some((a, _)), Some((b, _))) = (seen.globals.get(name), cand.globals.get(name)) {
+                if a != b && !a.is_dynamic() && !b.is_dynamic() && !matches!(a, Abs::Ref(_)) && !matches!(b, Abs::Ref(_)) {
+                    return false;
+                }
             }
         }
         if seen.heap == cand.heap {
@@ -10094,6 +10218,126 @@ impl Js {
         }
     }
 
+    /// Can two states at the same point merge by a forward join (see
+    /// `join_generalize`)? A cheap test first: the same activations (functions
+    /// and pcs), no active `try`, and every local and stack value equal, or a
+    /// modeled object in one where the other has it escaped (the object's
+    /// escape variable). Then the real test: weakening each toward the other
+    /// reaches the same key.
+    fn join_mergeable(&self, a: &State, b: &State) -> bool {
+        if a.frames.len() != b.frames.len() || a.frames.iter().zip(b.frames.iter()).any(|(fa, fb)| fa.func != fb.func || fa.pc != fb.pc) {
+            return false;
+        }
+        // (A path that starts at the join has not yet merged the slots of the
+        // `if` it leaves, which happens at its block's entry: merge them
+        // first, as the path that jumped here did.)
+        let (ja, jb);
+        let (a, b) = if a.pending_joins != b.pending_joins {
+            let joined = |st: &State| {
+                let mut st = st.clone();
+                let pc = st.top().pc;
+                self.consume_pending_joins(&mut st, pc, &mut Vec::new());
+                st
+            };
+            ja = joined(a);
+            jb = joined(b);
+            (&ja, &jb)
+        } else {
+            (a, b)
+        };
+        if a == b || !a.handlers.is_empty() || !b.handlers.is_empty() || a.pending_joins != b.pending_joins {
+            return false;
+        }
+        let compat = |x: &Abs, y: &Abs| {
+            x == y
+                || matches!((x, y), (Abs::Ref(r), Abs::Dyn(RExpr::Var(v))) | (Abs::Dyn(RExpr::Var(v)), Abs::Ref(r)) if *v == Js::escape_var(*r))
+        };
+        for (fa, fb) in a.frames.iter().zip(b.frames.iter()) {
+            if fa.locals.len() != fb.locals.len() || fa.ostack.len() != fb.ostack.len() {
+                return false;
+            }
+            if !fa.locals.iter().zip(fb.locals.iter()).all(|(x, y)| compat(x, y)) || !fa.ostack.iter().zip(fb.ostack.iter()).all(|(x, y)| compat(x, y)) {
+                return false;
+            }
+        }
+        // A global both know must be the same, as a local must: two different
+        // known values are two different states (two iterations of a script's
+        // loop counting in a global), not a path on which runtime code may
+        // have changed it. (The arms of an `if` that assign a global stop
+        // tracking it at their join: see `PendingJoin::globals`.)
+        for (k, (va, _)) in a.globals.iter() {
+            if let Some((vb, _)) = b.globals.get(k) {
+                if !compat(va, vb) {
+                    return false;
+                }
+            }
+        }
+        // (A dry run: the weakening's ops are discarded, and the side tables
+        // it records into are restored.)
+        let saved_materialized = self.materialized_fids.borrow().clone();
+        let saved_shared = self.shared_fn_objects.borrow().clone();
+        let mut scratch = Vec::new();
+        let ga = self.join_generalize(b, a, &mut scratch);
+        let gb = self.join_generalize(a, b, &mut scratch);
+        *self.materialized_fids.borrow_mut() = saved_materialized;
+        *self.shared_fn_objects.borrow_mut() = saved_shared;
+        let (ca, cb) = (canonicalize_state(&ga), canonicalize_state(&gb));
+        if std::env::var_os("JOIN_DEBUG").is_some() && ca != cb {
+            eprintln!("[JOIN-MISS]\n  A={:?}\n  B={:?}", ca, cb);
+        }
+        ca == cb
+    }
+
+    /// Weaken `from` toward `seen` at a forward join (two paths reaching one
+    /// point): what runtime code may have done on `seen`'s path happens on
+    /// `from`'s too, with its residual ops in `out`. Objects `seen` escaped
+    /// escape here (each into its escape variable, as there), top-level
+    /// function objects `seen` forgot are forgotten, and the tracked globals
+    /// are written out and forgotten when the two differ. Locals are left
+    /// alone: states that differ in them do not merge this way.
+    /// A tracked global the two disagree about (one does not track it, or
+    /// tracks another value) is written out and no longer tracked; one both
+    /// track with the same value but only this path has yet to write is
+    /// written out.
+    fn join_generalize(&self, seen: &State, from: &State, out: &mut Vec<Op>) -> State {
+        let mut g = from.clone();
+        let pc = g.top().pc;
+        self.consume_pending_joins(&mut g, pc, out);
+        let addrs: Vec<usize> = seen.escaped.iter().filter(|a| !g.escaped.contains(a) && g.heap.contains_key(a)).copied().collect();
+        for a in addrs {
+            if g.heap.contains_key(&a) && !g.escaped.contains(&a) {
+                self.escape(&mut g, a, &mut std::collections::HashSet::new(), out);
+            }
+        }
+        let known = |st: &State, fid: usize| match st.fns.get(&fid) {
+            Some(Abs::Ref(a)) => matches!(st.heap.get(a), Some(HeapObj::Closure { known: true, .. })),
+            _ => false,
+        };
+        let forgotten: Vec<usize> = g.fns.keys().copied().filter(|&fid| known(&g, fid) && !known(seen, fid)).collect();
+        if !forgotten.is_empty() {
+            self.forget_fns(&mut g, &forgotten, out);
+        }
+        let names: Vec<String> = g.globals.keys().cloned().collect();
+        for name in names {
+            let (v, dirty) = g.globals.get(&name).cloned().unwrap();
+            match seen.globals.get(&name) {
+                Some((sv, sdirty)) if *sv == v => {
+                    if dirty && !sdirty {
+                        self.write_global(&mut g, &name, out);
+                    }
+                }
+                _ => {
+                    if dirty {
+                        self.write_global(&mut g, &name, out);
+                    }
+                    g.globals.remove(&name);
+                }
+            }
+        }
+        g.gc();
+        g
+    }
+
     /// Write every dirty tracked global out at runtime (in assignment order of
     /// names), keeping them known (`forget` false: the end of the program) or
     /// forgetting all of them (`forget` true: runtime code runs next and may
@@ -10104,17 +10348,27 @@ impl Js {
         }
         let names: Vec<String> = s.globals.iter().filter(|(_, (_, d))| *d).map(|(k, _)| k.clone()).collect();
         for name in names {
-            let v = s.globals.get(&name).unwrap().0.clone();
-            let mut escaped = std::collections::HashSet::new();
-            let expr = self.operand_rexpr(s, &v, &mut escaped, out);
-            let nm = name.clone();
-            self.freeze_readers(s, 0, out, &|e| matches!(e, RExpr::Global(n) if *n == nm));
-            out.push(Op::AssignGlobal { name: name.clone(), expr: expr.clone() });
-            s.globals.insert(name, (Abs::Dyn(expr), false));
+            self.write_global(s, &name, out);
         }
         if forget {
             s.globals = im::OrdMap::new();
         }
+    }
+
+    /// Write the tracked global `name`'s value out at runtime (it stays
+    /// tracked, as written: a primitive keeps its static value, an object is
+    /// its runtime variable from now on).
+    fn write_global(&self, s: &mut State, name: &str, out: &mut Vec<Op>) {
+        let v = s.globals.get(name).unwrap().0.clone();
+        let mut escaped = std::collections::HashSet::new();
+        let expr = self.operand_rexpr(s, &v, &mut escaped, out);
+        self.freeze_readers(s, 0, out, &|e| matches!(e, RExpr::Global(n) if n == name));
+        out.push(Op::AssignGlobal { name: name.to_string(), expr: expr.clone() });
+        let kept = match v {
+            Abs::Ref(_) | Abs::Dyn(_) => Abs::Dyn(expr),
+            prim => prim,
+        };
+        s.globals.insert(name.to_string(), (kept, false));
     }
 
     /// The top-level functions runtime code may have changed once an opaque
@@ -11212,7 +11466,7 @@ impl Js {
         out: &mut Vec<Op>,
     ) -> RExpr {
         self.forbid_residual_in_try(s, "an object escaping into unmodeled code");
-        if escaped.contains(&addr) {
+        if escaped.contains(&addr) || s.escaped.contains(&addr) {
             return RExpr::Var(Js::escape_var(addr));
         }
         if std::env::var_os("ESCAPE_DEBUG").is_some() {
@@ -11279,6 +11533,7 @@ impl Js {
                 (*addr, h)
             })
             .collect();
+        s.escaped.extend(reach.iter().copied());
         escaped.extend(reach);
         root
     }
@@ -11663,6 +11918,10 @@ impl Js {
         if !self.loop_head[s.top().pc] {
             return false;
         }
+        // (A constant-test loop one of whose exits has been dynamic.)
+        if self.loop_exit_dynamic.borrow().contains(&s.top().pc) {
+            return true;
+        }
         // Dry-run the loop condition under the current locals/heap.
         let mut probe = s.clone();
         for _ in 0..512 {
@@ -11717,7 +11976,14 @@ impl Js {
                     };
                     probe.top_mut().ostack.push(t);
                 }
-                Instr::PushGlobal(g) => probe.top_mut().ostack.push(Abs::Dyn(RExpr::Global(g.clone()))),
+                // (A tracked global reads its known value, as the real step does.)
+                Instr::PushGlobal(g) => {
+                    let v = match probe.globals.get(g) {
+                        Some((v, _)) => v.clone(),
+                        None => Abs::Dyn(RExpr::Global(g.clone())),
+                    };
+                    probe.top_mut().ostack.push(v);
+                }
                 // Pure pass-through operators fold on static operands (`!done`,
                 // `a == null`); anything else needs the real step.
                 Instr::OpaqueOp { op, arity } if op != "in" && op != "instanceof" => {
@@ -11768,7 +12034,15 @@ impl Js {
     /// clears, so the loop's states never memo-tie and it unrolls forever.
     fn consume_pending_joins(&self, ns: &mut State, target: usize, out: &mut Vec<Op>) {
         while ns.pending_joins.last().map(|j| j.end) == Some(target) {
-            let m = ns.pending_joins.pop().unwrap().mods;
+            let PendingJoin { mods: m, globals, .. } = ns.pending_joins.pop().unwrap();
+            for name in &globals {
+                if let Some((_, dirty)) = ns.globals.get(name).cloned() {
+                    if dirty {
+                        self.write_global(ns, name, out);
+                    }
+                    ns.globals.remove(name);
+                }
+            }
             // Keep a STATIC-valued dispatch slot (a program counter assigned a
             // static value in the branch arms) SPLIT rather than merging it to one
             // dynamic variable: merging it would make `a[slot]` unfoldable, so the
@@ -12233,6 +12507,7 @@ impl Js {
             handlers: Vec::new(),
             fns: s.fns.clone(),
             globals: s.globals.clone(),
+            escaped: s.escaped.clone(),
         }
     }
 
@@ -13064,6 +13339,7 @@ fn canonicalize_state(s: &State) -> State {
         handlers: s.handlers.clone(),
         fns: s.fns.iter().map(|(f, v)| (*f, remap(v))).collect(),
         globals: s.globals.iter().map(|(k, (v, d))| (k.clone(), (remap(v), *d))).collect(),
+        escaped: im::OrdSet::new(),
     }
 }
 
@@ -13367,6 +13643,8 @@ mod tests {
             slot_names: vec!["node", "env"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13427,6 +13705,8 @@ mod tests {
             slot_names: vec!["input"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13468,6 +13748,8 @@ mod tests {
             slot_names: vec!["node", "env"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13534,6 +13816,8 @@ mod tests {
             slot_names: vec!["input"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13582,6 +13866,8 @@ mod tests {
             slot_names: vec!["x", "r"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13628,6 +13914,8 @@ mod tests {
             slot_names: vec!["a"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13671,6 +13959,8 @@ mod tests {
             slot_names: vec!["x"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13685,6 +13975,8 @@ mod tests {
             slot_names: vec!["xs", "f", "result", "i"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13710,6 +14002,8 @@ mod tests {
             slot_names: vec!["a"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13754,6 +14048,8 @@ mod tests {
             slot_names: vec!["n", "r", "i"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13805,6 +14101,8 @@ mod tests {
             slot_names: vec!["x"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13819,6 +14117,8 @@ mod tests {
             slot_names: vec!["xs", "pred", "result", "i"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13849,6 +14149,8 @@ mod tests {
             slot_names: vec!["a"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13989,6 +14291,8 @@ mod tests {
             slot_names: vec!["node", "tape", "ptr", "out", "input", "inptr", "i", "r"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14066,6 +14370,8 @@ mod tests {
             slot_names: vec!["input", "tape", "out", "input_arr", "r"],
             arguments_slot: None,
             mapped_arguments: false,
+            script_globals: vec![],
+            script_entry: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,

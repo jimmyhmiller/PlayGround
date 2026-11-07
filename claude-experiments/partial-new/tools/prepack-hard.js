@@ -10,22 +10,21 @@
 // A test is a script defining `inspect()`; unknown values are written
 // `__abstract(type, "src")` (usually as `global.__abstract ? __abstract(...) : v`),
 // and `__optimize(fn)` marks functions to specialize. partial-new specializes
-// a `main(input)`, so each test becomes
+// a script with an entry function, so each test becomes
 //
-//   function main(input) {
-//     var __pe_srcs = [<each distinct abstract source>];
-//     function __abstract(type, src) { return input[__pe_srcs.indexOf(src)]; }
-//     <the script>
-//   }
+//   <the script>
+//   function __pe_entry() {}
 //
-// with `global.__abstract ? X : fallback` reduced to `X`, so every abstract
-// value is a dynamic input. The residual's main runs with the concrete values
-// the test itself names (each `__abstract`'s source string, evaluated in the
-// residual's context); then, as in Prepack's protocol, the test calls the
+// with `global.__abstract ? X : fallback` reduced to `X` written as
+// `__pe_abstract(type, "src")`: a runtime global whose value is the source
+// evaluated in the global scope (once per source), so every abstract value is
+// unknown to the specializer. The residual script runs; then, as in Prepack's
+// protocol, the test calls the
 // residual's `inspect()` (twice), which must equal the plain script's calls.
 // `inspect` is not run at specialization time: it is a function the residual
 // defines.
-// `__optimize` is a no-op here: partial-new specializes everything.
+// `global.__optimize` is unset (as when the plain script runs): partial-new
+// specializes everything.
 //
 // Status per test (as in prepack's hard-scoreboard): PASS (correct, markers
 // and size ratio hold), CRASH (the specializer failed or panicked, or the
@@ -78,7 +77,8 @@ function markers(src) {
   return m;
 }
 
-// `global.__abstract ? __abstract(...) : fallback` -> `__abstract(...)`.
+// `global.__abstract ? __abstract(...) : fallback` -> `__pe_abstract(...)`
+// (a runtime global the harness defines: `global.__abstract` stays unset).
 function reduceAbstracts(src) {
   let out = '';
   let i = 0;
@@ -100,7 +100,7 @@ function reduceAbstracts(src) {
       else if (c === ')') depth--;
       j++;
     }
-    const call = '__abstract(' + src.slice(m.index + m[0].length, j);
+    const call = '__pe_abstract(' + src.slice(m.index + m[0].length, j);
     // Skip `: fallback` up to the end of the conditional expression.
     let k = j;
     while (/\s/.test(src[k])) k++;
@@ -137,17 +137,29 @@ function abstractSources(reduced, runtime) {
   const srcs = [];
   const ctx = vm.createContext({ console: { log() {}, error() {}, warn() {} }, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask });
   ctx.global = ctx;
-  ctx.__abstract = (t, s) => {
+  ctx.__pe_abstract = abstractValues(ctx, (s) => {
     if (!srcs.includes(s)) srcs.push(s);
-    return evalSource(s, ctx);
-  };
-  ctx.__optimize = () => {};
+  });
   try {
     vm.runInContext(runtime.join('\n') + '\n' + reduced + '\n;inspect();', ctx, { timeout: 5000 });
   } catch (e) {
     return { error: String((e && e.message) || e) };
   }
   return { srcs };
+}
+
+// `__pe_abstract(type, src)` in `ctx`: an abstract value is its source
+// evaluated (in the global scope, when first asked for), one value per
+// source.
+function abstractValues(ctx, onNew) {
+  const values = new Map();
+  return (type, src) => {
+    if (!values.has(src)) {
+      if (onNew) onNew(src);
+      values.set(src, evalSource(src, ctx));
+    }
+    return values.get(src);
+  };
 }
 
 // An abstract value's source string evaluated in `ctx`. A source naming a
@@ -226,33 +238,18 @@ async function runPlain(src, runtime) {
   return { first, second };
 }
 
-// The residual's main runs the script's init with the inputs; then the test
+// The residual's entry (named __pe_entry, after the script's) runs the script with the inputs; then the test
 // calls the residual's `inspect()`.
 async function runResidual(residual, srcs, runtime) {
   const { ctx, st } = makeContext();
+  ctx.__pe_abstract = abstractValues(ctx);
   try {
-    vm.runInContext(runtime.join('\n') + '\n' + residual + '\n;globalThis.__main = main;', ctx, { timeout: 5000 });
+    vm.runInContext(runtime.join('\n') + '\n' + residual + '\n;globalThis.__main = __pe_entry;', ctx, { timeout: 5000 });
   } catch (e) {
     return { loaderr: String((e && e.message) || e) };
   }
   try {
-    // Each abstract value is its source evaluated when the residual first
-    // reads it (a source may name a global the script sets as it runs).
-    ctx.__inputs = [];
-    srcs.forEach((src, i) => {
-      let done = false;
-      let value;
-      Object.defineProperty(ctx.__inputs, i, {
-        get() {
-          if (!done) {
-            value = evalSource(src, ctx);
-            done = true;
-          }
-          return value;
-        },
-      });
-    });
-    vm.runInContext('__main(__inputs)', ctx, { timeout: 5000 });
+    vm.runInContext('__main()', ctx, { timeout: 5000 });
     drainMicrotasks();
   } catch (e) {
     return { first: { value: '' + e, threw: true } };
@@ -303,10 +300,9 @@ for (const file of files) {
     results.push({ test: rel, status: 'SKIP', detail: 'reduced script fails in Node: ' + rec.error });
     continue;
   }
-  const wrapped =
-    'function __pe_entry(__pe_input) {\n  var __pe_srcs = ' + JSON.stringify(rec.srcs) + ';\n  function __abstract(type, src) { return __pe_input[__pe_srcs.indexOf(src)]; }\n  function __optimize(f) { return f; }\n' +
-    reduced +
-    '\n}\n';
+  // The test runs as a script (its top-level declarations are globals),
+  // then an empty entry.
+  const wrapped = reduced + '\nfunction __pe_entry() {}\n';
   const wfile = path.join(tmp, rel.replace(/[\/]/g, '__'));
   fs.writeFileSync(wfile, wrapped);
   const r = spawnSync(bin, ['--js', '--entry', '__pe_entry', wfile], { encoding: 'utf8', timeout: 60000 });

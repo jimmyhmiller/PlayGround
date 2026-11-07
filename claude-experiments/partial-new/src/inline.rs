@@ -79,7 +79,7 @@ fn visit(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
 /// The direct subexpressions of `e`, in evaluation order.
 fn children(e: &RExpr) -> Vec<&RExpr> {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {
             vec![]
         }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![a, b],
@@ -237,7 +237,7 @@ fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
         return;
     }
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             substitute(a, t, value);
             substitute(b, t, value);
@@ -467,7 +467,7 @@ fn rewrite(e: &mut RExpr, num: &HashSet<usize>) {
 
 fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
@@ -542,7 +542,9 @@ pub fn drop_dead_defs(
             x => crate::js::makes_object(x),
         };
         let effect = |e: &RExpr| has_effect(e, &|c| pure_call(c, &num, &defs1)) || crate::js::coerces_object(e, &is_object);
-        if !drop_dead_in(prog, keep, &uses, &effect) {
+        let a = drop_dead_in(prog, keep, &uses, &effect);
+        let b = drop_dead_stores(prog, keep, &effect);
+        if !a && !b {
             break;
         }
     }
@@ -566,6 +568,79 @@ fn has_effect(e: &RExpr, pure_call: &dyn Fn(&RExpr) -> bool) -> bool {
         RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| has_effect(x, pure_call)),
         other => crate::js::may_throw(other),
     }
+}
+
+/// Drop each definition whose variable is not live after it (no path from
+/// it reads the variable before redefining it): a variable read on one path
+/// out of a join need not be written on another. Keeps the value's effect.
+/// (Not done in a program with a residual `try`.)
+fn drop_dead_stores(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, effect: &dyn Fn(&RExpr) -> bool) -> bool {
+    use crate::coalesce::{op_uses_def, succs, term_uses};
+    let mut info: Vec<Vec<(Vec<usize>, Option<usize>)>> = Vec::with_capacity(prog.blocks.len());
+    for b in &prog.blocks {
+        let mut v = Vec::with_capacity(b.ops.len());
+        for op in &b.ops {
+            match op_uses_def(op) {
+                Some(x) => v.push(x),
+                None => return false,
+            }
+        }
+        info.push(v);
+    }
+    let nb = prog.blocks.len();
+    let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); nb];
+    let live_out = |bi: usize, live_in: &Vec<HashSet<usize>>, prog: &Program<Op, Cond>| {
+        let mut live: HashSet<usize> = HashSet::new();
+        for s in succs(&prog.blocks[bi].term) {
+            live.extend(live_in[s].iter().copied());
+        }
+        live.extend(term_uses(&prog.blocks[bi].term));
+        live
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..nb).rev() {
+            let mut live = live_out(bi, &live_in, prog);
+            for (uses, def) in info[bi].iter().rev() {
+                if let Some(d) = def {
+                    live.remove(d);
+                }
+                live.extend(uses.iter().copied());
+            }
+            if live.len() != live_in[bi].len() || !live.is_subset(&live_in[bi]) {
+                live_in[bi].extend(live);
+                changed = true;
+            }
+        }
+    }
+    let mut dropped = false;
+    for bi in 0..nb {
+        let mut live = live_out(bi, &live_in, prog);
+        let ops = std::mem::take(&mut prog.blocks[bi].ops);
+        let mut kept: Vec<Op> = Vec::with_capacity(ops.len());
+        for (op, (uses, def)) in ops.into_iter().zip(info[bi].iter()).rev() {
+            if let Some(d) = def {
+                if !keep.contains(d) && !live.contains(d) {
+                    dropped = true;
+                    let value = op_value(&op).expect("a definition has a value");
+                    if effect(&value) {
+                        let mut vs = Vec::new();
+                        crate::coalesce::rexpr_vars(&value, &mut vs);
+                        live.extend(vs);
+                        kept.push(Op::Effect(value));
+                    }
+                    continue;
+                }
+                live.remove(d);
+            }
+            live.extend(uses.iter().copied());
+            kept.push(op);
+        }
+        kept.reverse();
+        prog.blocks[bi].ops = kept;
+    }
+    dropped
 }
 
 fn drop_dead_in(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, uses: &HashMap<usize, usize>, effect: &dyn Fn(&RExpr) -> bool) -> bool {

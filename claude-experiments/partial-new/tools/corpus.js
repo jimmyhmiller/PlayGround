@@ -10,6 +10,9 @@
 //   // async: true                 main's result is awaited (microtasks run) before comparing
 //   // after: <expression>         evaluated after main in the same context (runs escaped functions at runtime)
 //   // forbid: <regex>             the residual must not match (a folding claim)
+//   // forbid-main: <regex>        the residual's `main` must not match (a folding
+//                                  claim about main alone: a script's top-level
+//                                  declarations stay in the residual as globals)
 //   // max-lines: <n>              the residual must have at most n lines
 //
 // Every file gets one verdict:
@@ -164,9 +167,16 @@ for (const f of files) {
   if (verdict === 'PASS') {
     const forbid = header(src, 'forbid');
     const maxLines = header(src, 'max-lines');
+    const forbidMain = header(src, 'forbid-main');
+    // (Codegen emits the residual's `main` last.)
+    const mainAt = residual.lastIndexOf('\nfunction main(');
+    const mainText = mainAt < 0 ? residual : residual.slice(mainAt);
     if (forbid && new RegExp(forbid).test(residual)) {
       verdict = 'BLOAT';
       detail = 'residual matches forbidden /' + forbid + '/: ' + residual.match(new RegExp(forbid))[0];
+    } else if (forbidMain && new RegExp(forbidMain).test(mainText)) {
+      verdict = 'BLOAT';
+      detail = 'residual main matches forbidden /' + forbidMain + '/: ' + mainText.match(new RegExp(forbidMain))[0];
     } else if (maxLines && lines > Number(maxLines)) {
       verdict = 'BLOAT';
       detail = `residual has ${lines} lines (max ${maxLines})`;

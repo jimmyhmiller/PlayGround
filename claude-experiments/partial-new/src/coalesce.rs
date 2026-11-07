@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use crate::js::{Cond, Op, RExpr};
 use crate::residual::{Program, Terminator};
 
-fn rexpr_vars(e: &RExpr, out: &mut Vec<usize>) {
+pub(crate) fn rexpr_vars(e: &RExpr, out: &mut Vec<usize>) {
     match e {
         RExpr::Var(v) => out.push(*v),
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
@@ -47,13 +47,13 @@ fn rexpr_vars(e: &RExpr, out: &mut Vec<usize>) {
         | RExpr::Null
         | RExpr::This
         | RExpr::Global(_)
-        | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
+        | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
     }
 }
 
 /// The variables an op reads, and the one it assigns (if any). `None` for a
 /// residual `try`, which this pass does not handle.
-fn op_uses_def(op: &Op) -> Option<(Vec<usize>, Option<usize>)> {
+pub(crate) fn op_uses_def(op: &Op) -> Option<(Vec<usize>, Option<usize>)> {
     let mut uses = Vec::new();
     let def = match op {
         Op::Assign { var, expr } => {
@@ -106,7 +106,7 @@ fn op_uses_def(op: &Op) -> Option<(Vec<usize>, Option<usize>)> {
     Some((uses, def))
 }
 
-fn term_uses(t: &Terminator<Cond>) -> Vec<usize> {
+pub(crate) fn term_uses(t: &Terminator<Cond>) -> Vec<usize> {
     let mut uses = Vec::new();
     if let Terminator::Cond { cond: Cond::Falsy(e), .. } = t {
         rexpr_vars(e, &mut uses);
@@ -114,7 +114,7 @@ fn term_uses(t: &Terminator<Cond>) -> Vec<usize> {
     uses
 }
 
-fn succs(t: &Terminator<Cond>) -> Vec<usize> {
+pub(crate) fn succs(t: &Terminator<Cond>) -> Vec<usize> {
     match t {
         Terminator::Br(b) => vec![b.0],
         Terminator::Cond { t, f, .. } => vec![t.0, f.0],
@@ -174,7 +174,7 @@ fn rename_rexpr(e: &mut RExpr, m: &HashMap<usize, usize>) {
         RExpr::Yield(e) | RExpr::Await(e) | RExpr::Delete(e) => rename_rexpr(e, m),
         RExpr::ArrayLit(xs) => xs.iter_mut().for_each(|x| rename_rexpr(x, m)),
         RExpr::ObjectLit(fs) => fs.iter_mut().for_each(|(_, x)| rename_rexpr(x, m)),
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
     }
 }
 

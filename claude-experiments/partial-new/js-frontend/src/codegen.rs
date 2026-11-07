@@ -76,6 +76,8 @@ pub fn program_to_js(
         program_fn_refs(body, &mut refs);
         made_in_strict.extend(refs);
     }
+    // (Inline functions rendered from their source.)
+    let mut inline_from_source: HashSet<usize> = HashSet::new();
     let candidates: HashSet<usize> = fns
         .iter()
         .enumerate()
@@ -94,9 +96,32 @@ pub fn program_to_js(
             if !ready || deps.contains(&rfid) {
                 continue;
             }
-            if let Some(text) = inline_fn_expr(&fns[rfid], short_names) {
-                let globals = program_globals(&fns[rfid].body);
-                INLINE.with(|m| m.borrow_mut().insert(rfid, (text, globals)));
+            let spec = inline_fn_expr(&fns[rfid], short_names).map(|t| (t, program_globals(&fns[rfid].body)));
+            // (Or its source, when that is smaller.)
+            let src = fns[rfid]
+                .fid
+                .and_then(|f| sources.get(f))
+                .and_then(|o| o.as_ref())
+                .filter(|_| std::env::var_os("PE_NO_SOURCE_MODE").is_none())
+                .and_then(|src| crate::source_mode::expr(&fns[rfid].js_name, src).map(|t| (t, src.globals.iter().cloned().collect())));
+            let pick = match (spec, src) {
+                (Some(a), Some(b)) => {
+                    if js_size(&b.0) < js_size(&a.0) {
+                        inline_from_source.insert(rfid);
+                        Some(b)
+                    } else {
+                        Some(a)
+                    }
+                }
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => {
+                    inline_from_source.insert(rfid);
+                    Some(b)
+                }
+                (None, None) => None,
+            };
+            if let Some(entry) = pick {
+                INLINE.with(|m| m.borrow_mut().insert(rfid, entry));
                 progress = true;
             }
         }
@@ -124,8 +149,13 @@ pub fn program_to_js(
         if rf.fresh_values && rf.ncaptured == 0 {
             let nestable = matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator);
             if INLINE.with(|m| m.borrow().contains_key(&rfid)) {
-                // (Rendered where it is made; its body's references count.)
-                specialized_factory.insert(rfid);
+                // (Rendered where it is made; its body's references count,
+                // unless that is its source.)
+                if inline_from_source.contains(&rfid) {
+                    from_source_used.insert(rfid);
+                } else {
+                    specialized_factory.insert(rfid);
+                }
                 if !flat_refs.contains(&rfid) {
                     continue;
                 }
@@ -250,8 +280,21 @@ pub fn program_to_js(
         }
     }
     s = kept;
-    let main_head = if vm.main_is_async() { "async function main" } else { "function main" };
-    let _ = write!(s, "{}", render_function(main_head, &[input_var], usize::MAX, main_prog, short_names, vm.main_is_strict()));
+    let main_head = format!("{}function {}", if vm.main_is_async() { "async " } else { "" }, vm.entry_name());
+    let _ = write!(s, "{}", render_function(&main_head, &[input_var], usize::MAX, main_prog, short_names, vm.main_is_strict()));
+    // A script's top-level declarations, declared by the residual script.
+    let vars: Vec<&str> = vm.script_decls().iter().filter(|(_, lex)| !lex).map(|(n, _)| n.as_str()).collect();
+    let lets: Vec<&str> = vm.script_decls().iter().filter(|(_, lex)| *lex).map(|(n, _)| n.as_str()).collect();
+    let mut decl = String::new();
+    if !vars.is_empty() {
+        let _ = writeln!(decl, "var {};", vars.join(", "));
+    }
+    if !lets.is_empty() {
+        let _ = writeln!(decl, "let {};", lets.join(", "));
+    }
+    if !decl.is_empty() {
+        s = format!("{decl}\n{s}");
+    }
     // Runtime helpers the residual uses (see `runtime.js`), each once.
     let mut used = String::new();
     for (name, text) in runtime_helpers() {
