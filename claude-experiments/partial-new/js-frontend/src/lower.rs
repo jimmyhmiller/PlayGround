@@ -122,8 +122,26 @@ fn reject_unsupported(module: &ast::Module) -> R<()> {
     struct Finder(Option<&'static str>);
     impl Visit for Finder {
         fn visit_function(&mut self, f: &ast::Function) {
+            // An async generator runs as a residual `async function*`; its
+            // `yield*` delegates to an async iterator (the lowering of
+            // `yield*` follows the sync protocol).
             if f.is_async && f.is_generator {
-                self.0 = Some("async generator functions are not supported yet");
+                struct Delegates(bool);
+                impl Visit for Delegates {
+                    fn visit_function(&mut self, _: &ast::Function) {}
+                    fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+                    fn visit_yield_expr(&mut self, y: &ast::YieldExpr) {
+                        self.0 |= y.delegate;
+                        y.visit_children_with(self);
+                    }
+                }
+                let mut d = Delegates(false);
+                if let Some(b) = &f.body {
+                    b.visit_children_with(&mut d);
+                }
+                if d.0 {
+                    self.0 = Some("`yield*` in an async generator is not supported yet");
+                }
             }
             f.visit_children_with(self);
         }
@@ -290,7 +308,7 @@ struct FnCtx {
     /// One entry per enclosing loop or switch (innermost last): the slot of
     /// a `for..of` loop's iterator, closed when `break` or `return` leaves
     /// the loop early.
-    iter_stack: Vec<Option<usize>>,
+    iter_stack: Vec<Option<(usize, bool)>>,
     /// Enclosing labels: name, the index its statement's break target has
     /// in the break stack, and for a loop its index among the loops.
     labels: Vec<(String, usize, Option<usize>)>,
@@ -436,7 +454,9 @@ impl FnCtx {
         slot
     }
     /// Enter / leave a loop or switch (a `break` target).
-    fn enter_breakable(&mut self, is_loop: bool, iter: Option<usize>) {
+    /// `iter`: a `for..of` loop's iterator (and whether it is async), closed
+    /// when control leaves the loop early.
+    fn enter_breakable(&mut self, is_loop: bool, iter: Option<(usize, bool)>) {
         self.break_depth += 1;
         if is_loop {
             self.loop_depth += 1;
@@ -1081,21 +1101,26 @@ impl Compiler {
     /// `head` to the next value (a fresh binding per iteration for
     /// `let`/`const`); `break`/`return` close the iterator.
     fn lower_for_of(&mut self, f: &ast::ForOfStmt, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
-        if f.is_await {
-            return Err("`for await` is not supported".into());
-        }
         let iterable = self.lower_expr(&f.right, ctx)?;
         let it = ctx.fresh_slot();
-        out.push(Stmt::Let(it, Expr::GetIter(Box::new(iterable))));
         let r = ctx.fresh_slot();
+        let next = Expr::Call(Box::new(Expr::Get(Box::new(Expr::Var(it)), "next".to_string())), vec![]);
+        let mut body = Vec::new();
+        if f.is_await {
+            // `for await`: the async iterator (see `runtime.js`), each
+            // `next()` awaited and checked to be an object.
+            out.push(Stmt::Let(it, Expr::CallPlain(Box::new(Expr::Global(ASYNC_ITER.into())), vec![iterable])));
+            body.push(Stmt::Let(r, Expr::Await(Box::new(next))));
+            body.push(type_error_unless_object(r, "Iterator result ", " is not an object"));
+        } else {
+            out.push(Stmt::Let(it, Expr::GetIter(Box::new(iterable))));
+            body.push(Stmt::Let(r, next));
+        }
+        body.push(Stmt::If(Expr::Get(Box::new(Expr::Var(r)), "done".into()), vec![Stmt::Break], vec![]));
         ctx.push();
-        let mut body = vec![
-            Stmt::Let(r, Expr::Call(Box::new(Expr::Get(Box::new(Expr::Var(it)), "next".to_string())), vec![])),
-            Stmt::If(Expr::Get(Box::new(Expr::Var(r)), "done".into()), vec![Stmt::Break], vec![]),
-        ];
         let value = Expr::Get(Box::new(Expr::Var(r)), "value".into());
         self.bind_for_head(&f.left, value, ctx, &mut body)?;
-        ctx.enter_breakable(true, Some(it));
+        ctx.enter_breakable(true, Some((it, f.is_await)));
         body.extend(self.lower_body(&f.body, ctx)?);
         ctx.leave_breakable(true);
         ctx.pop();
@@ -1317,21 +1342,22 @@ impl Compiler {
         if let Some(region) = ctx.finally_stack.last() {
             let (kind, val, block_index, iter_depth) = (region.kind, region.val, region.block_index, region.iter_depth);
             out.push(Stmt::Set(val, e));
-            for it in ctx.iter_stack[iter_depth..].iter().rev().flatten() {
-                out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
+            let iters: Vec<(usize, bool)> = ctx.iter_stack[iter_depth..].iter().rev().flatten().copied().collect();
+            for (it, asy) in iters {
+                out.extend(close_iter(it, asy, ctx));
             }
             out.push(Stmt::Set(kind, Expr::Num(JsNum::int(1))));
             out.push(Stmt::BreakOuter(ctx.break_depth - 1 - block_index));
             return;
         }
-        let iters: Vec<usize> = ctx.iter_stack.iter().rev().flatten().copied().collect();
+        let iters: Vec<(usize, bool)> = ctx.iter_stack.iter().rev().flatten().copied().collect();
         if iters.is_empty() {
             out.push(Stmt::Return(e));
         } else {
             let t = ctx.fresh_slot();
             out.push(Stmt::Let(t, e));
-            for it in iters {
-                out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(it)))));
+            for (it, asy) in iters {
+                out.extend(close_iter(it, asy, ctx));
             }
             out.push(Stmt::Return(Expr::Var(t)));
         }
@@ -2175,8 +2201,9 @@ impl Compiler {
                 region.deferred.push(s.clone());
                 let code = 2 + region.deferred.len();
                 let (kind, block_index, iter_depth) = (region.kind, region.block_index, region.iter_depth);
-                for it in ctx.iter_stack[iter_depth..].iter().rev().flatten() {
-                    out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
+                let iters: Vec<(usize, bool)> = ctx.iter_stack[iter_depth..].iter().rev().flatten().copied().collect();
+                for (it, asy) in iters {
+                    out.extend(close_iter(it, asy, ctx));
                 }
                 out.push(Stmt::Set(kind, Expr::Num(JsNum::int(code as i64))));
                 out.push(Stmt::BreakOuter(ctx.break_depth - 1 - block_index));
@@ -2185,8 +2212,9 @@ impl Compiler {
                 let name = l.sym.to_string();
                 let &(_, target, _) = ctx.labels.iter().rev().find(|(n, _, _)| *n == name).ok_or(format!("undefined label `{name}`"))?;
                 // Close the iterators of the `for..of` loops left (the target too).
-                for it in ctx.iter_stack[target..].iter().rev().flatten() {
-                    out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
+                let iters: Vec<(usize, bool)> = ctx.iter_stack[target..].iter().rev().flatten().copied().collect();
+                for (it, asy) in iters {
+                    out.extend(close_iter(it, asy, ctx));
                 }
                 out.push(Stmt::BreakOuter(ctx.break_depth - 1 - target));
             }
@@ -2195,8 +2223,9 @@ impl Compiler {
                 let &(_, target, loop_index) =
                     ctx.labels.iter().rev().find(|(n, _, _)| *n == name).ok_or(format!("undefined label `{name}`"))?;
                 let loop_index = loop_index.ok_or(format!("`continue {name}`: the label is not on a loop"))?;
-                for it in ctx.iter_stack[target + 1..].iter().rev().flatten() {
-                    out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
+                let iters: Vec<(usize, bool)> = ctx.iter_stack[target + 1..].iter().rev().flatten().copied().collect();
+                for (it, asy) in iters {
+                    out.extend(close_iter(it, asy, ctx));
                 }
                 out.push(Stmt::ContinueOuter(ctx.loop_depth - 1 - loop_index));
             }
@@ -2230,8 +2259,8 @@ impl Compiler {
                     return Err("`break` outside of a switch or loop".into());
                 }
                 // Leaving a `for..of` early closes its iterator.
-                if let Some(Some(it)) = ctx.iter_stack.last() {
-                    out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
+                if let Some(Some((it, asy))) = ctx.iter_stack.last().copied() {
+                    out.extend(close_iter(it, asy, ctx));
                 }
                 out.push(Stmt::Break);
             }
@@ -3695,6 +3724,60 @@ enum FieldKey<'a> {
 enum StaticElem<'a> {
     Field(FieldInit<'a>),
     Block(&'a [ast::Stmt]),
+}
+
+/// The runtime helper getting an async iterator (`runtime.js`).
+const ASYNC_ITER: &str = "__pe_asyncIter";
+
+/// `is the value in slot `v` an object (or a function)?`
+fn is_object_expr(v: usize) -> Expr {
+    let typeof_is = |t: &str| Expr::Bin(Bop::Eq, Box::new(Expr::Opaque("typeof".into(), vec![Expr::Var(v)])), Box::new(Expr::Str(t.into())));
+    Expr::Opaque(
+        "||".into(),
+        vec![
+            Expr::Opaque("&&".into(), vec![typeof_is("object"), Expr::Bin(Bop::Ne, Box::new(Expr::Var(v)), Box::new(Expr::Null))]),
+            typeof_is("function"),
+        ],
+    )
+}
+
+/// `if (<v is not an object>) throw new TypeError(pre + String(v) + post)`.
+fn type_error_unless_object(v: usize, pre: &str, post: &str) -> Stmt {
+    let msg = Expr::Bin(
+        Bop::Add,
+        Box::new(Expr::Bin(
+            Bop::Add,
+            Box::new(Expr::Str(pre.into())),
+            Box::new(Expr::Call(Box::new(Expr::Global("String".into())), vec![Expr::Var(v)])),
+        )),
+        Box::new(Expr::Str(post.into())),
+    );
+    Stmt::If(
+        Expr::Opaque("!".into(), vec![is_object_expr(v)]),
+        vec![Stmt::Throw(Expr::New(Box::new(Expr::Global("TypeError".into())), vec![msg]))],
+        vec![],
+    )
+}
+
+/// Close the iterator in slot `it` as control leaves its loop early
+/// (IteratorClose; AsyncIteratorClose for an async one: its `return()`, when
+/// it has one, awaited, the result checked to be an object).
+fn close_iter(it: usize, is_async: bool, ctx: &mut FnCtx) -> Vec<Stmt> {
+    if !is_async {
+        return vec![Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(it))))];
+    }
+    let (m, r) = (ctx.fresh_slot(), ctx.fresh_slot());
+    vec![
+        Stmt::Let(m, Expr::Get(Box::new(Expr::Var(it)), "return".into())),
+        Stmt::If(
+            Expr::Opaque("!=".into(), vec![Expr::Var(m), Expr::Null]),
+            vec![
+                Stmt::Let(r, Expr::Await(Box::new(Expr::Call(Box::new(Expr::Get(Box::new(Expr::Var(m)), "call".into())), vec![Expr::Var(it)])))),
+                type_error_unless_object(r, "Iterator result ", " is not an object"),
+            ],
+            vec![],
+        ),
+    ]
 }
 
 /// Expression statements of field initializer values (for name analysis).

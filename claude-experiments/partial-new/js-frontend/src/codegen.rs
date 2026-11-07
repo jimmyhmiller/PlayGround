@@ -185,24 +185,34 @@ pub fn program_to_js(
     s = kept;
     let main_head = if vm.main_is_async() { "async function main" } else { "function main" };
     let _ = write!(s, "{}", render_function(main_head, &[input_var], usize::MAX, main_prog, short_names, vm.main_is_strict()));
-    // Runtime helpers the residual uses.
-    if s.contains(&format!("{}(", partial::js::STRICT_ARGUMENTS_HELPER)) {
-        s = format!("function {}() {{\n  \"use strict\";\n  return arguments;\n}}\n\n{s}", partial::js::STRICT_ARGUMENTS_HELPER);
-    }
-    if s.contains(&format!("{}(", partial::js::SLOPPY_ARGUMENTS_HELPER)) {
-        s = format!("function {}() {{\n  return arguments;\n}}\n\n{s}", partial::js::SLOPPY_ARGUMENTS_HELPER);
-    }
-    for (op, sign) in [("inc", "++"), ("dec", "--")] {
-        if s.contains(&format!("__pe_{op}(")) {
-            s = format!("function __pe_{op}(v) {{\n  return {sign}v;\n}}\n\n{s}");
+    // Runtime helpers the residual uses (see `runtime.js`), each once.
+    let mut used = String::new();
+    for (name, text) in runtime_helpers() {
+        if s.contains(&format!("{name}(")) {
+            used.push_str(text);
+            used.push('\n');
         }
     }
-    if s.contains("__pe_forInKeys(") {
-        s = format!(
-            "function __pe_forInKeys(o) {{\n  const keys = [];\n  for (const k in o) keys.push(k);\n  return keys;\n}}\n\n{s}"
-        );
-    }
+    s = format!("{used}{s}");
     s
+}
+
+/// The residual runtime helpers: (name, source) for each `// helper: name`
+/// section of `runtime.js`.
+fn runtime_helpers() -> Vec<(&'static str, &'static str)> {
+    const RUNTIME: &str = include_str!("runtime.js");
+    let mut out = Vec::new();
+    let mut rest = RUNTIME;
+    while let Some(i) = rest.find("// helper: ") {
+        let after = &rest[i + "// helper: ".len()..];
+        let name_end = after.find('\n').expect("a helper name line");
+        let name = after[..name_end].trim();
+        let body = &after[name_end + 1..];
+        let end = body.find("// helper: ").unwrap_or(body.len());
+        out.push((name, &body[..end]));
+        rest = &body[end..];
+    }
+    out
 }
 
 /// `var __rf<rfid> = <expr>;`, the expression created in a strict function
