@@ -11,8 +11,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use partial::js::{
-    member_suffix, render_call, render_fnref, render_get, render_new, residual_cap_var_id,
-    residual_param_var_id, rexpr_is_ref_like, Bop, Cond, FnKind, Js, Op, RExpr, ResidualFn,
+    member_suffix, render_call, render_fnref, render_get, render_new, rexpr_is_ref_like, Bop, Cond, FnKind, Js, Op, RExpr, ResidualFn,
 };
 use partial::residual::{Program, Terminator};
 
@@ -41,9 +40,22 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
     for rf in vm.residual_fns().iter() {
         program_flat_refs(&rf.body, &mut flat_refs);
     }
-    for (rfid, rf) in vm.residual_fns().iter().enumerate() {
-        let mut params: Vec<usize> = (0..rf.ncaptured).map(|i| residual_cap_var_id(rfid, i)).collect();
-        params.extend((0..rf.nparams).map(|j| residual_param_var_id(rfid, j)));
+    // Only the residual functions `main` reaches (specialization can make
+    // some on a path it later abandoned).
+    let fns = vm.residual_fns();
+    let mut reachable: HashSet<usize> = HashSet::new();
+    let mut work: Vec<usize> = Vec::new();
+    program_fn_refs(main_prog, &mut work);
+    while let Some(r) = work.pop() {
+        if reachable.insert(r) {
+            program_fn_refs(&fns[r].body, &mut work);
+        }
+    }
+    for (rfid, rf) in fns.iter().enumerate() {
+        if !reachable.contains(&rfid) {
+            continue;
+        }
+        let params: Vec<usize> = rf.param_vars.clone();
         let star = if rf.generator { "*" } else { "" };
         let flat = format!("function{star} __rf{rfid}");
         // A closure used only as a value, whose body does not read
@@ -113,8 +125,8 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
 /// function of the original's kind, `name` and `length` whose body is the
 /// residual body, the captures being the factory's parameters.
 fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
-    let caps: Vec<usize> = (0..rf.ncaptured).map(|i| residual_cap_var_id(rfid, i)).collect();
-    let params: Vec<usize> = (0..rf.nparams).map(|j| residual_param_var_id(rfid, j)).collect();
+    let caps: Vec<usize> = rf.param_vars[..rf.ncaptured].to_vec();
+    let params: Vec<usize> = rf.param_vars[rf.ncaptured..].to_vec();
     let globals = program_globals(&rf.body);
     let name = rf.js_name.as_str();
     let star = if rf.generator { "*" } else { "" };
@@ -176,6 +188,18 @@ fn program_flat_refs(prog: &Program<Op, Cond>, out: &mut HashSet<usize>) {
             if caps.is_empty() {
                 out.insert(*rfid);
             }
+        }
+        for_each_child(e, &mut |c| expr(c, out));
+    }
+    for_each_program_expr(prog, &mut |e| expr(e, out));
+}
+
+/// Every residual function `prog` refers to (directly or through a closure
+/// value).
+fn program_fn_refs(prog: &Program<Op, Cond>, out: &mut Vec<usize>) {
+    fn expr(e: &RExpr, out: &mut Vec<usize>) {
+        if let RExpr::FnRef { rfid, .. } = e {
+            out.push(*rfid);
         }
         for_each_child(e, &mut |c| expr(c, out));
     }

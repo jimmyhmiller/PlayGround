@@ -649,7 +649,7 @@ enum HeapObj {
     /// A generator object: its suspended activation (`None` while running or
     /// once completed) and state (`GEN_START`, `GEN_SUSPENDED`, `GEN_RUNNING`,
     /// `GEN_DONE`). Its prototype is `%GeneratorPrototype%`.
-    Generator { frame: Option<Box<Frame>>, state: u8 },
+    Generator { frame: Option<Box<Frame>>, state: u8, func: usize },
 }
 
 const GEN_START: u8 = 0;
@@ -2350,6 +2350,9 @@ pub struct Js {
     /// Memo: source fid -> residual fid (captures are passed as runtime args, so
     /// one residual function per source function).
     fn_memo: std::cell::RefCell<HashMap<usize, usize>>,
+    /// Residual generator functions resuming a suspended generator activation,
+    /// by (function, resume pc, operand stack depth); see `resume_fn_for`.
+    resume_memo: std::cell::RefCell<HashMap<(usize, usize, usize), usize>>,
     /// Stack of `pc`s at which the current (sub-)specialization must stop (treat
     /// as `Halt`). Used to bound a residual `try`'s body/catch sub-programs and
     /// the foldability probe to their region. Empty for the main run.
@@ -2474,6 +2477,9 @@ impl Js {
 pub struct ResidualFn {
     pub ncaptured: usize,
     pub nparams: usize,
+    /// The residual variables bound to its parameters, in order: the
+    /// `ncaptured` captures, then the `nparams` parameters.
+    pub param_vars: Vec<usize>,
     pub body: Program<Op, Cond>,
     /// The function's JS `name` (what `f.name` reads in the original).
     pub js_name: String,
@@ -2757,6 +2763,7 @@ impl Js {
             main,
             residual_fns: std::cell::RefCell::new(Vec::new()),
             fn_memo: std::cell::RefCell::new(HashMap::new()),
+            resume_memo: std::cell::RefCell::new(HashMap::new()),
             halt_at: std::cell::RefCell::new(Vec::new()),
             residual_try_stack: std::cell::RefCell::new(Vec::new()),
             probing: std::cell::Cell::new(false),
@@ -2809,14 +2816,10 @@ impl Js {
         crate::inline::inline_temps(main, &keep);
         crate::coalesce::coalesce_vars(main, &keep);
         for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
+            let _ = rfid;
             let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
             keep.insert(ARGUMENTS_VAR_ID);
-            for i in 0..rf.ncaptured {
-                keep.insert(residual_cap_var_id(rfid, i));
-            }
-            for j in 0..rf.nparams {
-                keep.insert(residual_param_var_id(rfid, j));
-            }
+            keep.extend(rf.param_vars.iter().copied());
             crate::inline::strip_bound_methods(&mut rf.body);
             crate::inline::drop_number_coercions(&mut rf.body, &keep);
             crate::inline::drop_dead_defs(&mut rf.body, &keep);
@@ -2845,9 +2848,12 @@ impl Js {
         let rfid = self.residual_fns.borrow().len();
         self.fn_memo.borrow_mut().insert(fid, rfid);
         // Reserve the slot so a (mutually) recursive closure can reference itself.
+        let mut param_vars: Vec<usize> = (0..self.ncaptured[fid]).map(|i| residual_cap_var_id(rfid, i)).collect();
+        param_vars.extend((0..self.nparams[fid]).map(|j| residual_param_var_id(rfid, j)));
         self.residual_fns.borrow_mut().push(ResidualFn {
             ncaptured: self.ncaptured[fid],
             nparams: self.nparams[fid],
+            param_vars,
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
             js_name: self.names[fid].clone(),
             js_length: self.lengths[fid],
@@ -2944,6 +2950,112 @@ impl Js {
         *self.residual_try_stack.borrow_mut() = saved_try_stack;
         self.residual_fns.borrow_mut()[rfid].body = body;
         rfid
+    }
+
+    /// A residual generator function that continues an activation of `fid`
+    /// suspended at the `yield` before `pc`, with `nostack` values on its
+    /// operand stack. Its parameters are the activation's locals, then those
+    /// values; its body begins with a bare `yield`, whose result is what the
+    /// suspended `yield` evaluates to, then runs from `pc`. Called (with the
+    /// activation's `this`) and advanced once to that first `yield`, it is a
+    /// generator object in the activation's state: the consumer's `next(v)`
+    /// resumes it with `v`, `return`/`throw` act at that `yield`.
+    fn resume_fn_for(&self, fid: usize, pc: usize, nostack: usize) -> usize {
+        if let Some(&r) = self.resume_memo.borrow().get(&(fid, pc, nostack)) {
+            return r;
+        }
+        let rfid = self.residual_fns.borrow().len();
+        self.resume_memo.borrow_mut().insert((fid, pc, nostack), rfid);
+        let nslots = self.nslots[fid];
+        let param_vars: Vec<usize> = (0..nslots + nostack).map(|j| self.aux_var(30, rfid, j)).collect();
+        let sent = self.aux_var(31, rfid, 0);
+        self.residual_fns.borrow_mut().push(ResidualFn {
+            ncaptured: 0,
+            nparams: nslots + nostack,
+            param_vars: param_vars.clone(),
+            body: Program { blocks: Vec::new(), entry: BlockId(0) },
+            js_name: self.names[fid].clone(),
+            js_length: 0,
+            kind: FnKind::Generator,
+            used_as_value: false,
+            generator: true,
+        });
+        let locals: Vec<Abs> = param_vars[..nslots].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
+        let mut ostack: Vec<Abs> = param_vars[nslots..].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
+        ostack.push(Abs::Dyn(RExpr::Var(sent)));
+        let mut start = State {
+            frames: vec![Frame {
+                pc,
+                func: fid,
+                locals,
+                ostack,
+                dyn_ctl: false,
+                branched: false,
+                yields: 0,
+                entry_skel: vec![Skel::Dyn; nslots + nostack],
+                this: Abs::Dyn(RExpr::This),
+                ret: RetMode::Value,
+                new_target: Abs::Undef,
+                generator: Abs::Undef,
+            }],
+            heap: Heap::new(),
+            next_addr: 0,
+            pending_joins: Vec::new(),
+            handlers: Vec::new(),
+            fns: im::OrdMap::new(),
+            globals: im::OrdMap::new(),
+        };
+        self.alloc_fn_objects(&mut start, false);
+        let saved_probing = self.probing.replace(false);
+        let saved_taint = self.try_taint.get();
+        let saved_eager = self.eager_stores.replace(false);
+        let saved_halt = std::mem::take(&mut *self.halt_at.borrow_mut());
+        let saved_try_stack = std::mem::take(&mut *self.residual_try_stack.borrow_mut());
+        let saved_resid = self.in_residual_body.replace(true);
+        let mut body = crate::engine::specialize(self, start);
+        self.in_residual_body.set(saved_resid);
+        self.probing.set(saved_probing);
+        self.try_taint.set(saved_taint);
+        self.eager_stores.set(saved_eager);
+        *self.halt_at.borrow_mut() = saved_halt;
+        *self.residual_try_stack.borrow_mut() = saved_try_stack;
+        // A new entry block: the bare `yield`, then the specialized body.
+        let entry = body.entry;
+        body.blocks.push(crate::residual::Block {
+            ops: vec![Op::Eval { dst: sent, expr: RExpr::Yield(Box::new(RExpr::Undef)) }],
+            term: Terminator::Br(entry),
+        });
+        body.entry = BlockId(body.blocks.len() - 1);
+        self.residual_fns.borrow_mut()[rfid].body = body;
+        rfid
+    }
+
+    /// The ops rebuilding the suspended generator activation `f` as a runtime
+    /// generator object bound to `dst`: the call of its resume function, then
+    /// the `next()` that advances it to the resume function's first `yield`.
+    /// `mat` materializes each value the activation holds.
+    fn rebuild_suspended(&self, dst: usize, f: &Frame, mat: &mut dyn FnMut(&Abs) -> RExpr) -> Vec<Op> {
+        let rfid = self.resume_fn_for(f.func, f.pc, f.ostack.len());
+        let mut call_args = vec![mat(&f.this)];
+        call_args.extend(f.locals.iter().map(|v| mat(v)));
+        call_args.extend(f.ostack.iter().map(|v| mat(v)));
+        let callee = RExpr::Get(Box::new(RExpr::FnRef { rfid, caps: vec![] }), "call".into());
+        vec![
+            Op::Eval { dst, expr: RExpr::Call(Box::new(callee), call_args) },
+            Op::Effect(RExpr::Call(Box::new(RExpr::Get(Box::new(RExpr::Var(dst)), "next".into())), vec![])),
+        ]
+    }
+
+    /// The ops rebuilding a completed generator of `fid` bound to `dst`: a
+    /// generator of its residual generator function, completed by `return()`
+    /// before it starts, so its body never runs (no arguments needed).
+    fn rebuild_completed(&self, dst: usize, fid: usize) -> Vec<Op> {
+        let rfid = self.residual_fn_for(fid);
+        let callee = RExpr::Get(Box::new(RExpr::FnRef { rfid, caps: vec![] }), "call".into());
+        vec![
+            Op::Eval { dst, expr: RExpr::Call(Box::new(callee), vec![RExpr::Undef]) },
+            Op::Effect(RExpr::Call(Box::new(RExpr::Get(Box::new(RExpr::Var(dst)), "return".into())), vec![])),
+        ]
     }
 
     /// main's single parameter is the dynamic input (residual variable 0).
@@ -4188,7 +4300,7 @@ impl Client for Js {
                 let mut f = s.frames.pop().unwrap();
                 f.pc += 1;
                 f.generator = Abs::Undef;
-                if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(&g) {
+                if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(&g) {
                     *frame = Some(Box::new(f));
                     *state = GEN_SUSPENDED;
                 }
@@ -5085,7 +5197,7 @@ impl Client for Js {
                     // A generator's `return()`: it completes (no `finally` runs).
                     Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Generator { state, .. } if *state != GEN_RUNNING) => {
                         let a = *a;
-                        if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(&a) {
+                        if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(&a) {
                             *frame = None;
                             *state = GEN_DONE;
                         }
@@ -5347,7 +5459,7 @@ impl Client for Js {
                 let f = s.frames.pop().unwrap();
                 if let Abs::Ref(g) = &f.generator {
                     // A generator's `return`: it completes with `{value, done: true}`.
-                    if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(g) {
+                    if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(g) {
                         *frame = None;
                         *state = GEN_DONE;
                     }
@@ -5433,6 +5545,18 @@ impl Client for Js {
         let slots: Vec<usize> = (0..g.frames[fi].locals.len())
             .filter(|&slot| seen.frames[fi].locals[slot] != from.frames[fi].locals[slot])
             .collect();
+        if std::env::var_os("GENSTATE_DEBUG").is_some() {
+            let gs = |st: &State| -> Vec<(usize, u8, Option<usize>)> {
+                st.heap
+                    .iter()
+                    .filter_map(|(a, o)| match o {
+                        HeapObj::Generator { state, frame, .. } => Some((*a, *state, frame.as_ref().map(|f| f.pc))),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            eprintln!("[GENSTATE] pc={} seen={:?} from={:?}", from.frames[from.frames.len() - 1].pc, gs(seen), gs(from));
+        }
         if std::env::var_os("GEN_DEBUG").is_some() {
             eprintln!(
                 "[GEN] pc={} chslots={:?} | from.locals={:?} ostack={} heap={} | seen.locals={:?} sheap={}",
@@ -5502,7 +5626,12 @@ impl Client for Js {
         // names: the loop builds them up without bound, so they become
         // runtime values here and their mutations residualize.
         if seen.frames.len() == from.frames.len() && seen.frames[..fi] == from.frames[..fi] {
-            for addr in self.heap_shape_changes(&seen.heap, &from.heap) {
+            // Only objects the state can still reach: an unreachable one (a
+            // generator completed on this path, say) is garbage, and escaping
+            // it would materialize a dead object into the variable of a live
+            // one.
+            g.gc();
+            for addr in self.heap_shape_changes(&seen.heap, &g.heap) {
                 if g.heap.contains_key(&addr) {
                     if std::env::var_os("GEN_DEBUG").is_some() {
                         eprintln!("[GEN-SHAPE] escape @{addr}");
@@ -5675,7 +5804,7 @@ impl Js {
                 }
                 // A generator that moved to another suspension point (or
                 // finished) made static progress.
-                (HeapObj::Generator { frame: f1, state: s1 }, HeapObj::Generator { frame: f2, state: s2 }) => {
+                (HeapObj::Generator { frame: f1, state: s1, .. }, HeapObj::Generator { frame: f2, state: s2, .. }) => {
                     if s1 != s2 || f1.as_ref().map(|f| f.pc) != f2.as_ref().map(|f| f.pc) {
                         return true;
                     }
@@ -5707,7 +5836,10 @@ impl Js {
                     obj_cell_labels(s) != obj_cell_labels(c)
                 }
                 (HeapObj::Builtin { kind: k1, data: d1 }, HeapObj::Builtin { kind: k2, data: d2 }) => k1 != k2 || d1.len() != d2.len(),
-                (HeapObj::Generator { .. }, HeapObj::Generator { .. }) => false,
+                // A generator that moved on (another state or suspension
+                // point, other values in its activation): a runtime generator
+                // from here (rebuilt by its resume function when suspended).
+                (HeapObj::Generator { .. }, HeapObj::Generator { .. }) => true,
                 _ => true,
             };
             if differs {
@@ -6726,13 +6858,13 @@ impl Js {
         }
         // `next` / `return` / `throw` of a modeled generator.
         if let (Abs::Ref(addr), Abs::Ref(g)) = (&callee, &this) {
-            if let (HeapObj::Builtin { kind, .. }, HeapObj::Generator { frame, state }) = (&s.heap[addr], &s.heap[g]) {
+            if let (HeapObj::Builtin { kind, .. }, HeapObj::Generator { frame, state, .. }) = (&s.heap[addr], &s.heap[g]) {
                 if let Some(m) = kind.strip_prefix("Generator.prototype.") {
                     let (m, g, frame, state) = (m.to_string(), *g, frame.clone(), *state);
                     let arg = args.first().cloned().unwrap_or(Abs::Undef);
                     s.top_mut().pc += 1;
                     let done = |s: &mut State| {
-                        if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(&g) {
+                        if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(&g) {
                             *frame = None;
                             *state = GEN_DONE;
                         }
@@ -6757,7 +6889,7 @@ impl Js {
                             let mut f = *frame.expect("a suspended generator has its activation");
                             f.generator = Abs::Ref(g);
                             f.ret = ret;
-                            if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(&g) {
+                            if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(&g) {
                                 *frame = None;
                                 *state = GEN_RUNNING;
                             }
@@ -7327,7 +7459,7 @@ impl Js {
                 new_target: Abs::Undef,
                 generator: Abs::Undef,
             };
-            let g = s.alloc(HeapObj::Generator { frame: Some(Box::new(frame)), state: GEN_START });
+            let g = s.alloc(HeapObj::Generator { frame: Some(Box::new(frame)), state: GEN_START, func: fid });
             self.creation_pc.borrow_mut().insert(g, pc);
             self.finish_call(s, Abs::Ref(g), Abs::Undef, ret, pc, out);
             return Step::Continue;
@@ -8927,7 +9059,7 @@ impl Js {
         match &heap[&addr] {
             // A generator not started yet is the residual generator function
             // called with its arguments; a suspended one cannot be rebuilt.
-            HeapObj::Generator { frame: Some(f), state: GEN_START } => {
+            HeapObj::Generator { frame: Some(f), state: GEN_START, .. } => {
                 let f = (**f).clone();
                 let rfid = self.residual_fn_for(f.func);
                 let n = self.ncaptured[f.func] + self.nparams[f.func];
@@ -8938,9 +9070,20 @@ impl Js {
                 let callee = RExpr::Get(Box::new(RExpr::FnRef { rfid, caps: vec![] }), "call".into());
                 out.push(Op::Eval { dst, expr: RExpr::Call(Box::new(callee), call_args) });
             }
+            // A suspended one is its resume function's generator, advanced to
+            // the point it resumes from.
+            HeapObj::Generator { frame: Some(f), state: GEN_SUSPENDED, .. } => {
+                let f = (**f).clone();
+                let ops = self.rebuild_suspended(dst, &f, &mut |v| self.mat_inline(v, heap, out, seen));
+                out.extend(ops);
+            }
+            // A completed one: its generator function's generator, completed
+            // by `return()` before it starts (its body never runs).
+            HeapObj::Generator { state: GEN_DONE, func, .. } => {
+                out.extend(self.rebuild_completed(dst, *func));
+            }
             HeapObj::Generator { .. } => panic!(
-                "a suspended generator object reaching runtime code is not supported yet (only one not \
-                 started yet can be rebuilt at runtime)"
+                "a running generator object reaching runtime code (from inside its own activation) is not supported yet"
             ),
             o @ HeapObj::Object { props, .. } if o.is_plain_object() => {
                 let rf: Vec<(String, RExpr)> = props
@@ -9100,7 +9243,7 @@ impl Js {
         seen: &mut HashMap<usize, usize>,
     ) {
         match &heap[&addr] {
-            HeapObj::Generator { frame: Some(f), state: GEN_START } => {
+            HeapObj::Generator { frame: Some(f), state: GEN_START, .. } => {
                 let f = (**f).clone();
                 let rfid = self.residual_fn_for(f.func);
                 let n = self.ncaptured[f.func] + self.nparams[f.func];
@@ -9111,9 +9254,20 @@ impl Js {
                 let callee = RExpr::Get(Box::new(RExpr::FnRef { rfid, caps: vec![] }), "call".into());
                 fills.push(Op::Eval { dst, expr: RExpr::Call(Box::new(callee), call_args) });
             }
+            HeapObj::Generator { frame: Some(f), state: GEN_SUSPENDED, .. } => {
+                let f = (**f).clone();
+                let mut ops = Vec::new();
+                {
+                    let mut mat = |v: &Abs| self.mat_value(v, heap, shells, fills, seen);
+                    ops.extend(self.rebuild_suspended(dst, &f, &mut mat));
+                }
+                fills.extend(ops);
+            }
+            HeapObj::Generator { state: GEN_DONE, func, .. } => {
+                fills.extend(self.rebuild_completed(dst, *func));
+            }
             HeapObj::Generator { .. } => panic!(
-                "a suspended generator object reaching runtime code is not supported yet (only one not \
-                 started yet can be rebuilt at runtime)"
+                "a running generator object reaching runtime code (from inside its own activation) is not supported yet"
             ),
             o @ HeapObj::Object { proto, .. } => {
                 let o = o.clone();
