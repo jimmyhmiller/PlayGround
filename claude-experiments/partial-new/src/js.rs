@@ -152,6 +152,8 @@ pub enum Expr {
     /// `yield e` in a generator: suspend with `e`; the value is what the
     /// resuming `next(v)` passes.
     Yield(Box<Expr>),
+    /// A regular expression literal `/source/flags` (a new object each time).
+    Regex(String, String),
 }
 
 /// A property key in a definition: static, or computed at runtime.
@@ -383,6 +385,8 @@ enum Instr {
     IterClose,
     /// `[v] -> [received]`: suspend the generator activation with `v`.
     Yield,
+    /// `[] -> [regexp]`: a fresh `RegExp` object.
+    NewRegExp { source: String, flags: String },
     /// `recv.m(args)`: pops the args, the method value and the receiver below
     /// it (pushed by `Dup` before the member read), and calls with
     /// `this = recv`.
@@ -1193,6 +1197,7 @@ fn analyze_loop_mutations(
                 popn!(1);
                 stack.push(None);
             }
+            Instr::NewRegExp { .. } => stack.push(None),
             Instr::JmpIfFalsy(_) => popn!(1),
             Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::PopHandler => {}
         }
@@ -1384,6 +1389,7 @@ fn analyze_dispatch_drivers(
                 let _ = pop!();
                 stack.push(Ent::default());
             }
+            Instr::NewRegExp { .. } => stack.push(Ent::default()),
             Instr::SetPropOp(_) | Instr::PushArr | Instr::DeleteIndexOp => {
                 let _ = pop!();
                 let _ = pop!();
@@ -1993,6 +1999,7 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
             compile_expr(e, code, aux);
             code.push(Instr::Yield);
         }
+        Expr::Regex(source, flags) => code.push(Instr::NewRegExp { source: source.clone(), flags: flags.clone() }),
         Expr::Update { place, op, prefix } => compile_update(place, *op, *prefix, code, aux),
     }
 }
@@ -2250,6 +2257,15 @@ pub struct Js {
     array_prelude: HashMap<String, usize>,
     /// Self-hosted `Map`/`Set` methods (`__pe_Map_<m>`), by `"Map.<m>"`.
     collection_prelude: HashMap<String, usize>,
+    /// For a loop head whose condition the dry run cannot evaluate: whether
+    /// that condition has ever been dynamic when it really ran (see
+    /// `dynamically_controlled`).
+    loop_cond_seen: std::cell::RefCell<HashMap<usize, bool>>,
+    /// The loop head whose condition each `JmpIfFalsy` decides (the first
+    /// branch after the head).
+    loop_cond_of: HashMap<usize, usize>,
+    /// Compiled regular expressions by (source, flags).
+    regex_cache: std::cell::RefCell<HashMap<(String, String), Option<std::rc::Rc<crate::jsregex::Re>>>>,
     /// Per function, the top-level functions its code can name, directly or
     /// through the functions it names (transitively). Code that runs at
     /// runtime can change exactly these functions' objects.
@@ -2588,6 +2604,17 @@ impl Js {
             }
         }
 
+        let loop_cond_of: HashMap<usize, usize> = {
+            let mut m = HashMap::new();
+            for pc in 0..code.len() {
+                if loop_head[pc] {
+                    if let Some(j) = (pc..(pc + 64).min(code.len())).find(|&j| matches!(code[j], Instr::JmpIfFalsy(_))) {
+                        m.insert(j, pc);
+                    }
+                }
+            }
+            m
+        };
         let fn_guards: Vec<Vec<bool>> = (0..program.len())
             .map(|f| {
                 let lo = entries[f];
@@ -2648,6 +2675,9 @@ impl Js {
                 .enumerate()
                 .filter_map(|(fid, f)| f.name.strip_prefix("__pe_Array_").map(|m| (m.to_string(), fid)))
                 .collect(),
+            regex_cache: std::cell::RefCell::new(HashMap::new()),
+            loop_cond_seen: std::cell::RefCell::new(HashMap::new()),
+            loop_cond_of,
             collection_prelude: program
                 .iter()
                 .enumerate()
@@ -3165,6 +3195,10 @@ fn to_integer_or_inf(x: f64) -> f64 {
     if x.is_nan() { 0.0 } else { x.trunc() + 0.0 }
 }
 
+/// The pass-through operator for a template literal substitution's
+/// `ToString` (renders as `` `${x}` ``).
+pub const TEMPLATE_TO_STRING: &str = "`${}`";
+
 /// What a property lookup along the prototype chain found.
 #[derive(Debug)]
 enum Found {
@@ -3412,7 +3446,7 @@ const MODELED_FUNCTION_PROTO_METHODS: &[&str] = &["call", "apply"];
 /// (`Object.prototype.hasOwnProperty`, ...), if `kind` names one.
 fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
     let (base, method) = kind.split_once(".prototype.")?;
-    if !matches!(base, "Object" | "Function" | "Array" | "String" | "Map" | "Set") {
+    if !matches!(base, "Object" | "Function" | "Array" | "String" | "Map" | "Set" | "RegExp") {
         return None;
     }
     Some(RExpr::Get(
@@ -3560,6 +3594,14 @@ fn fold_opaque(op: &str, xs: &[Abs]) -> Option<Abs> {
         // `void e` yields undefined; fold only a static operand (a dynamic one
         // may have a side effect that must be preserved in the residual).
         ("void", [x]) if !x.is_dynamic() => Some(Undef),
+        (TEMPLATE_TO_STRING, [x]) => match x {
+            Num(n) => Some(Str(n.to_js_string())),
+            Str(st) => Some(Str(st.clone())),
+            Bool(b) => Some(Str(b.to_string())),
+            Undef => Some(Str("undefined".into())),
+            Null => Some(Str("null".into())),
+            Ref(_) | Dyn(_) => None,
+        },
         ("typeof", [x]) => match x {
             Num(_) => Some(Str("number".to_string())),
             Str(_) => Some(Str("string".to_string())),
@@ -4007,6 +4049,14 @@ impl Client for Js {
                 let v = s.top_mut().ostack.pop().unwrap();
                 self.do_throw(s, v, out)
             }
+            Instr::NewRegExp { source, flags } => {
+                let r = s.alloc(HeapObj::Builtin {
+                    kind: "RegExp".into(),
+                    data: vec![Abs::Str(source.clone()), Abs::Str(flags.clone()), Abs::Num(JsNum::int(0))],
+                });
+                self.creation_pc.borrow_mut().insert(r, pc);
+                self.push(s, Abs::Ref(r))
+            }
             Instr::Yield => {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let Abs::Ref(g) = s.top().generator.clone() else {
@@ -4219,6 +4269,14 @@ impl Client for Js {
                             Found::Missing => return self.push(s, Abs::Undef),
                             _ => true,
                         },
+                        // An array's own named property (a match's `index`, ...).
+                        HeapObj::Array(a) if a.props.iter().any(|p| p.key == *k && matches!(p.val, PVal::Data(_))) => {
+                            let v = match &a.props.iter().find(|p| p.key == *k).unwrap().val {
+                                PVal::Data(v) => v.clone(),
+                                _ => unreachable!(),
+                            };
+                            return self.push(s, v);
+                        }
                         HeapObj::Array(_) => {
                             // `length` stays modeled. The mutating accessors we
                             // model (`pop`, `shift`) become a bound-array-method
@@ -4251,6 +4309,34 @@ impl Client for Js {
                                 return self.push(s, Abs::Ref(baddr));
                             }
                             k != "length"
+                        }
+                        // A modeled RegExp: its flags/source accessors, `lastIndex`,
+                        // and `exec`/`test`.
+                        HeapObj::Builtin { kind, data } if kind == "RegExp" => {
+                            let (Abs::Str(src), Abs::Str(flags)) = (&data[0], &data[1]) else { unreachable!() };
+                            let flag = |c: char| Abs::Bool(flags.contains(c));
+                            let v = match k.as_str() {
+                                "lastIndex" => Some(data[2].clone()),
+                                "source" => Some(Abs::Str(if src.is_empty() { "(?:)".into() } else { src.clone() })),
+                                "flags" => Some(Abs::Str("dgimsuvy".chars().filter(|c| flags.contains(*c)).collect())),
+                                "global" => Some(flag('g')),
+                                "ignoreCase" => Some(flag('i')),
+                                "multiline" => Some(flag('m')),
+                                "dotAll" => Some(flag('s')),
+                                "unicode" => Some(flag('u')),
+                                "unicodeSets" => Some(flag('v')),
+                                "sticky" => Some(flag('y')),
+                                "hasIndices" => Some(flag('d')),
+                                _ => None,
+                            };
+                            if let Some(v) = v {
+                                return self.push(s, v);
+                            }
+                            if matches!(k.as_str(), "exec" | "test") {
+                                let b = s.alloc(HeapObj::Builtin { kind: format!("RegExp.prototype.{k}"), data: vec![] });
+                                return self.push(s, Abs::Ref(b));
+                            }
+                            true
                         }
                         // A modeled Map/Set: `size`, and its methods.
                         HeapObj::Builtin { kind, data } if kind == "Map" || kind == "Set" => {
@@ -4342,6 +4428,17 @@ impl Client for Js {
             Instr::SetPropOp(k) => {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let o = s.top_mut().ostack.pop().unwrap();
+                // A RegExp's `lastIndex` is a plain writable property.
+                if let Abs::Ref(addr) = &o {
+                    if k == "lastIndex" {
+                        if let Some(HeapObj::Builtin { kind, data }) = s.heap.get_mut(addr) {
+                            if kind == "RegExp" {
+                                data[2] = v;
+                                return self.advance(s);
+                            }
+                        }
+                    }
+                }
                 // An accessor on the chain: the setter runs with the receiver
                 // as `this` (its result is dropped). Without a setter the write
                 // is ignored in sloppy code and throws in strict code.
@@ -4983,6 +5080,11 @@ impl Client for Js {
                         }
                     }
                 }
+                if op == TEMPLATE_TO_STRING && operands.len() == 1 && matches!(operands[0], Abs::Ref(_)) {
+                    if let Some(st) = self.to_string_static(s, &operands[0]) {
+                        return self.push(s, Abs::Str(st));
+                    }
+                }
                 if op == "typeof" && operands.len() == 1 {
                     if let Abs::Ref(a) = &operands[0] {
                         let t = match &s.heap[a] {
@@ -5020,6 +5122,12 @@ impl Client for Js {
             Instr::Jmp(t) => self.jump_to(*t, s, out),
             Instr::JmpIfFalsy(t) => {
                 let c = s.top_mut().ostack.pop().unwrap();
+                if let Some(&head) = self.loop_cond_of.get(&pc) {
+                    let dynamic = c.truthy().is_none();
+                    let mut seen = self.loop_cond_seen.borrow_mut();
+                    let e = seen.entry(head).or_insert(false);
+                    *e = *e || dynamic;
+                }
                 match c.truthy() {
                     Some(falsy) => {
                         // falsy => take the jump (to else / past loop)
@@ -5921,6 +6029,7 @@ impl Js {
             "TextDecoder" => Some("TextDecoder"),
             "Uint8Array" => Some("Uint8Array"),
             "Map" if matches!(callee, Abs::Dyn(_)) => Some("Map"),
+            "RegExp" if matches!(callee, Abs::Dyn(_)) => Some("RegExp"),
             "Set" if matches!(callee, Abs::Dyn(_)) => Some("Set"),
             _ => None,
         }
@@ -5939,6 +6048,27 @@ impl Js {
             "Uint8Array" => {
                 let bytes = self.uint8_init(args.first(), s)?;
                 let addr = s.alloc(HeapObj::Array(ArrayObj::from(bytes)));
+                Some(Abs::Ref(addr))
+            }
+            // `new RegExp(pattern, flags)` with static strings (or a RegExp).
+            "RegExp" => {
+                let (src, mut flags) = match args.first() {
+                    Some(Abs::Ref(r)) => match &s.heap[r] {
+                        HeapObj::Builtin { kind, data } if kind == "RegExp" => (data[0].clone(), data[1].clone()),
+                        _ => return None,
+                    },
+                    None | Some(Abs::Undef) => (Abs::Str(String::new()), Abs::Str(String::new())),
+                    Some(v @ Abs::Str(_)) => (v.clone(), Abs::Str(String::new())),
+                    _ => return None,
+                };
+                match args.get(1) {
+                    None | Some(Abs::Undef) => {}
+                    Some(f @ Abs::Str(_)) => flags = f.clone(),
+                    _ => return None,
+                }
+                let (Abs::Str(sv), Abs::Str(fv)) = (&src, &flags) else { return None };
+                crate::jsregex::Re::new(sv, fv)?; // an invalid pattern throws at runtime
+                let addr = s.alloc(HeapObj::Builtin { kind: "RegExp".into(), data: vec![src, flags, Abs::Num(JsNum::int(0))] });
                 Some(Abs::Ref(addr))
             }
             // `new Map(entries)` / `new Set(values)` from nothing or a static
@@ -6401,6 +6531,23 @@ impl Js {
                 }
             }
         }
+        // `exec` / `test` of a modeled RegExp on a static string.
+        if let (Abs::Ref(addr), Abs::Ref(re)) = (&callee, &this) {
+            if let (HeapObj::Builtin { kind, .. }, HeapObj::Builtin { kind: rk, .. }) = (&s.heap[addr], &s.heap[re]) {
+                if rk == "RegExp" && (kind == "RegExp.prototype.exec" || kind == "RegExp.prototype.test") {
+                    let (test, re) = (kind.ends_with("test"), *re);
+                    let text = self.to_string_static(s, args.first().unwrap_or(&Abs::Undef));
+                    if let Some(text) = text {
+                        if let Some(r) = self.regexp_exec(s, re, &text, pc) {
+                            let v = if test { Abs::Bool(r != Abs::Null) } else { r };
+                            s.top_mut().pc += 1;
+                            self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                            return Step::Continue;
+                        }
+                    }
+                }
+            }
+        }
         // `next` / `return` / `throw` of a modeled generator.
         if let (Abs::Ref(addr), Abs::Ref(g)) = (&callee, &this) {
             if let (HeapObj::Builtin { kind, .. }, HeapObj::Generator { frame, state }) = (&s.heap[addr], &s.heap[g]) {
@@ -6696,6 +6843,16 @@ impl Js {
             if let RExpr::Str(recv) = &**obj {
                 let recv = recv.clone();
                 let method = method.clone();
+                if let Some(Abs::Ref(re)) = args.first() {
+                    if matches!(&s.heap[re], HeapObj::Builtin { kind, .. } if kind == "RegExp") {
+                        let re = *re;
+                        if let Some(v) = self.try_string_regex_method(s, &recv, &method, re, &args[1..], pc) {
+                            s.top_mut().pc += 1;
+                            s.top_mut().ostack.push(v);
+                            return Step::Continue;
+                        }
+                    }
+                }
                 if method == "split" {
                     if let Some(v) = self.try_string_split(&recv, &args, s) {
                         s.top_mut().pc += 1;
@@ -7497,6 +7654,207 @@ impl Js {
                 });
                 self.creation_pc.borrow_mut().insert(it, pc);
                 Some(Abs::Ref(it))
+            }
+            _ => None,
+        }
+    }
+
+    /// The compiled pattern of a modeled RegExp (cached), or `None` when this
+    /// model cannot run it (an unsupported flag or pattern).
+    fn regexp_of(&self, s: &State, re: usize) -> Option<std::rc::Rc<crate::jsregex::Re>> {
+        let HeapObj::Builtin { data, .. } = &s.heap[&re] else { return None };
+        let (Abs::Str(src), Abs::Str(flags)) = (&data[0], &data[1]) else { return None };
+        let key = (src.clone(), flags.clone());
+        if let Some(r) = self.regex_cache.borrow().get(&key) {
+            return r.clone();
+        }
+        let r = crate::jsregex::Re::new(src, flags).map(std::rc::Rc::new);
+        self.regex_cache.borrow_mut().insert(key, r.clone());
+        r
+    }
+
+    fn set_last_index(&self, s: &mut State, re: usize, v: usize) {
+        if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&re) {
+            data[2] = Abs::Num(JsNum::int(v as i64));
+        }
+    }
+
+    /// The match array of `m` over `text` (`index`, `input`, `groups`).
+    fn match_array(&self, s: &mut State, rx: &crate::jsregex::Re, m: &crate::jsregex::Match, u: &[u16], text: &str, pc: usize) -> Option<Abs> {
+        let piece = |a: usize, b: usize| String::from_utf16(&u[a..b]).ok().map(Abs::Str);
+        let mut elems = vec![piece(m.start, m.end)?];
+        for c in &m.captures {
+            elems.push(match c {
+                Some((a, b)) => piece(*a, *b)?,
+                None => Abs::Undef,
+            });
+        }
+        let groups = if rx.has_named_groups() {
+            let mut props = Vec::new();
+            for (i, name) in m.names.iter().enumerate() {
+                if !name.is_empty() {
+                    props.push(Prop::data(name.clone(), elems[i + 1].clone()));
+                }
+            }
+            // (A match's `groups` object has no prototype.)
+            let g = s.alloc(HeapObj::Object { props, proto: Abs::Null });
+            self.creation_pc.borrow_mut().insert(g, pc);
+            Abs::Ref(g)
+        } else {
+            Abs::Undef
+        };
+        let arr = s.alloc(HeapObj::Array(ArrayObj {
+            elems,
+            props: vec![
+                Prop::data("index".into(), Abs::Num(JsNum::int(m.start as i64))),
+                Prop::data("input".into(), Abs::Str(text.to_string())),
+                Prop::data("groups".into(), groups),
+            ],
+        }));
+        self.creation_pc.borrow_mut().insert(arr, pc);
+        Some(Abs::Ref(arr))
+    }
+
+    /// `RegExpBuiltinExec(re, text)`: the match array or `null`, updating
+    /// `lastIndex` for a global or sticky pattern. `None` when it cannot be
+    /// folded (a dynamic `lastIndex`, an unsupported pattern).
+    fn regexp_exec(&self, s: &mut State, re: usize, text: &str, pc: usize) -> Option<Abs> {
+        let rx = self.regexp_of(s, re)?;
+        let HeapObj::Builtin { data, .. } = &s.heap[&re] else { return None };
+        let li = prim_to_number(&data[2])?;
+        let li = to_integer_or_inf(li.f()).max(0.0);
+        let li = if rx.global || rx.sticky { li } else { 0.0 };
+        let u: Vec<u16> = text.encode_utf16().collect();
+        let found = if li > u.len() as f64 { None } else { rx.find(&u, li as usize, rx.sticky) };
+        match found {
+            None => {
+                if rx.global || rx.sticky {
+                    self.set_last_index(s, re, 0);
+                }
+                Some(Abs::Null)
+            }
+            Some(m) => {
+                if rx.global || rx.sticky {
+                    self.set_last_index(s, re, m.end);
+                }
+                self.match_array(s, &rx, &m, &u, text, pc)
+            }
+        }
+    }
+
+    /// `String.prototype` methods taking a modeled RegExp (`match`,
+    /// `matchAll`, `replace`, `replaceAll`, `split`, `search`) on a static
+    /// string, or `None` to make the call at runtime (a function replacement,
+    /// a dynamic argument).
+    fn try_string_regex_method(&self, s: &mut State, text: &str, method: &str, re: usize, rest: &[Abs], pc: usize) -> Option<Abs> {
+        let rx = self.regexp_of(s, re)?;
+        let u: Vec<u16> = text.encode_utf16().collect();
+        let advance = |i: usize| -> usize {
+            // AdvanceStringIndex: a code point in a unicode pattern.
+            if rx.unicode_mode() && i + 1 < u.len() && (0xD800..0xDC00).contains(&u[i]) && (0xDC00..0xE000).contains(&u[i + 1]) {
+                i + 2
+            } else {
+                i + 1
+            }
+        };
+        // Every match from position 0 (a global pattern's loop).
+        let all = |from: usize| -> Vec<crate::jsregex::Match> {
+            let mut out = Vec::new();
+            let mut i = from;
+            while i <= u.len() {
+                match rx.find(&u, i, rx.sticky) {
+                    Some(m) => {
+                        i = if m.end == m.start { advance(m.end) } else { m.end };
+                        out.push(m);
+                    }
+                    None => break,
+                }
+            }
+            out
+        };
+        match method {
+            "match" if !rx.global => self.regexp_exec(s, re, text, pc),
+            "match" => {
+                let ms = all(0);
+                self.set_last_index(s, re, 0);
+                if ms.is_empty() {
+                    return Some(Abs::Null);
+                }
+                let mut elems = Vec::new();
+                for m in &ms {
+                    elems.push(Abs::Str(String::from_utf16(&u[m.start..m.end]).ok()?));
+                }
+                let a = s.alloc(HeapObj::Array(ArrayObj::from(elems)));
+                self.creation_pc.borrow_mut().insert(a, pc);
+                Some(Abs::Ref(a))
+            }
+            // (On a clone: the RegExp's own `lastIndex` is untouched.)
+            "matchAll" if rx.global => {
+                let HeapObj::Builtin { data, .. } = &s.heap[&re] else { return None };
+                let start = to_integer_or_inf(prim_to_number(&data[2])?.f()).max(0.0) as usize;
+                let ms = all(start);
+                let mut results = Vec::new();
+                for m in &ms {
+                    results.push(self.match_array(s, &rx, m, &u, text, pc)?);
+                }
+                let a = s.alloc(HeapObj::Array(ArrayObj::from(results)));
+                self.creation_pc.borrow_mut().insert(a, pc);
+                let it = s.alloc(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![Abs::Ref(a), Abs::Num(JsNum::int(0))] });
+                self.creation_pc.borrow_mut().insert(it, pc);
+                Some(Abs::Ref(it))
+            }
+            "replace" | "replaceAll" => {
+                if method == "replaceAll" && !rx.global {
+                    return None; // a TypeError
+                }
+                let rep: Vec<u16> = match rest.first() {
+                    Some(Abs::Ref(_)) | Some(Abs::Dyn(_)) => return None,
+                    Some(v) => self.to_string_static(s, v)?.encode_utf16().collect(),
+                    None => "undefined".encode_utf16().collect(),
+                };
+                let ms = if rx.global {
+                    self.set_last_index(s, re, 0);
+                    all(0)
+                } else {
+                    let HeapObj::Builtin { data, .. } = &s.heap[&re] else { return None };
+                    let li = if rx.sticky { to_integer_or_inf(prim_to_number(&data[2])?.f()).max(0.0) as usize } else { 0 };
+                    let m = if li > u.len() { None } else { rx.find(&u, li, rx.sticky) };
+                    if rx.sticky {
+                        self.set_last_index(s, re, m.as_ref().map_or(0, |m| m.end));
+                    }
+                    m.into_iter().collect()
+                };
+                let mut out: Vec<u16> = Vec::new();
+                let mut pos = 0;
+                for m in &ms {
+                    out.extend_from_slice(&u[pos..m.start]);
+                    out.extend(crate::jsregex::substitute(&u, m, &rep, rx.has_named_groups()));
+                    pos = m.end;
+                }
+                out.extend_from_slice(&u[pos..]);
+                Some(Abs::Str(String::from_utf16(&out).ok()?))
+            }
+            "split" => {
+                let limit = match rest.first() {
+                    None | Some(Abs::Undef) => u32::MAX,
+                    Some(v) => prim_to_number(v)?.to_uint32(),
+                };
+                let pieces = crate::jsregex::split(&rx, &u, limit);
+                let mut elems = Vec::new();
+                for p in pieces {
+                    elems.push(match p {
+                        Some(units) => Abs::Str(String::from_utf16(&units).ok()?),
+                        None => Abs::Undef,
+                    });
+                }
+                let a = s.alloc(HeapObj::Array(ArrayObj::from(elems)));
+                self.creation_pc.borrow_mut().insert(a, pc);
+                Some(Abs::Ref(a))
+            }
+            "search" => {
+                // From 0, `lastIndex` restored.
+                let m = rx.find(&u, 0, rx.sticky);
+                Some(Abs::Num(JsNum::int(m.map_or(-1, |m| m.start as i64))))
             }
             _ => None,
         }
@@ -8409,6 +8767,21 @@ impl Js {
                 out.push(Op::Eval { dst: proto, expr: RExpr::Call(Box::new(gp), vec![RExpr::Var(it)]) });
                 out.push(Op::Assign { var: dst, expr: RExpr::Get(Box::new(RExpr::Var(proto)), "next".into()) });
             }
+            HeapObj::Builtin { kind, data } if kind == "RegExp" => {
+                let data = data.clone();
+                let mut ops = vec![Op::Eval {
+                    dst,
+                    expr: RExpr::New(Box::new(RExpr::Global("RegExp".into())), vec![data[0].to_rexpr(), data[1].to_rexpr()]),
+                }];
+                if data[2] != Abs::Num(JsNum::int(0)) {
+                    let li = match &data[2] {
+                        Abs::Ref(_) => RExpr::Num(JsNum::int(0)),
+                        v => v.to_rexpr(),
+                    };
+                    ops.push(Op::SetProp { obj: RExpr::Var(dst), key: "lastIndex".into(), val: li });
+                }
+                out.extend(ops);
+            }
             HeapObj::Builtin { kind, data } => {
                 let expr = if let Some(e) = intrinsic_method_expr(kind) {
                     e
@@ -8553,6 +8926,21 @@ impl Js {
                         expr: RExpr::Call(Box::new(RExpr::Get(Box::new(RExpr::Var(dst)), m.into())), args),
                     });
                 }
+            }
+            HeapObj::Builtin { kind, data } if kind == "RegExp" => {
+                let data = data.clone();
+                let mut ops = vec![Op::Eval {
+                    dst,
+                    expr: RExpr::New(Box::new(RExpr::Global("RegExp".into())), vec![data[0].to_rexpr(), data[1].to_rexpr()]),
+                }];
+                if data[2] != Abs::Num(JsNum::int(0)) {
+                    let li = match &data[2] {
+                        Abs::Ref(_) => RExpr::Num(JsNum::int(0)),
+                        v => v.to_rexpr(),
+                    };
+                    ops.push(Op::SetProp { obj: RExpr::Var(dst), key: "lastIndex".into(), val: li });
+                }
+                fills.extend(ops);
             }
             HeapObj::Builtin { kind, data } => {
                 let expr = if let Some(e) = intrinsic_method_expr(kind) {
@@ -9057,7 +9445,16 @@ impl Js {
                     }
                     return dyn_;
                 }
-                _ => return true,
+                // An instruction the dry run cannot execute (a call): decide by
+                // what this loop's condition has been when it actually ran:
+                // dynamic if it ever was, static if it always was so far.
+                _ => {
+                    let head = s.top().pc;
+                    return match self.loop_cond_seen.borrow().get(&head) {
+                        Some(&dynamic) => dynamic,
+                        None => true,
+                    };
+                }
             }
             probe.top_mut().pc += 1;
         }
@@ -9926,7 +10323,8 @@ impl Js {
                 | Instr::PushNewTarget
                 | Instr::GetIter
                 | Instr::IterClose
-                | Instr::Yield => panic!(
+                | Instr::Yield
+                | Instr::NewRegExp { .. } => panic!(
                     "the Rust reference interpreter does not model property definitions or \
                      prototypes; validate such programs with the Node oracle"
                 ),
@@ -10363,6 +10761,8 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &[CHeap]) -> JsVal
 /// a parenthesized JS expression. Shared by the IR dump and the JS code emitter.
 pub fn render_opaque(op: &str, parts: &[String]) -> String {
     match parts {
+        // A template literal's `ToString`.
+        [a] if op == TEMPLATE_TO_STRING => format!("`${{{a}}}`"),
         [a] if op.chars().next().is_some_and(|c| c.is_alphabetic()) => format!("({op} {a})"),
         [a] => format!("({op}{a})"),
         [a, b] => format!("({a} {op} {b})"),

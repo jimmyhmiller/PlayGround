@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use partial::js::{
     Bop, Clause, Expr, FnKind, FuncDef, PropDef, PropKey, Stmt, ATTR_CONFIGURABLE, ATTR_ENUMERABLE, ATTR_WRITABLE,
+    TEMPLATE_TO_STRING,
 };
 use partial::jsnum::JsNum;
 
@@ -917,6 +918,117 @@ impl Compiler {
             }
         }
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(acc))))
+    }
+
+    /// An assignment used as an expression: its value is the value assigned
+    /// (for a destructuring assignment, the right-hand side). The target's
+    /// object and key are evaluated once, before the right-hand side.
+    fn lower_assign_expr(&mut self, a: &ast::AssignExpr, ctx: &mut FnCtx) -> R<Expr> {
+        let mut stmts = Vec::new();
+        // The target as a reader and a writer, with its base evaluated once.
+        enum Target {
+            Name(String),
+            Prop(usize, String),
+            Index(usize, usize),
+        }
+        let target = match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(b)) => Target::Name(b.id.sym.to_string()),
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => {
+                let o = self.lower_expr(&m.obj, ctx)?;
+                let ob = ctx.fresh_slot();
+                stmts.push(Stmt::Let(ob, o));
+                match &m.prop {
+                    ast::MemberProp::Ident(id) => Target::Prop(ob, id.sym.to_string()),
+                    ast::MemberProp::Computed(c) => {
+                        let k = self.lower_expr(&c.expr, ctx)?;
+                        let kb = ctx.fresh_slot();
+                        stmts.push(Stmt::Let(kb, k));
+                        Target::Index(ob, kb)
+                    }
+                    ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+                }
+            }
+            ast::AssignTarget::Pat(p) => {
+                if !matches!(a.op, ast::AssignOp::Assign) {
+                    return Err("invalid compound assignment to a pattern".into());
+                }
+                let pat: ast::Pat = match p {
+                    ast::AssignTargetPat::Array(x) => ast::Pat::Array(x.clone()),
+                    ast::AssignTargetPat::Object(x) => ast::Pat::Object(x.clone()),
+                    ast::AssignTargetPat::Invalid(_) => return Err("invalid assignment target".into()),
+                };
+                let v = self.lower_expr(&a.right, ctx)?;
+                let t = ctx.fresh_slot();
+                stmts.push(Stmt::Let(t, v));
+                self.bind_pat(&pat, Expr::Var(t), BindKind::Assign, ctx, &mut stmts)?;
+                return Ok(Expr::Seq(stmts, Box::new(Expr::Var(t))));
+            }
+            _ => return Err("unsupported assignment target".into()),
+        };
+        let read = |this: &mut Self, ctx: &mut FnCtx, t: &Target| -> R<Expr> {
+            Ok(match t {
+                Target::Name(n) => this.lower_ident(n, ctx)?,
+                Target::Prop(ob, k) => Expr::Get(Box::new(Expr::Var(*ob)), k.clone()),
+                Target::Index(ob, kb) => Expr::Index(Box::new(Expr::Var(*ob)), Box::new(Expr::Var(*kb))),
+            })
+        };
+        let write = |this: &mut Self, ctx: &mut FnCtx, t: &Target, v: Expr, out: &mut Vec<Stmt>| match t {
+            Target::Name(n) => this.assign_name(n, v, ctx, out),
+            Target::Prop(ob, k) => out.push(Stmt::SetProp(Expr::Var(*ob), k.clone(), v)),
+            Target::Index(ob, kb) => out.push(Stmt::SetIndex(Expr::Var(*ob), Expr::Var(*kb), v)),
+        };
+        let t = ctx.fresh_slot();
+        let logical = match a.op {
+            ast::AssignOp::AndAssign => Some("&&"),
+            ast::AssignOp::OrAssign => Some("||"),
+            ast::AssignOp::NullishAssign => Some("??"),
+            _ => None,
+        };
+        if let Some(op) = logical {
+            // `x op= e`: assign only when `x` does not decide the result.
+            let cur = read(self, ctx, &target)?;
+            stmts.push(Stmt::Let(t, cur));
+            let cond = match op {
+                "&&" => Expr::Var(t),
+                "||" => Expr::Opaque("!".into(), vec![Expr::Var(t)]),
+                _ => Expr::Opaque("==".into(), vec![Expr::Var(t), Expr::Null]),
+            };
+            let mut arm = Vec::new();
+            let v = match &target {
+                Target::Name(n) => self.lower_named(&a.right, &n.clone(), ctx)?,
+                _ => self.lower_expr(&a.right, ctx)?,
+            };
+            arm.push(Stmt::Set(t, v));
+            write(self, ctx, &target, Expr::Var(t), &mut arm);
+            stmts.push(Stmt::If(cond, arm, vec![]));
+            return Ok(Expr::Seq(stmts, Box::new(Expr::Var(t))));
+        }
+        let combine: Option<Combine> = match a.op {
+            ast::AssignOp::Assign => None,
+            ast::AssignOp::AddAssign => Some(Combine::Bin(Bop::Add)),
+            ast::AssignOp::SubAssign => Some(Combine::Bin(Bop::Sub)),
+            ast::AssignOp::MulAssign => Some(Combine::Bin(Bop::Mul)),
+            ast::AssignOp::DivAssign => Some(Combine::Opaque("/")),
+            ast::AssignOp::ModAssign => Some(Combine::Opaque("%")),
+            ast::AssignOp::ExpAssign => Some(Combine::Opaque("**")),
+            ast::AssignOp::BitAndAssign => Some(Combine::Bin(Bop::BitAnd)),
+            ast::AssignOp::BitOrAssign => Some(Combine::Bin(Bop::BitOr)),
+            ast::AssignOp::BitXorAssign => Some(Combine::Bin(Bop::BitXor)),
+            ast::AssignOp::LShiftAssign => Some(Combine::Bin(Bop::Shl)),
+            ast::AssignOp::RShiftAssign => Some(Combine::Bin(Bop::Shr)),
+            ast::AssignOp::ZeroFillRShiftAssign => Some(Combine::Bin(Bop::UShr)),
+            _ => unreachable!("logical assignment handled above"),
+        };
+        // (A compound assignment reads the target before the right side.)
+        let cur = if combine.is_some() { Some(read(self, ctx, &target)?) } else { None };
+        let rhs = match (&target, &combine) {
+            (Target::Name(n), None) => self.lower_named(&a.right, &n.clone(), ctx)?,
+            _ => self.lower_expr(&a.right, ctx)?,
+        };
+        let v = combine_assign(&combine, rhs, || cur.unwrap());
+        stmts.push(Stmt::Let(t, v));
+        write(self, ctx, &target, Expr::Var(t), &mut stmts);
+        Ok(Expr::Seq(stmts, Box::new(Expr::Var(t))))
     }
 
     /// `this` in the current function (the captured lexical `this` if any).
@@ -2127,7 +2239,25 @@ impl Compiler {
                 let alt = self.lower_expr(&c.alt, ctx)?;
                 Ok(Expr::Opaque("?:".to_string(), vec![test, cons, alt]))
             }
-            ast::Expr::Tpl(_) => Err("template literals are not supported".into()),
+            // `a${x}b`: the cooked strings and each substitution's `ToString`.
+            ast::Expr::Tpl(t) => {
+                let cooked = |q: &ast::TplElement| -> R<String> {
+                    q.cooked
+                        .as_ref()
+                        .map(|c| c.to_string_lossy().into_owned())
+                        .ok_or_else(|| "a template with an invalid escape".to_string())
+                };
+                let mut acc = Expr::Str(cooked(&t.quasis[0])?);
+                for (i, e) in t.exprs.iter().enumerate() {
+                    let v = Expr::Opaque(TEMPLATE_TO_STRING.into(), vec![self.lower_expr(e, ctx)?]);
+                    acc = Expr::Bin(Bop::Add, Box::new(acc), Box::new(v));
+                    let q = cooked(&t.quasis[i + 1])?;
+                    if !q.is_empty() {
+                        acc = Expr::Bin(Bop::Add, Box::new(acc), Box::new(Expr::Str(q)));
+                    }
+                }
+                Ok(acc)
+            }
             ast::Expr::New(n) => {
                 let callee = self.lower_expr(&n.callee, ctx)?;
                 let mut args = Vec::new();
@@ -2243,7 +2373,16 @@ impl Compiler {
                 };
                 Ok(Expr::Update { place: Box::new(place), op, prefix: u.prefix })
             }
-            ast::Expr::Assign(_) => Err("assignment as an expression is not supported (use a statement)".into()),
+            ast::Expr::Assign(a) => self.lower_assign_expr(a, ctx),
+            // `a, b, c`: evaluate each, the value is the last.
+            ast::Expr::Seq(sq) => {
+                let mut stmts = Vec::new();
+                for e in &sq.exprs[..sq.exprs.len() - 1] {
+                    self.lower_expr_stmt(e, ctx, &mut stmts)?;
+                }
+                let last = self.lower_expr(sq.exprs.last().ok_or("empty sequence expression")?, ctx)?;
+                Ok(Expr::Seq(stmts, Box::new(last)))
+            }
             other => Err(format!("unsupported expression: {:?}", other)),
         }
     }
@@ -2892,7 +3031,7 @@ fn lower_lit(lit: &ast::Lit) -> R<Expr> {
         ast::Lit::Bool(b) => Ok(Expr::Bool(b.value)),
         ast::Lit::Null(_) => Ok(Expr::Null),
         ast::Lit::BigInt(_) => Err("BigInt literals are not supported".into()),
-        ast::Lit::Regex(_) => Err("regex literals are not supported".into()),
+        ast::Lit::Regex(r) => Ok(Expr::Regex(r.exp.to_string(), r.flags.to_string())),
         ast::Lit::JSXText(_) => Err("JSX is not supported".into()),
     }
 }

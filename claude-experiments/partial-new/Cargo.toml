@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 im = "15"
+regress = { version = "0.11", features = ["utf16"] }
 
 [workspace]
 members = ["js-frontend", "playground/wasm"]

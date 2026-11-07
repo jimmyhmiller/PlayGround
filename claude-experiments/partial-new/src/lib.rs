@@ -12,4 +12,5 @@ pub mod fun;
 pub mod imp;
 pub mod js;
 pub mod jsnum;
+pub mod jsregex;
 pub mod residual;
