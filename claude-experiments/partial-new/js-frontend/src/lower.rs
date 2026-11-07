@@ -28,8 +28,13 @@ type R<T> = Result<T, String>;
 /// `function main(input) { ... }` entry.
 pub fn compile(src: &str) -> R<Vec<FuncDef>> {
     let module = crate::parse(src)?;
+    let script_strict = {
+        let stmts: Vec<ast::Stmt> =
+            module.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s.clone()) } else { None }).collect();
+        has_use_strict(&stmts)
+    };
     let mut c = Compiler::default();
-    let (module_body, explicit_main) = c.collect_fns(&module)?;
+    let (module_body, explicit_main) = c.collect_fns(&module, script_strict)?;
     if explicit_main && !module_body.is_empty() {
         // A whole script: its top-level code runs first, then `main(input)`.
         // The script is one function (top-level declarations are its locals
@@ -52,8 +57,9 @@ pub fn compile(src: &str) -> R<Vec<FuncDef>> {
         });
         stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(call)) }));
         c.name_to_fid.insert("main".to_string(), 0);
-        c.decls.push(DeclFn { name: "main".to_string(), function: None, module_body: Some(stmts) });
+        c.decls.push(DeclFn { name: "main".to_string(), strict: script_strict, function: None, module_body: Some(stmts) });
         c.script_input = true;
+        c.add_prelude()?;
         c.lower_declared()?;
         return Ok(c.finish());
     }
@@ -62,12 +68,34 @@ pub fn compile(src: &str) -> R<Vec<FuncDef>> {
         // Synthesize `main` from the program's top-level statements.
         let fid = c.decls.len();
         c.name_to_fid.insert("main".to_string(), fid);
-        c.decls.push(DeclFn { name: "main".to_string(), function: None, module_body: Some(module_body) });
+        c.decls.push(DeclFn { name: "main".to_string(), strict: script_strict, function: None, module_body: Some(module_body) });
     } else {
         return Err("no `function main(input)` and no top-level code to specialize".into());
     }
+    c.add_prelude()?;
     c.lower_declared()?;
     Ok(c.finish())
+}
+
+/// The self-hosted built-ins (see `prelude.js`).
+const PRELUDE: &str = include_str!("prelude.js");
+
+/// Does this body begin with a `"use strict"` directive?
+fn has_use_strict(stmts: &[ast::Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            ast::Stmt::Expr(e) => match &*e.expr {
+                ast::Expr::Lit(ast::Lit::Str(st)) => {
+                    if st.value == *"use strict" {
+                        return true;
+                    }
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn leak(s: String) -> &'static str {
@@ -82,6 +110,9 @@ const SCRIPT_INPUT: &str = "%input";
 struct Compiler {
     /// Whole-script mode: the entry's parameter is `SCRIPT_INPUT`.
     script_input: bool,
+    /// The top-level function being lowered is strict code (inherited by the
+    /// functions nested in it).
+    strict_now: bool,
     /// Declared top-level functions, cloned from the module, indexed by fid.
     decls: Vec<DeclFn>,
     name_to_fid: HashMap<String, usize>,
@@ -92,6 +123,8 @@ struct Compiler {
 
 struct DeclFn {
     name: String,
+    /// Strict-mode code (a directive in it or around it).
+    strict: bool,
     /// A real declared function, or `None` for the synthetic module `main`
     /// (whose body is the program's top-level statements).
     function: Option<ast::Function>,
@@ -147,6 +180,8 @@ struct FnCtx {
     /// Enclosing labels: name, the index its statement's break target has
     /// in the break stack, and for a loop its index among the loops.
     labels: Vec<(String, usize, Option<usize>)>,
+    /// Strict-mode code.
+    strict: bool,
 }
 
 /// What lowering a class constructor needs to know.
@@ -205,6 +240,7 @@ impl FnCtx {
             name_hint: None,
             iter_stack: Vec::new(),
             labels: Vec::new(),
+            strict: false,
         }
     }
     /// The slot for this function's `arguments`, reserving one on first use.
@@ -291,7 +327,7 @@ impl Compiler {
     /// Register top-level function declarations and gather the remaining
     /// top-level statements (the module body: `var`s, IIFEs, expression
     /// statements) into `module_body` for a synthetic `main`.
-    fn collect_fns(&mut self, module: &ast::Module) -> R<(Vec<ast::Stmt>, bool)> {
+    fn collect_fns(&mut self, module: &ast::Module, script_strict: bool) -> R<(Vec<ast::Stmt>, bool)> {
         let mut module_body: Vec<ast::Stmt> = Vec::new();
         let mut explicit_main = false;
         for item in &module.body {
@@ -306,8 +342,10 @@ impl Compiler {
                     }
                     let fid = self.decls.len();
                     self.name_to_fid.insert(name.clone(), fid);
+                    let strict = script_strict || f.function.body.as_ref().is_some_and(|b| has_use_strict(&b.stmts));
                     self.decls.push(DeclFn {
                         name,
+                        strict,
                         function: Some((*f.function).clone()),
                         module_body: None,
                     });
@@ -322,9 +360,24 @@ impl Compiler {
         Ok((module_body, explicit_main))
     }
 
+    /// Add the prelude's functions as top-level functions (strict code).
+    fn add_prelude(&mut self) -> R<()> {
+        let module = crate::parse(PRELUDE)?;
+        for item in &module.body {
+            if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) = item {
+                let name = f.ident.sym.to_string();
+                let fid = self.decls.len();
+                self.name_to_fid.insert(name.clone(), fid);
+                self.decls.push(DeclFn { name, strict: true, function: Some((*f.function).clone()), module_body: None });
+            }
+        }
+        Ok(())
+    }
+
     fn lower_declared(&mut self) -> R<()> {
         for i in 0..self.decls.len() {
             let name = self.decls[i].name.clone();
+            self.strict_now = self.decls[i].strict;
             let (nslots, nparams, arguments_slot, body) = match self.decls[i].function.clone() {
                 Some(func) => self.lower_fn(&func)?,
                 None => {
@@ -340,7 +393,7 @@ impl Compiler {
                 slot_names: vec![],
                 arguments_slot,
                 kind: FnKind::Normal,
-                strict: false,
+                strict: self.decls[i].strict,
                 body,
             });
         }
@@ -352,6 +405,7 @@ impl Compiler {
     /// top-level `var`s and code run in order.
     fn lower_module_main(&mut self, stmts: &[ast::Stmt]) -> R<(usize, usize, Option<usize>, Vec<Stmt>)> {
         let mut ctx = FnCtx::new(HashSet::new());
+        ctx.strict = self.strict_now;
         let pname = if self.script_input { SCRIPT_INPUT } else { "input" };
         let input = ast::Pat::Ident(ast::BindingIdent::from(ast::Ident::new_no_ctxt(pname.into(), Default::default())));
         let body = self.lower_function_body(&mut ctx, &[&input], stmts, false)?;
@@ -1132,6 +1186,7 @@ impl Compiler {
             None => return Err("function without a body".into()),
         };
         let mut ctx = FnCtx::new(HashSet::new());
+        ctx.strict = self.strict_now;
         let params: Vec<&ast::Pat> = function.params.iter().map(|p| &p.pat).collect();
         let nparams = params.len();
         let body = self.lower_function_body(&mut ctx, &params, &block.stmts, false)?;
@@ -1189,6 +1244,12 @@ impl Compiler {
 
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.ctor = opts.ctor;
+        let own_directive = match &body {
+            ArrowBody::Block(st) => has_use_strict(st),
+            ArrowBody::BlockOwned(st) => has_use_strict(st),
+            _ => false,
+        };
+        ctx.strict = opts.strict || enclosing.strict || own_directive;
         for (name, boxed) in &captures {
             ctx.declare_boxed(name, *boxed); // captured slots first; cell from enclosing
         }
@@ -1235,7 +1296,7 @@ impl Compiler {
             slot_names: vec![],
             arguments_slot: ctx.arguments_slot,
             kind,
-            strict: opts.strict,
+            strict: ctx.strict,
             body: stmts,
         });
         Ok((fid, captures))

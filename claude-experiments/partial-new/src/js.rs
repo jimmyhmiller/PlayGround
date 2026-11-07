@@ -2166,6 +2166,8 @@ pub struct Js {
     fn_kinds: Vec<FnKind>,
     /// The top-level functions mentioned by `PushFunc`, ascending.
     pushed_fns: Vec<usize>,
+    /// Self-hosted array methods (`__pe_Array_<m>` in the prelude), by name.
+    array_prelude: HashMap<String, usize>,
     /// Per function, the top-level functions its code can name, directly or
     /// through the functions it names (transitively). Code that runs at
     /// runtime can change exactly these functions' objects.
@@ -2559,6 +2561,11 @@ impl Js {
             arguments_slot,
             fn_kinds: program.iter().map(|f| f.kind).collect(),
             pushed_fns,
+            array_prelude: program
+                .iter()
+                .enumerate()
+                .filter_map(|(fid, f)| f.name.strip_prefix("__pe_Array_").map(|m| (m.to_string(), fid)))
+                .collect(),
             fn_reach,
             materialized_fids: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             exposed_fns: std::cell::RefCell::new(std::collections::BTreeSet::new()),
@@ -4069,6 +4076,24 @@ impl Client for Js {
                                 });
                                 return self.push(s, Abs::Ref(baddr));
                             }
+                            // A self-hosted method: `Array.prototype.<k>`. Unfolded
+                            // only under static control, where it terminates with
+                            // the (static) array; under dynamic control the
+                            // call stays a runtime call (the array escapes), so a
+                            // data-driven loop or recursion cannot keep building
+                            // fresh static arrays through it.
+                            //
+                            // Built-ins fold under static control. Under dynamic
+                            // control (a loop or recursion following runtime
+                            // data) the array escapes and the call happens at
+                            // runtime instead: folding there makes fresh static
+                            // arrays that multiply the specializer's states
+                            // without bound (a specializer running over an
+                            // unknown program walks its static tables this way).
+                            if self.array_prelude.contains_key(k.as_str()) && self.may_fold_builtins(s) {
+                                let baddr = s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{k}"), data: vec![] });
+                                return self.push(s, Abs::Ref(baddr));
+                            }
                             k != "length"
                         }
                         // A modeled iterator's `next` (called with the iterator
@@ -4762,6 +4787,17 @@ impl Client for Js {
                         }
                     }
                 }
+                if op == "typeof" && operands.len() == 1 {
+                    if let Abs::Ref(a) = &operands[0] {
+                        let t = match &s.heap[a] {
+                            HeapObj::Closure { .. } => "function",
+                            HeapObj::Builtin { kind, .. } if kind.contains(".prototype.") || kind.starts_with("Array.") => "function",
+                            HeapObj::Builtin { .. } => "object",
+                            _ => "object",
+                        };
+                        return self.push(s, Abs::Str(t.to_string()));
+                    }
+                }
                 if op == "instanceof" && operands.len() == 2 {
                     if let Some(b) = self.static_instanceof(s, &operands[0], &operands[1]) {
                         return self.push(s, Abs::Bool(b));
@@ -4810,6 +4846,9 @@ impl Client for Js {
                             s.top_mut().ostack.pop().unwrap()
                         };
                         let r = c.to_rexpr();
+                        if std::env::var_os("DYNBR_DEBUG").is_some() {
+                            eprintln!("[DYNBR] {} pc={} cond={:?}", self.names[s.top().func], pc, r);
+                        }
                         // Every inlined activation on the stack has now branched
                         // dynamically: remember its context (see `do_call`).
                         {
@@ -6074,6 +6113,34 @@ impl Js {
             return Step::Continue;
         }
 
+        // An array method on a modeled array: one atomic step when it needs no
+        // user code (`slice`, `indexOf`, ...); otherwise its self-hosted
+        // prelude function runs with the array as `this`.
+        if let (Abs::Ref(addr), Abs::Ref(recv)) = (&callee, &this) {
+            if let (HeapObj::Builtin { kind, .. }, HeapObj::Array(_)) = (&s.heap[addr], &s.heap[recv]) {
+                if let Some(m) = kind.strip_prefix("Array.prototype.") {
+                    let (m, recv) = (m.to_string(), *recv);
+                    if let Some(v) = self.try_array_native(s, &m, recv, &args, pc) {
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                        return Step::Continue;
+                    }
+                    let m = m.as_str();
+                    // (Self-hosted with user callbacks: unfolded only under
+                    // static control, where it terminates with the static
+                    // array; under dynamic control a data-driven loop or
+                    // recursion could keep building fresh static arrays
+                    // through it, so the call stays a runtime call.)
+                    if let (Some(&fid), false) = (self.array_prelude.get(m), s.top().dyn_ctl) {
+                        let f = s.alloc(HeapObj::closure(fid, vec![]));
+                        let n = args.len();
+                        s.top_mut().ostack.push(Abs::Ref(f));
+                        s.top_mut().ostack.extend(args);
+                        return self.do_call(s, n, pc, out, this, ret, Abs::Undef);
+                    }
+                }
+            }
+        }
         // A modeled iterator's `next()`: advance it and return `{value, done}`.
         if let Abs::Ref(addr) = &callee {
             if let HeapObj::Builtin { kind, .. } = &s.heap[addr] {
@@ -6247,6 +6314,22 @@ impl Js {
             }
         }
         if let Abs::Dyn(RExpr::Global(g)) = &callee {
+            // `String(v)` / `Number(v)` / `Boolean(v)` called (not
+            // constructed) on a value whose conversion is static.
+            let folded = match (g.as_str(), args.first()) {
+                ("String", None) => Some(Abs::Str(String::new())),
+                ("String", Some(v)) => self.to_string_static(s, v).map(Abs::Str),
+                ("Number", None) => Some(Abs::Num(JsNum::int(0))),
+                ("Number", Some(v)) => self.to_number_static(s, v).map(Abs::Num),
+                ("Boolean", None) => Some(Abs::Bool(false)),
+                ("Boolean", Some(v)) => v.truthy().map(Abs::Bool),
+                _ => None,
+            };
+            if let Some(v) = folded {
+                s.top_mut().pc += 1;
+                self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                return Step::Continue;
+            }
             if g == "__pe_forInKeys" {
                 if let Some(keys) = self.for_in_keys(s, args.first().unwrap_or(&Abs::Undef)) {
                     let a = s.alloc(HeapObj::Array(keys.into_iter().map(Abs::Str).collect()));
@@ -6762,6 +6845,206 @@ impl Js {
                 match self.json_stringify(s, &arg(0), &mut out, &mut stack)? {
                     true => Some(Abs::Str(out)),
                     false => Some(Abs::Undef),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether array built-ins fold in the current activation: under static
+    /// control and outside recursion. A recursive walk that rebuilds arrays
+    /// with them (`f(xs.slice(1))`, `[x].concat(env)`) under a specializer's
+    /// unknown input multiplies its static work and states; there, as under
+    /// dynamic control, the array escapes and the call happens at runtime.
+    fn may_fold_builtins(&self, s: &State) -> bool {
+        let f = s.top();
+        !f.dyn_ctl && !self.is_recursive[f.func] && !s.frames[..s.frames.len() - 1].iter().any(|g| g.func == f.func)
+    }
+
+    /// An `Array.prototype` method that runs no user code, on the modeled
+    /// array at `recv`, with static arguments: the result in one step, or
+    /// `None` (then the self-hosted version runs). Same algorithms as the
+    /// prelude (`prelude.js`).
+    fn try_array_native(&self, s: &mut State, m: &str, recv: usize, args: &[Abs], pc: usize) -> Option<Abs> {
+        let HeapObj::Array(xs) = s.heap[&recv].clone() else { return None };
+        let len = xs.len() as f64;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Abs::Undef);
+        // `ToIntegerOrInfinity` of a static argument, relative to `len`.
+        let relative = |v: &Abs, dflt: f64| -> Option<f64> {
+            if *v == Abs::Undef {
+                return Some(dflt);
+            }
+            let n = to_integer_or_inf(prim_to_number(v)?.f());
+            Some(if n < 0.0 { (len + n).max(0.0) } else { n.min(len) })
+        };
+        let new_array = |s: &mut State, elems: Vec<Abs>| -> Abs {
+            let a = s.alloc(HeapObj::Array(elems));
+            self.creation_pc.borrow_mut().insert(a, pc);
+            Abs::Ref(a)
+        };
+        // Static-value equality for searches: `None` if undecidable.
+        let strict_eq = |a: &Abs, b: &Abs| -> Option<bool> {
+            if a.is_dynamic() || b.is_dynamic() {
+                return None;
+            }
+            Some(static_strict_eq(a, b))
+        };
+        match m {
+            "slice" => {
+                let k = relative(&arg(0), 0.0)? as usize;
+                let fin = relative(&arg(1), len)? as usize;
+                Some(new_array(s, if fin > k { xs[k..fin].to_vec() } else { vec![] }))
+            }
+            "concat" => {
+                let mut out = xs.clone();
+                for a in args {
+                    match a {
+                        Abs::Ref(r) => match &s.heap[r] {
+                            HeapObj::Array(ys) => out.extend(ys.iter().cloned()),
+                            // (A non-array object could be `Symbol.isConcatSpreadable`.)
+                            HeapObj::Object { .. } => return None,
+                            _ => out.push(a.clone()),
+                        },
+                        Abs::Dyn(_) => return None, // might be an array
+                        _ => out.push(a.clone()),
+                    }
+                }
+                Some(new_array(s, out))
+            }
+            "indexOf" | "includes" => {
+                let k = relative(&arg(1), 0.0)? as usize;
+                let search = arg(0);
+                for (i, x) in xs.iter().enumerate().skip(k) {
+                    let eq = if m == "includes" {
+                        // SameValueZero: NaN matches NaN.
+                        match (x, &search) {
+                            (Abs::Num(a), Abs::Num(b)) if a.f().is_nan() && b.f().is_nan() => Some(true),
+                            _ => strict_eq(x, &search),
+                        }
+                    } else {
+                        strict_eq(x, &search)
+                    };
+                    match eq? {
+                        true => {
+                            return Some(if m == "includes" { Abs::Bool(true) } else { Abs::Num(JsNum::int(i as i64)) })
+                        }
+                        false => {}
+                    }
+                }
+                Some(if m == "includes" { Abs::Bool(false) } else { Abs::Num(JsNum::int(-1)) })
+            }
+            "lastIndexOf" => {
+                let search = arg(0);
+                let start = if args.len() > 1 {
+                    let n = to_integer_or_inf(prim_to_number(&arg(1))?.f());
+                    if n < 0.0 { len + n } else { n.min(len - 1.0) }
+                } else {
+                    len - 1.0
+                };
+                let mut k = start;
+                while k >= 0.0 {
+                    if strict_eq(&xs[k as usize], &search)? {
+                        return Some(Abs::Num(JsNum(k)));
+                    }
+                    k -= 1.0;
+                }
+                Some(Abs::Num(JsNum::int(-1)))
+            }
+            "join" | "toString" => {
+                let sep = match (m, arg(0)) {
+                    ("toString", _) | (_, Abs::Undef) => ",".to_string(),
+                    (_, v) => self.to_string_static(s, &v)?,
+                };
+                let mut out = String::new();
+                for (i, x) in xs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(&sep);
+                    }
+                    match x {
+                        Abs::Undef | Abs::Null => {}
+                        x => out.push_str(&self.to_string_static(s, x)?),
+                    }
+                }
+                Some(Abs::Str(out))
+            }
+            "at" => {
+                let n = to_integer_or_inf(prim_to_number(&arg(0))?.f());
+                let k = if n < 0.0 { len + n } else { n };
+                Some(if k >= 0.0 && k < len { xs[k as usize].clone() } else { Abs::Undef })
+            }
+            "reverse" => {
+                let mut ys = xs.clone();
+                ys.reverse();
+                *s.heap.get_mut(&recv).unwrap() = HeapObj::Array(ys);
+                Some(Abs::Ref(recv))
+            }
+            "toReversed" => {
+                let mut ys = xs.clone();
+                ys.reverse();
+                Some(new_array(s, ys))
+            }
+            "fill" => {
+                let k = relative(&arg(1), 0.0)? as usize;
+                let fin = relative(&arg(2), len)? as usize;
+                let mut ys = xs.clone();
+                for y in ys.iter_mut().take(fin).skip(k) {
+                    *y = arg(0);
+                }
+                *s.heap.get_mut(&recv).unwrap() = HeapObj::Array(ys);
+                Some(Abs::Ref(recv))
+            }
+            "flat" => {
+                let depth = match arg(0) {
+                    Abs::Undef => 1.0,
+                    v => to_integer_or_inf(prim_to_number(&v)?.f()),
+                };
+                fn flatten(s: &State, out: &mut Vec<Abs>, xs: &[Abs], depth: f64) -> Option<()> {
+                    for x in xs {
+                        match x {
+                            Abs::Ref(r) if depth > 0.0 => match &s.heap[r] {
+                                HeapObj::Array(ys) => flatten(s, out, ys, depth - 1.0)?,
+                                _ => out.push(x.clone()),
+                            },
+                            Abs::Dyn(_) if depth > 0.0 => return None, // might be an array
+                            _ => out.push(x.clone()),
+                        }
+                    }
+                    Some(())
+                }
+                let mut out = vec![];
+                flatten(s, &mut out, &xs, depth)?;
+                Some(new_array(s, out))
+            }
+            "push" => {
+                let mut ys = xs.clone();
+                ys.extend(args.iter().cloned());
+                let n = ys.len();
+                *s.heap.get_mut(&recv).unwrap() = HeapObj::Array(ys);
+                Some(Abs::Num(JsNum::int(n as i64)))
+            }
+            // Without a comparator, elements compare as strings (`undefined`
+            // last); a stable sort.
+            "sort" | "toSorted" if arg(0) == Abs::Undef => {
+                let mut keyed: Vec<(Option<String>, Abs)> = Vec::new();
+                for x in &xs {
+                    let k = match x {
+                        Abs::Undef => None,
+                        x => Some(self.to_string_static(s, x)?),
+                    };
+                    keyed.push((k, x.clone()));
+                }
+                keyed.sort_by(|(a, _), (b, _)| match (a, b) {
+                    (None, None) => std::cmp::Ordering::Equal,
+                    (None, _) => std::cmp::Ordering::Greater,
+                    (_, None) => std::cmp::Ordering::Less,
+                    (Some(a), Some(b)) => a.encode_utf16().cmp(b.encode_utf16()),
+                });
+                let ys: Vec<Abs> = keyed.into_iter().map(|(_, v)| v).collect();
+                if m == "sort" {
+                    *s.heap.get_mut(&recv).unwrap() = HeapObj::Array(ys);
+                    Some(Abs::Ref(recv))
+                } else {
+                    Some(new_array(s, ys))
                 }
             }
             _ => None,
@@ -8135,6 +8418,17 @@ impl Js {
                     let v = self.get_index(&probe, &a, &i);
                     probe.top_mut().ostack.push(v);
                 }
+                Instr::PushThis => {
+                    let t = probe.top().this.clone();
+                    let t = match t {
+                        Abs::Undef | Abs::Null if !self.fn_strict[probe.top().func] => {
+                            Abs::Dyn(RExpr::Global("globalThis".to_string()))
+                        }
+                        t => t,
+                    };
+                    probe.top_mut().ostack.push(t);
+                }
+                Instr::PushGlobal(g) => probe.top_mut().ostack.push(Abs::Dyn(RExpr::Global(g.clone()))),
                 // Pure pass-through operators fold on static operands (`!done`,
                 // `a == null`); anything else needs the real step.
                 Instr::OpaqueOp { op, arity } if op != "in" && op != "instanceof" => {
