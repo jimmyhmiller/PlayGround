@@ -634,6 +634,14 @@ impl Compiler {
         let is_var = matches!(v.kind, ast::VarDeclKind::Var);
         for d in &v.decls {
             let name = pat_ident(&d.name)?;
+            // `var x = c ? a : b` is an `if` (see `lower_cond_assign`).
+            if let (true, Some(e)) = (is_var && !ctx.boxed_set.contains(name), &d.init) {
+                if is_cond(e) {
+                    let slot = ctx.declare_var(name);
+                    self.lower_cond_assign(e, ctx, &|v| Stmt::Set(slot, v), out)?;
+                    continue;
+                }
+            }
             let init = match &d.init {
                 Some(e) => Some(self.lower_expr(e, ctx)?),
                 None => None,
@@ -663,6 +671,39 @@ impl Compiler {
             }
         }
         Ok(())
+    }
+
+    /// Lower `target = test ? cons : alt` (nested ternaries in the arms too) as
+    /// `if (test) target = cons; else target = alt;`. A ternary assigned to a
+    /// local is a two-way branch exactly like an `if`, so it gets the `if`
+    /// treatment: control splits on a dynamic test and the arms rejoin with the
+    /// usual join generalization, which keeps a static dispatch variable (an
+    /// interpreter's `pc = c ? L1 : L2`) static on both paths instead of turning
+    /// it into one dynamic value. `assign` builds the store for one arm's value.
+    fn lower_cond_assign(
+        &mut self,
+        e: &ast::Expr,
+        ctx: &mut FnCtx,
+        assign: &dyn Fn(Expr) -> Stmt,
+        out: &mut Vec<Stmt>,
+    ) -> R<()> {
+        match e {
+            ast::Expr::Paren(p) => self.lower_cond_assign(&p.expr, ctx, assign, out),
+            ast::Expr::Cond(c) => {
+                let test = self.lower_expr(&c.test, ctx)?;
+                let mut cons = vec![];
+                self.lower_cond_assign(&c.cons, ctx, assign, &mut cons)?;
+                let mut alt = vec![];
+                self.lower_cond_assign(&c.alt, ctx, assign, &mut alt)?;
+                out.push(Stmt::If(test, cons, alt));
+                Ok(())
+            }
+            other => {
+                let v = self.lower_expr(other, ctx)?;
+                out.push(assign(v));
+                Ok(())
+            }
+        }
     }
 
     fn lower_try(&mut self, t: &ast::TryStmt, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
@@ -755,6 +796,19 @@ impl Compiler {
                     }
                     _ => return Err("`++`/`--` on an unsupported target".into()),
                 }
+            }
+            ast::Expr::Assign(a)
+                if matches!(a.op, ast::AssignOp::Assign)
+                    && is_cond(&a.right)
+                    && matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(bi))
+                        if matches!(ctx.resolve_binding(bi.id.sym.as_str()), Some(b) if !b.boxed)) =>
+            {
+                // `x = c ? a : b` on a local is an `if` (see `lower_cond_assign`).
+                let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(bi)) = &a.left else {
+                    unreachable!()
+                };
+                let slot = ctx.resolve_binding(bi.id.sym.as_str()).unwrap().slot;
+                self.lower_cond_assign(&a.right, ctx, &|v| Stmt::Set(slot, v), out)?;
             }
             ast::Expr::Assign(a) => {
                 let rhs = self.lower_expr(&a.right, ctx)?;
@@ -1202,6 +1256,15 @@ enum Combine {
 
 /// Build the value for `target <op>= rhs`. `cur` lazily constructs the read of
 /// the target (only needed for a compound op, not a plain `=`).
+/// Is `e` (through parentheses) a `?:` expression?
+fn is_cond(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::Paren(p) => is_cond(&p.expr),
+        ast::Expr::Cond(_) => true,
+        _ => false,
+    }
+}
+
 fn combine_assign(op: &Option<Combine>, rhs: Expr, cur: impl FnOnce() -> Expr) -> Expr {
     match op {
         None => rhs,
