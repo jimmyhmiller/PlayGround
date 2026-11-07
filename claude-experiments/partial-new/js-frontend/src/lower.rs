@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 
 use partial::js::{Bop, Clause, Expr, FnKind, FuncDef, Stmt};
 use partial::jsnum::JsNum;
+
+use crate::scope;
 use swc_ecma_ast as ast;
 
 type R<T> = Result<T, String>;
@@ -243,17 +245,51 @@ impl Compiler {
     /// top-level `var`s and code run in order.
     fn lower_module_main(&mut self, stmts: &[ast::Stmt]) -> R<(usize, usize, Option<usize>, Vec<Stmt>)> {
         let mut ctx = FnCtx::new(HashSet::new());
-        ctx.boxed_set = boxed_locals(&["input"], stmts);
-        if ctx.boxed_set.contains("input") {
-            ctx.boxed_params.insert("input".to_string());
-        }
-        ctx.declare("input");
-        hoist_vars(stmts, &mut ctx);
-        self.hoist_fn_decls(stmts, &mut ctx);
-        let mut body = self.boxed_cell_stmts(&ctx);
-        body.extend(self.lower_fn_decls(stmts, &mut ctx)?);
-        body.extend(self.lower_stmts(stmts, &mut ctx)?);
+        let input = ast::Pat::Ident(ast::BindingIdent::from(ast::Ident::new_no_ctxt("input".into(), Default::default())));
+        let body = self.lower_function_body(&mut ctx, &[&input], stmts, false)?;
         Ok((ctx.max_slot.max(1), 1, ctx.arguments_slot, body))
+    }
+
+    /// Set up a function's scope and lower its body: parameters (after any
+    /// captures the caller declared), hoisted `var`s and function
+    /// declarations, the boxed cells of captured-and-mutated bindings, the
+    /// `this` an arrow inside may capture, then the statements.
+    fn lower_function_body(
+        &mut self,
+        ctx: &mut FnCtx,
+        params: &[&ast::Pat],
+        stmts: &[ast::Stmt],
+        is_arrow: bool,
+    ) -> R<Vec<Stmt>> {
+        let info = scope::analyze(params, scope::Body::Stmts(stmts), is_arrow);
+        let param_names: Vec<&str> = params.iter().map(|p| pat_ident(p)).collect::<R<Vec<_>>>()?;
+        ctx.boxed_set = boxed_locals(&info, &param_names, &fn_decl_names(stmts));
+        for name in &param_names {
+            if ctx.boxed_set.contains(*name) {
+                ctx.boxed_params.insert(name.to_string());
+            }
+            ctx.declare(name);
+        }
+        hoist_vars(stmts, ctx);
+        // A boxed body-level `let`/`const`/`class` gets its cell at entry (a
+        // hoisted function may capture it before its declaration runs).
+        let mut lexical: Vec<&String> = info.top_lexical.iter().filter(|n| ctx.boxed_set.contains(*n)).collect();
+        lexical.sort();
+        for name in lexical {
+            ctx.declare_var(name);
+        }
+        self.hoist_fn_decls(stmts, ctx);
+        let mut body = Vec::new();
+        // An arrow inside uses this function's `this`: bind it to a local the
+        // arrow captures.
+        if !is_arrow && info.nested_free.contains(scope::LEXICAL_THIS) {
+            let slot = ctx.declare_var(scope::LEXICAL_THIS);
+            body.push(Stmt::Let(slot, Expr::This));
+        }
+        body.extend(self.boxed_cell_stmts(ctx));
+        body.extend(self.lower_fn_decls(stmts, ctx)?);
+        body.extend(self.lower_stmts(stmts, ctx)?);
+        Ok(body)
     }
 
     fn finish(mut self) -> Vec<FuncDef> {
@@ -336,21 +372,9 @@ impl Compiler {
             None => return Err("function without a body".into()),
         };
         let mut ctx = FnCtx::new(HashSet::new());
-        let param_names: Vec<&str> =
-            function.params.iter().map(|p| pat_ident(&p.pat)).collect::<R<Vec<_>>>()?;
-        ctx.boxed_set = boxed_locals(&param_names, &block.stmts);
-        for name in &param_names {
-            if ctx.boxed_set.contains(*name) {
-                ctx.boxed_params.insert(name.to_string());
-            }
-            ctx.declare(name);
-        }
-        let nparams = function.params.len();
-        hoist_vars(&block.stmts, &mut ctx);
-        self.hoist_fn_decls(&block.stmts, &mut ctx);
-        let mut body = self.boxed_cell_stmts(&ctx);
-        body.extend(self.lower_fn_decls(&block.stmts, &mut ctx)?);
-        body.extend(self.lower_stmts(&block.stmts, &mut ctx)?);
+        let params: Vec<&ast::Pat> = function.params.iter().map(|p| &p.pat).collect();
+        let nparams = params.len();
+        let body = self.lower_function_body(&mut ctx, &params, &block.stmts, false)?;
         Ok((ctx.max_slot.max(nparams), nparams, ctx.arguments_slot, body))
     }
 
@@ -373,21 +397,15 @@ impl Compiler {
     ) -> R<(usize, Vec<(String, bool)>)> {
         // free variables visible outside become captures (deterministic order),
         // each tagged with whether it is a boxed cell in the enclosing scope.
-        let free = match &body {
-            ArrowBody::Block(s) => free_vars(params, s),
-            ArrowBody::BlockOwned(s) => free_vars(params, s),
-            ArrowBody::Expr(e) => {
-                let mut used = HashSet::new();
-                used_in_expr(e, &mut used);
-                let mut bound = HashSet::new();
-                for p in params {
-                    bound_in_pat(p, &mut bound);
-                }
-                let mut f: Vec<String> = used.into_iter().filter(|n| !bound.contains(n)).collect();
-                f.sort();
-                f
-            }
-        };
+        let is_arrow = kind == FnKind::Arrow;
+        let param_refs: Vec<&ast::Pat> = params.iter().collect();
+        let free: Vec<String> = match &body {
+            ArrowBody::Block(s) => scope::analyze(&param_refs, scope::Body::Stmts(s), is_arrow).free,
+            ArrowBody::BlockOwned(s) => scope::analyze(&param_refs, scope::Body::Stmts(s), is_arrow).free,
+            ArrowBody::Expr(e) => scope::analyze(&param_refs, scope::Body::Expr(e), is_arrow).free,
+        }
+        .into_iter()
+        .collect();
         let visible = enclosing.visible_names();
         let captures: Vec<(String, bool)> = free
             .into_iter()
@@ -404,41 +422,20 @@ impl Compiler {
             ArrowBody::Expr(_) => Vec::new(),
         };
         let mut ctx = FnCtx::new(HashSet::new());
-        let param_names: Vec<&str> = params.iter().map(pat_ident).collect::<R<Vec<_>>>()?;
-        ctx.boxed_set = boxed_locals(&param_names, &own_body);
         for (name, boxed) in &captures {
             ctx.declare_boxed(name, *boxed); // captured slots first; cell from enclosing
-        }
-        for name in &param_names {
-            if ctx.boxed_set.contains(*name) {
-                ctx.boxed_params.insert(name.to_string());
-            }
-            ctx.declare(name);
         }
         let ncaptured = captures.len();
         let nparams = params.len();
         let stmts = match body {
-            ArrowBody::Block(stmts) => {
-                hoist_vars(stmts, &mut ctx);
-                self.hoist_fn_decls(stmts, &mut ctx);
-                let mut b = self.boxed_cell_stmts(&ctx);
-                b.extend(self.lower_fn_decls(stmts, &mut ctx)?);
-                b.extend(self.lower_stmts(stmts, &mut ctx)?);
-                b
-            }
-            ArrowBody::BlockOwned(stmts) => {
-                hoist_vars(&stmts, &mut ctx);
-                self.hoist_fn_decls(&stmts, &mut ctx);
-                let mut b = self.boxed_cell_stmts(&ctx);
-                b.extend(self.lower_fn_decls(&stmts, &mut ctx)?);
-                b.extend(self.lower_stmts(&stmts, &mut ctx)?);
-                b
-            }
+            ArrowBody::Block(stmts) => self.lower_function_body(&mut ctx, &param_refs, stmts, is_arrow)?,
+            ArrowBody::BlockOwned(stmts) => self.lower_function_body(&mut ctx, &param_refs, &stmts, is_arrow)?,
             ArrowBody::Expr(e) => {
-                let r = self.lower_expr(e, &mut ctx)?;
-                vec![Stmt::Return(r)]
+                let ret = ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(e.clone())) });
+                self.lower_function_body(&mut ctx, &param_refs, std::slice::from_ref(&ret), is_arrow)?
             }
         };
+        let _ = own_body;
         let fid = self.decls.len() + self.lifted.len();
         self.lifted.push(FuncDef {
             name: leak(format!("lambda#{fid}")),
@@ -667,10 +664,20 @@ impl Compiler {
                 }
             } else {
                 if ctx.boxed_set.contains(name) {
-                    return Err(format!(
-                        "`let`/`const` `{name}` is captured and mutated; only `var` \
-                         supports capture-by-reference in this subset"
-                    ));
+                    // A boxed body-level lexical binding: its cell was created
+                    // at entry (see `lower_function_body`).
+                    match ctx.scopes[0].get(name).copied() {
+                        Some(b) if b.boxed && ctx.scopes.len() == 1 => {
+                            out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), init.unwrap_or(Expr::Undefined)));
+                            continue;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "block-scoped `{name}` is captured and mutated inside a nested block; \
+                                 not supported yet (use `var` or move it to the function body)"
+                            ))
+                        }
+                    }
                 }
                 let slot = ctx.declare(name);
                 out.push(Stmt::Let(slot, init.unwrap_or(Expr::Undefined)));
@@ -1129,7 +1136,12 @@ impl Compiler {
                 }
                 Ok(Expr::New(Box::new(callee), args))
             }
-            ast::Expr::This(_) => Ok(Expr::This),
+            // Inside an arrow (or a function containing one), `this` is the
+            // captured local of the enclosing non-arrow function.
+            ast::Expr::This(_) => Ok(match ctx.resolve(scope::LEXICAL_THIS) {
+                Some(slot) => Expr::Var(slot),
+                None => Expr::This,
+            }),
             ast::Expr::Update(u) => {
                 // `place++` / `++place` used for its value.
                 let op = match u.op {
@@ -1218,6 +1230,11 @@ impl Compiler {
             }
             args.push(self.lower_expr(&a.expr, ctx)?);
         }
+        // Only a member-expression callee passes a receiver.
+        let is_member = matches!(&c.callee, ast::Callee::Expr(e) if matches!(unparen(e), ast::Expr::Member(_)));
+        if !is_member && matches!(callee, Expr::Get(..) | Expr::Index(..)) {
+            return Ok(Expr::CallPlain(Box::new(callee), args));
+        }
         Ok(Expr::Call(Box::new(callee), args))
     }
 
@@ -1264,6 +1281,14 @@ enum Combine {
 
 /// Build the value for `target <op>= rhs`. `cur` lazily constructs the read of
 /// the target (only needed for a compound op, not a plain `=`).
+/// `e` without enclosing parentheses.
+fn unparen(e: &ast::Expr) -> &ast::Expr {
+    match e {
+        ast::Expr::Paren(p) => unparen(&p.expr),
+        e => e,
+    }
+}
+
 /// Is `e` (through parentheses) a `?:` expression?
 fn is_cond(e: &ast::Expr) -> bool {
     match e {
@@ -1585,36 +1610,27 @@ fn used_in_expr(e: &ast::Expr, out: &mut HashSet<String>) {
 /// (mutated). Boxing makes them shared `{value: ...}` cells so a closure's
 /// mutation is visible to everyone. (Only `var`s are boxed; a captured+mutated
 /// `let`/`const` is rejected at lowering.)
-fn boxed_locals(params: &[&str], body: &[ast::Stmt]) -> HashSet<String> {
-    let mut vars = Vec::new();
-    for s in body {
-        collect_vars(s, &mut vars);
+fn boxed_locals(info: &scope::FnInfo, params: &[&str], fn_decls: &[String]) -> HashSet<String> {
+    let mut boxed = HashSet::new();
+    let candidates = info.vars.iter().chain(info.top_lexical.iter()).map(String::as_str).chain(params.iter().copied());
+    for n in candidates {
+        if !info.captured(n) {
+            continue;
+        }
+        // Captured and reassigned: a shared cell, so every closure sees the
+        // writes. Captured by a hoisted function declaration (its closure is
+        // created at entry) but initialized later: a cell, so it sees the
+        // initialization. (Parameters are initialized at entry.)
+        if info.assigned.contains(n) || (info.hoisted_free.contains(n) && !params.contains(&n)) {
+            boxed.insert(n.to_string());
+        }
     }
-    // Parameters are capture candidates too: a captured + reassigned parameter
-    // (reassigned by the outer body or by the capturing closure) must be a shared
-    // cell, exactly like a captured + mutated `var`. Without this it captures
-    // by-value and the reassignment is invisible across the closure boundary.
-    let mut vars: HashSet<String> = vars.into_iter().collect();
-    vars.extend(params.iter().map(|p| p.to_string()));
-    let mut used_nested = HashSet::new();
-    for s in body {
-        nested_used_stmt(s, &mut used_nested);
-    }
-    let mut assigned = HashSet::new();
-    for s in body {
-        assigned_stmt(s, &mut assigned);
-    }
-    let mut boxed: HashSet<String> = vars
-        .into_iter()
-        .filter(|n| used_nested.contains(n) && assigned.contains(n))
-        .collect();
-    // A nested `function` declaration whose name is referenced by another nested
-    // function (e.g. mutual recursion) must also be a shared cell: its value is
-    // assigned after the capturing closures are created, so by-value capture
-    // would snapshot `undefined`. Boxing makes the later assignment visible.
-    for name in fn_decl_names(body) {
-        if used_nested.contains(&name) {
-            boxed.insert(name);
+    // A nested function declaration referenced by another nested function
+    // (e.g. mutual recursion) is assigned after the capturing closures are
+    // created, so by-value capture would snapshot `undefined`.
+    for name in fn_decls {
+        if info.captured(name) {
+            boxed.insert(name.clone());
         }
     }
     boxed
@@ -1633,303 +1649,9 @@ fn fn_decl_names(stmts: &[ast::Stmt]) -> Vec<String> {
         .collect()
 }
 
-/// Identifiers used *inside nested functions* of the current function (so we can
-/// tell which of our locals are captured). At each nested function we collect
-/// all of its used identifiers and stop descending (it handles its own nesting).
-fn nested_used_stmt(s: &ast::Stmt, out: &mut HashSet<String>) {
-    match s {
-        ast::Stmt::Decl(ast::Decl::Fn(f)) => {
-            if let Some(b) = &f.function.body {
-                b.stmts.iter().for_each(|s| used_in_stmt(s, out));
-            }
-        }
-        ast::Stmt::Decl(ast::Decl::Var(v)) => {
-            for d in &v.decls {
-                if let Some(e) = &d.init {
-                    nested_used_expr(e, out);
-                }
-            }
-        }
-        ast::Stmt::Expr(e) => nested_used_expr(&e.expr, out),
-        ast::Stmt::Return(r) => {
-            if let Some(e) = &r.arg {
-                nested_used_expr(e, out);
-            }
-        }
-        ast::Stmt::Throw(t) => nested_used_expr(&t.arg, out),
-        ast::Stmt::Block(b) => b.stmts.iter().for_each(|s| nested_used_stmt(s, out)),
-        ast::Stmt::If(i) => {
-            nested_used_expr(&i.test, out);
-            nested_used_stmt(&i.cons, out);
-            if let Some(a) = &i.alt {
-                nested_used_stmt(a, out);
-            }
-        }
-        ast::Stmt::For(f) => {
-            if let Some(ast::VarDeclOrExpr::VarDecl(v)) = &f.init {
-                for d in &v.decls {
-                    if let Some(e) = &d.init {
-                        nested_used_expr(e, out);
-                    }
-                }
-            } else if let Some(ast::VarDeclOrExpr::Expr(e)) = &f.init {
-                nested_used_expr(e, out);
-            }
-            if let Some(t) = &f.test {
-                nested_used_expr(t, out);
-            }
-            if let Some(u) = &f.update {
-                nested_used_expr(u, out);
-            }
-            nested_used_stmt(&f.body, out);
-        }
-        ast::Stmt::While(w) => {
-            nested_used_expr(&w.test, out);
-            nested_used_stmt(&w.body, out);
-        }
-        ast::Stmt::DoWhile(d) => {
-            nested_used_expr(&d.test, out);
-            nested_used_stmt(&d.body, out);
-        }
-        ast::Stmt::Switch(sw) => {
-            nested_used_expr(&sw.discriminant, out);
-            for c in &sw.cases {
-                if let Some(t) = &c.test {
-                    nested_used_expr(t, out);
-                }
-                c.cons.iter().for_each(|s| nested_used_stmt(s, out));
-            }
-        }
-        ast::Stmt::Try(t) => {
-            t.block.stmts.iter().for_each(|s| nested_used_stmt(s, out));
-            if let Some(h) = &t.handler {
-                h.body.stmts.iter().for_each(|s| nested_used_stmt(s, out));
-            }
-            if let Some(f) = &t.finalizer {
-                f.stmts.iter().for_each(|s| nested_used_stmt(s, out));
-            }
-        }
-        ast::Stmt::Labeled(l) => nested_used_stmt(&l.body, out),
-        _ => {}
-    }
-}
 
-fn nested_used_expr(e: &ast::Expr, out: &mut HashSet<String>) {
-    match e {
-        // a nested function: collect everything it uses, then stop
-        ast::Expr::Fn(f) => {
-            if let Some(b) = &f.function.body {
-                b.stmts.iter().for_each(|s| used_in_stmt(s, out));
-            }
-        }
-        ast::Expr::Arrow(a) => match &*a.body {
-            ast::BlockStmtOrExpr::BlockStmt(b) => {
-                b.stmts.iter().for_each(|s| used_in_stmt(s, out))
-            }
-            ast::BlockStmtOrExpr::Expr(e) => used_in_expr(e, out),
-        },
-        ast::Expr::Bin(b) => {
-            nested_used_expr(&b.left, out);
-            nested_used_expr(&b.right, out);
-        }
-        ast::Expr::Unary(u) => nested_used_expr(&u.arg, out),
-        ast::Expr::Update(u) => nested_used_expr(&u.arg, out),
-        ast::Expr::Cond(c) => {
-            nested_used_expr(&c.test, out);
-            nested_used_expr(&c.cons, out);
-            nested_used_expr(&c.alt, out);
-        }
-        ast::Expr::Member(m) => {
-            nested_used_expr(&m.obj, out);
-            if let ast::MemberProp::Computed(c) = &m.prop {
-                nested_used_expr(&c.expr, out);
-            }
-        }
-        ast::Expr::Call(c) => {
-            if let ast::Callee::Expr(e) = &c.callee {
-                nested_used_expr(e, out);
-            }
-            for a in &c.args {
-                nested_used_expr(&a.expr, out);
-            }
-        }
-        ast::Expr::New(n) => {
-            nested_used_expr(&n.callee, out);
-            if let Some(args) = &n.args {
-                for a in args {
-                    nested_used_expr(&a.expr, out);
-                }
-            }
-        }
-        ast::Expr::Array(a) => {
-            for el in a.elems.iter().flatten() {
-                nested_used_expr(&el.expr, out);
-            }
-        }
-        ast::Expr::Object(o) => {
-            for p in &o.props {
-                if let ast::PropOrSpread::Prop(prop) = p {
-                    if let ast::Prop::KeyValue(kv) = &**prop {
-                        nested_used_expr(&kv.value, out);
-                    }
-                }
-            }
-        }
-        ast::Expr::Paren(p) => nested_used_expr(&p.expr, out),
-        ast::Expr::Assign(a) => nested_used_expr(&a.right, out),
-        _ => {}
-    }
-}
 
-/// Names that are assignment / update targets anywhere (descending into nested
-/// functions, since a closure may mutate an enclosing variable).
-fn assigned_stmt(s: &ast::Stmt, out: &mut HashSet<String>) {
-    match s {
-        ast::Stmt::Expr(e) => assigned_expr(&e.expr, out),
-        ast::Stmt::Decl(ast::Decl::Var(v)) => {
-            for d in &v.decls {
-                if let Some(e) = &d.init {
-                    assigned_expr(e, out);
-                }
-            }
-        }
-        ast::Stmt::Decl(ast::Decl::Fn(f)) => {
-            if let Some(b) = &f.function.body {
-                b.stmts.iter().for_each(|s| assigned_stmt(s, out));
-            }
-        }
-        ast::Stmt::Return(r) => {
-            if let Some(e) = &r.arg {
-                assigned_expr(e, out);
-            }
-        }
-        ast::Stmt::Throw(t) => assigned_expr(&t.arg, out),
-        ast::Stmt::Block(b) => b.stmts.iter().for_each(|s| assigned_stmt(s, out)),
-        ast::Stmt::If(i) => {
-            assigned_expr(&i.test, out);
-            assigned_stmt(&i.cons, out);
-            if let Some(a) = &i.alt {
-                assigned_stmt(a, out);
-            }
-        }
-        ast::Stmt::For(f) => {
-            match &f.init {
-                Some(ast::VarDeclOrExpr::VarDecl(v)) => {
-                    for d in &v.decls {
-                        if let Some(e) = &d.init {
-                            assigned_expr(e, out);
-                        }
-                    }
-                }
-                Some(ast::VarDeclOrExpr::Expr(e)) => assigned_expr(e, out),
-                None => {}
-            }
-            if let Some(u) = &f.update {
-                assigned_expr(u, out);
-            }
-            assigned_stmt(&f.body, out);
-        }
-        ast::Stmt::While(w) => {
-            assigned_expr(&w.test, out);
-            assigned_stmt(&w.body, out);
-        }
-        ast::Stmt::DoWhile(d) => assigned_stmt(&d.body, out),
-        ast::Stmt::Switch(sw) => {
-            for c in &sw.cases {
-                c.cons.iter().for_each(|s| assigned_stmt(s, out));
-            }
-        }
-        ast::Stmt::Try(t) => {
-            t.block.stmts.iter().for_each(|s| assigned_stmt(s, out));
-            if let Some(h) = &t.handler {
-                h.body.stmts.iter().for_each(|s| assigned_stmt(s, out));
-            }
-            if let Some(f) = &t.finalizer {
-                f.stmts.iter().for_each(|s| assigned_stmt(s, out));
-            }
-        }
-        ast::Stmt::Labeled(l) => assigned_stmt(&l.body, out),
-        _ => {}
-    }
-}
 
-fn assigned_expr(e: &ast::Expr, out: &mut HashSet<String>) {
-    match e {
-        ast::Expr::Assign(a) => {
-            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(bi)) = &a.left {
-                out.insert(bi.id.sym.to_string());
-            }
-            assigned_expr(&a.right, out);
-        }
-        ast::Expr::Update(u) => {
-            if let ast::Expr::Ident(id) = &*u.arg {
-                out.insert(id.sym.to_string());
-            }
-        }
-        ast::Expr::Bin(b) => {
-            assigned_expr(&b.left, out);
-            assigned_expr(&b.right, out);
-        }
-        ast::Expr::Unary(u) => assigned_expr(&u.arg, out),
-        ast::Expr::Cond(c) => {
-            assigned_expr(&c.test, out);
-            assigned_expr(&c.cons, out);
-            assigned_expr(&c.alt, out);
-        }
-        ast::Expr::Member(m) => {
-            assigned_expr(&m.obj, out);
-            // A computed property can itself contain an assignment/update, e.g.
-            // `arr[i++]` mutates `i`; missing this would leave `i` un-boxed and
-            // captured by value, dropping the increment.
-            if let ast::MemberProp::Computed(c) = &m.prop {
-                assigned_expr(&c.expr, out);
-            }
-        }
-        ast::Expr::Call(c) => {
-            if let ast::Callee::Expr(e) = &c.callee {
-                assigned_expr(e, out);
-            }
-            for a in &c.args {
-                assigned_expr(&a.expr, out);
-            }
-        }
-        ast::Expr::New(n) => {
-            if let Some(args) = &n.args {
-                for a in args {
-                    assigned_expr(&a.expr, out);
-                }
-            }
-        }
-        ast::Expr::Array(a) => {
-            for el in a.elems.iter().flatten() {
-                assigned_expr(&el.expr, out);
-            }
-        }
-        ast::Expr::Object(o) => {
-            for p in &o.props {
-                if let ast::PropOrSpread::Prop(prop) = p {
-                    if let ast::Prop::KeyValue(kv) = &**prop {
-                        assigned_expr(&kv.value, out);
-                    }
-                }
-            }
-        }
-        ast::Expr::Paren(p) => assigned_expr(&p.expr, out),
-        // descend into nested functions: they may mutate our variables
-        ast::Expr::Fn(f) => {
-            if let Some(b) = &f.function.body {
-                b.stmts.iter().for_each(|s| assigned_stmt(s, out));
-            }
-        }
-        ast::Expr::Arrow(a) => match &*a.body {
-            ast::BlockStmtOrExpr::BlockStmt(b) => {
-                b.stmts.iter().for_each(|s| assigned_stmt(s, out))
-            }
-            ast::BlockStmtOrExpr::Expr(e) => assigned_expr(e, out),
-        },
-        _ => {}
-    }
-}
 
 /// Pre-declare every `var` in a function body so it is visible throughout
 /// (JS `var` hoisting: usable, as `undefined`, before its declaration line).

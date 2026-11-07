@@ -101,7 +101,11 @@ pub enum Expr {
     Index(Box<Expr>, Box<Expr>),      // e[i]
     Func(usize),                      // reference a global function as a value
     Closure(usize, Vec<Expr>),        // make closure of function #fid capturing these
-    Call(Box<Expr>, Vec<Expr>),       // callee(args)
+    Call(Box<Expr>, Vec<Expr>),       // callee(args); a `Get`/`Index` callee is a method call
+    /// A plain call (`this` undefined) even when the callee expression is a
+    /// property read: the lowerer reads a boxed variable as `cell.value`, and
+    /// calling that variable must not pass the cell as `this`.
+    CallPlain(Box<Expr>, Vec<Expr>),
     New(Box<Expr>, Vec<Expr>),        // new callee(args) — passes through as a residual
     /// An operation the evaluator does not model (e.g. `/`, `%`, `&&`, `~`).
     /// The operands are still specialized; the operation itself passes through
@@ -121,7 +125,45 @@ pub enum Expr {
     /// chain over pure bases): it is evaluated more than once, so a call/`new`/
     /// closure inside it is rejected at compile time.
     Update { place: Box<Expr>, op: Bop, prefix: bool },
+    /// Run the statements, then evaluate the expression (its value is the
+    /// result). Lets the lowerer express constructs that need statements in
+    /// expression position (a class expression, destructuring).
+    Seq(Vec<Stmt>, Box<Expr>),
+    /// Evaluate the object, then apply the property definitions in order;
+    /// the value is the object. Object literals with methods, accessors,
+    /// computed keys, spread or `__proto__`, and class bodies, lower to this.
+    DefineProps(Box<Expr>, Vec<PropDef>),
+    /// `Object.getPrototypeOf(e)` (for `super.m` lookups and `extends`).
+    ProtoOf(Box<Expr>),
 }
+
+/// A property key in a definition: static, or computed at runtime.
+#[derive(Clone, Debug)]
+pub enum PropKey {
+    Static(String),
+    Computed(Expr),
+}
+
+/// One property definition of `Expr::DefineProps`.
+#[derive(Clone, Debug)]
+pub enum PropDef {
+    /// Define a data property (`CreateDataProperty`, not assignment: no
+    /// setter runs) with the given attribute bits.
+    Data { key: PropKey, value: Expr, attrs: u8 },
+    /// Define (or extend) an accessor property with a getter or setter.
+    Accessor { key: PropKey, getter: bool, func: Expr, attrs: u8 },
+    /// `...e`: copy `e`'s own enumerable properties as data properties.
+    Spread(Expr),
+    /// `__proto__: e` in a literal: set the prototype if `e` is an object or
+    /// `null` (anything else is ignored).
+    Proto(Expr),
+}
+
+/// Property attribute bits for `PropDef` (`[[Enumerable]]`, `[[Writable]]`,
+/// `[[Configurable]]`).
+pub const ATTR_ENUMERABLE: u8 = ENUMERABLE;
+pub const ATTR_WRITABLE: u8 = WRITABLE;
+pub const ATTR_CONFIGURABLE: u8 = CONFIGURABLE;
 
 pub fn num(n: i64) -> Expr {
     Expr::Num(JsNum::int(n))
@@ -291,6 +333,17 @@ enum Instr {
     PushFunc(usize),
     MakeClosure(usize, usize), // fid, ncaptures
     Call(usize),               // nargs
+    /// `[obj, key, val] -> [obj]`: define a data property (see `PropDef`).
+    DefineProp { attrs: u8 },
+    /// `[obj, key, fn] -> [obj]`: define a getter or setter.
+    DefineAccessor { getter: bool, attrs: u8 },
+    /// `[obj, src] -> [obj]`: copy `src`'s own enumerable properties.
+    CopyProps,
+    /// `[obj, proto] -> [obj]`: set the prototype (object or `null`; other
+    /// values are ignored, as `__proto__: v` in a literal does).
+    SetProto,
+    /// `[obj] -> [proto]`: `Object.getPrototypeOf(obj)`.
+    GetProto,
     /// `recv.m(args)`: pops the args, the method value and the receiver below
     /// it (pushed by `Dup` before the member read), and calls with
     /// `this = recv`.
@@ -990,6 +1043,22 @@ fn analyze_loop_mutations(
                 record!(0);
                 popn!(1);
             }
+            Instr::DefineProp { .. } | Instr::DefineAccessor { .. } => {
+                record!(2);
+                let b = base(&stack, 2).unwrap_or(None);
+                popn!(3);
+                stack.push(b);
+            }
+            Instr::CopyProps | Instr::SetProto => {
+                record!(1);
+                let b = base(&stack, 1).unwrap_or(None);
+                popn!(2);
+                stack.push(b);
+            }
+            Instr::GetProto => {
+                popn!(1);
+                stack.push(None);
+            }
             Instr::JmpIfFalsy(_) => popn!(1),
             Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::PopHandler => {}
         }
@@ -1138,6 +1207,21 @@ fn analyze_dispatch_drivers(
                 let _ = pop!();
                 let _ = pop!();
             }
+            Instr::DefineProp { .. } | Instr::DefineAccessor { .. } => {
+                let _ = pop!();
+                let _ = pop!();
+                let o = pop!();
+                stack.push(o);
+            }
+            Instr::CopyProps | Instr::SetProto => {
+                let _ = pop!();
+                let o = pop!();
+                stack.push(o);
+            }
+            Instr::GetProto => {
+                let e = pop!();
+                stack.push(Ent { slot: None, ff: consumed(e) });
+            }
             Instr::SetPropOp(_) | Instr::PushArr | Instr::DeleteIndexOp => {
                 let _ = pop!();
                 let _ = pop!();
@@ -1225,35 +1309,35 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
     for s in stmts {
         match s {
             Stmt::Let(slot, e) | Stmt::Set(slot, e) => {
-                compile_expr(e, code);
+                compile_expr(e, code, aux);
                 code.push(Instr::Store(*slot));
             }
             Stmt::SetProp(o, k, v) => {
-                compile_expr(o, code);
-                compile_expr(v, code);
+                compile_expr(o, code, aux);
+                compile_expr(v, code, aux);
                 code.push(Instr::SetPropOp(k.clone()));
             }
             Stmt::SetIndex(a, i, v) => {
-                compile_expr(a, code);
-                compile_expr(i, code);
-                compile_expr(v, code);
+                compile_expr(a, code, aux);
+                compile_expr(i, code, aux);
+                compile_expr(v, code, aux);
                 code.push(Instr::SetIndexOp);
             }
             Stmt::DeleteProp(o, k) => {
-                compile_expr(o, code);
+                compile_expr(o, code, aux);
                 code.push(Instr::DeletePropOp(k.clone()));
             }
             Stmt::DeleteIndex(a, i) => {
-                compile_expr(a, code);
-                compile_expr(i, code);
+                compile_expr(a, code, aux);
+                compile_expr(i, code, aux);
                 code.push(Instr::DeleteIndexOp);
             }
             Stmt::SetGlobal(name, v) => {
-                compile_expr(v, code);
+                compile_expr(v, code, aux);
                 code.push(Instr::SetGlobalOp(name.clone()));
             }
             Stmt::Push(a, v) => {
-                compile_expr(a, code);
+                compile_expr(a, code, aux);
                 // `arr.push(x)`: the `.push` member access throws if `arr` is
                 // null/undefined, BEFORE `x` runs. When `x` is impure its effects
                 // are emitted eagerly (before the push), so guard the receiver's
@@ -1262,15 +1346,15 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
                 if !is_pure(v) {
                     code.push(Instr::ChkCoercible("push".to_string()));
                 }
-                compile_expr(v, code);
+                compile_expr(v, code, aux);
                 code.push(Instr::PushArr);
             }
             Stmt::Return(e) => {
-                compile_expr(e, code);
+                compile_expr(e, code, aux);
                 code.push(Instr::Ret);
             }
             Stmt::ExprStmt(e) => {
-                compile_expr(e, code);
+                compile_expr(e, code, aux);
                 code.push(Instr::Pop);
             }
             Stmt::Break => {
@@ -1288,7 +1372,7 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
                     .push(j);
             }
             Stmt::If(c, t, e) => {
-                compile_expr(c, code);
+                compile_expr(c, code, aux);
                 let jz = code.len();
                 code.push(Instr::JmpIfFalsy(0));
                 compile_stmts(t, code, aux);
@@ -1312,7 +1396,7 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
             }
             Stmt::While(c, body) => {
                 let head = code.len();
-                compile_expr(c, code);
+                compile_expr(c, code, aux);
                 let jz = code.len();
                 code.push(Instr::JmpIfFalsy(0));
                 aux.breaks.push(Vec::new());
@@ -1335,7 +1419,7 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
             }
             Stmt::For { cond, body, update } => {
                 let head = code.len();
-                compile_expr(cond, code);
+                compile_expr(cond, code, aux);
                 let jz = code.len();
                 code.push(Instr::JmpIfFalsy(0));
                 aux.breaks.push(Vec::new());
@@ -1374,7 +1458,7 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
             }
             Stmt::Switch(disc, clauses) => compile_switch(disc, clauses, code, aux),
             Stmt::Throw(e) => {
-                compile_expr(e, code);
+                compile_expr(e, code, aux);
                 code.push(Instr::Throw);
             }
             Stmt::Try { body, catch_slot, catch_body } => {
@@ -1418,7 +1502,7 @@ fn compile_switch(disc: &Expr, clauses: &[Clause], code: &mut Vec<Instr>, aux: &
     let sd = aux.next_slot;
     aux.next_slot += 1;
     aux.max_slot = aux.max_slot.max(aux.next_slot);
-    compile_expr(disc, code);
+    compile_expr(disc, code, aux);
     code.push(Instr::Store(sd));
 
     // Dispatch: test each `case` in order; the first strict-equal match jumps
@@ -1430,7 +1514,7 @@ fn compile_switch(disc: &Expr, clauses: &[Clause], code: &mut Vec<Instr>, aux: &
     for clause in clauses {
         if let Clause::Case(test, _) = clause {
             code.push(Instr::Load(sd));
-            compile_expr(test, code);
+            compile_expr(test, code, aux);
             code.push(Instr::Bin(Bop::Eq));
             let jz = code.len();
             code.push(Instr::JmpIfFalsy(0)); // not equal -> next test
@@ -1528,7 +1612,7 @@ fn collect_heap_mods(stmts: &[Stmt], out: &mut Vec<usize>) {
     }
 }
 
-fn compile_expr(e: &Expr, code: &mut Vec<Instr>) {
+fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
     match e {
         Expr::Num(n) => code.push(Instr::PushNum(*n)),
         Expr::Str(s) => code.push(Instr::PushStr(s.clone())),
@@ -1538,37 +1622,37 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>) {
         Expr::This => code.push(Instr::PushThis),
         Expr::Var(slot) => code.push(Instr::Load(*slot)),
         Expr::Bin(op, a, b) => {
-            compile_expr(a, code);
-            compile_expr(b, code);
+            compile_expr(a, code, aux);
+            compile_expr(b, code, aux);
             code.push(Instr::Bin(*op));
         }
         Expr::Object(fields) => {
             let mut keys = Vec::with_capacity(fields.len());
             for (k, v) in fields {
-                compile_expr(v, code);
+                compile_expr(v, code, aux);
                 keys.push(k.clone());
             }
             code.push(Instr::NewObject(keys));
         }
         Expr::Array(es) => {
             for e in es {
-                compile_expr(e, code);
+                compile_expr(e, code, aux);
             }
             code.push(Instr::NewArray(es.len()));
         }
         Expr::Get(o, k) => {
-            compile_expr(o, code);
+            compile_expr(o, code, aux);
             code.push(Instr::GetProp(k.clone()));
         }
         Expr::Index(a, i) => {
-            compile_expr(a, code);
-            compile_expr(i, code);
+            compile_expr(a, code, aux);
+            compile_expr(i, code, aux);
             code.push(Instr::GetIndex);
         }
         Expr::Func(fid) => code.push(Instr::PushFunc(*fid)),
         Expr::Closure(fid, caps) => {
             for c in caps {
-                compile_expr(c, code);
+                compile_expr(c, code, aux);
             }
             code.push(Instr::MakeClosure(*fid, caps.len()));
         }
@@ -1589,7 +1673,7 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>) {
                 && args.iter().any(|a| !is_pure(a));
             match callee.as_ref() {
                 Expr::Get(base, k) => {
-                    compile_expr(base, code);
+                    compile_expr(base, code, aux);
                     if guarded {
                         code.push(Instr::ChkCoercible(k.clone()));
                     }
@@ -1597,15 +1681,15 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>) {
                     code.push(Instr::GetProp(k.clone()));
                 }
                 Expr::Index(base, i) => {
-                    compile_expr(base, code);
+                    compile_expr(base, code, aux);
                     code.push(Instr::Dup);
-                    compile_expr(i, code);
+                    compile_expr(i, code, aux);
                     code.push(Instr::GetIndex);
                 }
-                _ => compile_expr(callee, code),
+                _ => compile_expr(callee, code, aux),
             }
             for a in args {
-                compile_expr(a, code);
+                compile_expr(a, code, aux);
             }
             if matches!(callee.as_ref(), Expr::Get(..) | Expr::Index(..)) {
                 code.push(Instr::CallMethod(args.len()));
@@ -1613,10 +1697,17 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>) {
                 code.push(Instr::Call(args.len()));
             }
         }
-        Expr::New(callee, args) => {
-            compile_expr(callee, code);
+        Expr::CallPlain(callee, args) => {
+            compile_expr(callee, code, aux);
             for a in args {
-                compile_expr(a, code);
+                compile_expr(a, code, aux);
+            }
+            code.push(Instr::Call(args.len()));
+        }
+        Expr::New(callee, args) => {
+            compile_expr(callee, code, aux);
+            for a in args {
+                compile_expr(a, code, aux);
             }
             code.push(Instr::NewOp(args.len()));
         }
@@ -1633,16 +1724,53 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>) {
                 _ => false,
             };
             if needs_branch {
-                compile_short_circuit(op, args, code);
+                compile_short_circuit(op, args, code, aux);
             } else {
                 for a in args {
-                    compile_expr(a, code);
+                    compile_expr(a, code, aux);
                 }
                 code.push(Instr::OpaqueOp { op: op.clone(), arity: args.len() });
             }
         }
         Expr::Global(name) => code.push(Instr::PushGlobal(name.clone())),
-        Expr::Update { place, op, prefix } => compile_update(place, *op, *prefix, code),
+        Expr::Seq(stmts, e) => {
+            compile_stmts(stmts, code, aux);
+            compile_expr(e, code, aux);
+        }
+        Expr::DefineProps(obj, defs) => {
+            compile_expr(obj, code, aux);
+            for d in defs {
+                let key = |k: &PropKey, code: &mut Vec<Instr>, aux: &mut CompileAux| match k {
+                    PropKey::Static(s) => code.push(Instr::PushStr(s.clone())),
+                    PropKey::Computed(e) => compile_expr(e, code, aux),
+                };
+                match d {
+                    PropDef::Data { key: k, value, attrs } => {
+                        key(k, code, aux);
+                        compile_expr(value, code, aux);
+                        code.push(Instr::DefineProp { attrs: *attrs });
+                    }
+                    PropDef::Accessor { key: k, getter, func, attrs } => {
+                        key(k, code, aux);
+                        compile_expr(func, code, aux);
+                        code.push(Instr::DefineAccessor { getter: *getter, attrs: *attrs });
+                    }
+                    PropDef::Spread(e) => {
+                        compile_expr(e, code, aux);
+                        code.push(Instr::CopyProps);
+                    }
+                    PropDef::Proto(e) => {
+                        compile_expr(e, code, aux);
+                        code.push(Instr::SetProto);
+                    }
+                }
+            }
+        }
+        Expr::ProtoOf(e) => {
+            compile_expr(e, code, aux);
+            code.push(Instr::GetProto);
+        }
+        Expr::Update { place, op, prefix } => compile_update(place, *op, *prefix, code, aux),
     }
 }
 
@@ -1651,22 +1779,22 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>) {
 /// runs (and never applies its effects). Leaves the operator's value on the
 /// stack. Used only when the compact pass-through `Opaque` form would be unsound;
 /// see `compile_expr`.
-fn compile_short_circuit(op: &str, args: &[Expr], code: &mut Vec<Instr>) {
+fn compile_short_circuit(op: &str, args: &[Expr], code: &mut Vec<Instr>, aux: &mut CompileAux) {
     match op {
         // a && b  ≡  let t = a; t ? b : t
         "&&" => {
-            compile_expr(&args[0], code);
+            compile_expr(&args[0], code, aux);
             code.push(Instr::Dup);
             let jz = code.len();
             code.push(Instr::JmpIfFalsy(0)); // a falsy: keep a as the result
             code.push(Instr::Pop); // a truthy: drop the kept a, value is b
-            compile_expr(&args[1], code);
+            compile_expr(&args[1], code, aux);
             let end = code.len();
             patch(&mut code[jz], end);
         }
         // a || b  ≡  let t = a; t ? t : b
         "||" => {
-            compile_expr(&args[0], code);
+            compile_expr(&args[0], code, aux);
             code.push(Instr::Dup);
             let jz = code.len();
             code.push(Instr::JmpIfFalsy(0)); // a falsy: evaluate b
@@ -1674,7 +1802,7 @@ fn compile_short_circuit(op: &str, args: &[Expr], code: &mut Vec<Instr>) {
             code.push(Instr::Jmp(0)); // a truthy: keep a, skip b
             let els = code.len();
             code.push(Instr::Pop); // drop the kept a
-            compile_expr(&args[1], code);
+            compile_expr(&args[1], code, aux);
             let end = code.len();
             patch(&mut code[jz], els);
             patch(&mut code[jend], end);
@@ -1682,14 +1810,14 @@ fn compile_short_circuit(op: &str, args: &[Expr], code: &mut Vec<Instr>) {
         // a ?? b  ≡  let t = a; (t == null) ? b : t   (`== null` is true iff
         // `t` is null or undefined — exactly the nullish test).
         "??" => {
-            compile_expr(&args[0], code);
+            compile_expr(&args[0], code, aux);
             code.push(Instr::Dup);
             code.push(Instr::PushNull);
             code.push(Instr::OpaqueOp { op: "==".to_string(), arity: 2 });
             let jz = code.len();
             code.push(Instr::JmpIfFalsy(0)); // (a == null) falsy: a not nullish, keep a
             code.push(Instr::Pop); // nullish: drop a, value is b
-            compile_expr(&args[1], code);
+            compile_expr(&args[1], code, aux);
             let jend = code.len();
             code.push(Instr::Jmp(0));
             let end = code.len();
@@ -1698,14 +1826,14 @@ fn compile_short_circuit(op: &str, args: &[Expr], code: &mut Vec<Instr>) {
         }
         // a ? b : c
         "?:" => {
-            compile_expr(&args[0], code);
+            compile_expr(&args[0], code, aux);
             let jz = code.len();
             code.push(Instr::JmpIfFalsy(0));
-            compile_expr(&args[1], code); // then
+            compile_expr(&args[1], code, aux); // then
             let jend = code.len();
             code.push(Instr::Jmp(0));
             let els = code.len();
-            compile_expr(&args[2], code); // else
+            compile_expr(&args[2], code, aux); // else
             let end = code.len();
             patch(&mut code[jz], els);
             patch(&mut code[jend], end);
@@ -1734,9 +1862,9 @@ fn is_pure(e: &Expr) -> bool {
 /// place is read once for the result, and the increment re-evaluates the (pure)
 /// place to write back `place ± 1`, so no extra stack-shuffling instructions are
 /// needed. Pre-increment re-reads after the store to yield the new value.
-fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
+fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>, aux: &mut CompileAux) {
     // Emit `place = place ± 1` (consumes nothing, leaves nothing).
-    let emit_store = |code: &mut Vec<Instr>| match place {
+    let emit_store = |code: &mut Vec<Instr>, aux: &mut CompileAux| match place {
         Expr::Var(slot) => {
             code.push(Instr::Load(*slot));
             // `++`/`--` coerce the place to a number first: `obj++` stores
@@ -1750,8 +1878,8 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
         }
         Expr::Get(o, k) => {
             assert!(is_pure(o), "update of a property on a non-pure base");
-            compile_expr(o, code); // obj (for the write)
-            compile_expr(o, code); // obj (for the read)
+            compile_expr(o, code, aux); // obj (for the write)
+            compile_expr(o, code, aux); // obj (for the read)
             code.push(Instr::GetProp(k.clone()));
             // `++`/`--` coerce the place to a number first: `obj++` stores
             // `ToNumber(obj) + 1` (NaN), not `obj + 1` (string concat). `x - 0`
@@ -1764,10 +1892,10 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
         }
         Expr::Index(a, i) => {
             assert!(is_pure(a) && is_pure(i), "update of an index on a non-pure base");
-            compile_expr(a, code); // arr (for the write)
-            compile_expr(i, code); // index (for the write)
-            compile_expr(a, code); // arr (for the read)
-            compile_expr(i, code); // index (for the read)
+            compile_expr(a, code, aux); // arr (for the write)
+            compile_expr(i, code, aux); // index (for the write)
+            compile_expr(a, code, aux); // arr (for the read)
+            compile_expr(i, code, aux); // index (for the read)
             code.push(Instr::GetIndex);
             // `++`/`--` coerce the place to a number first: `obj++` stores
             // `ToNumber(obj) + 1` (NaN), not `obj + 1` (string concat). `x - 0`
@@ -1782,8 +1910,8 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
     };
 
     if prefix {
-        emit_store(code);
-        compile_expr(place, code); // read the new value (the result)
+        emit_store(code, aux);
+        compile_expr(place, code, aux); // read the new value (the result)
         // Single-evaluate the result: the new value is read back from the place,
         // so it is a live expression aliasing that place (e.g. `(input - 0) - 1`).
         // If the place is later reassigned — most commonly the loop-carried
@@ -1793,7 +1921,7 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
         // postfix snapshot of the old value).
         code.push(Instr::Snapshot);
     } else {
-        compile_expr(place, code); // read the old value (the result)
+        compile_expr(place, code, aux); // read the old value (the result)
         // The result of a *postfix* `x++`/`x--` is `ToNumber(old)`, not the raw
         // old value: `false--` yields 0 and `"3"--` yields 3, not `false`/`"3"`.
         // `x - 0` is exactly `ToNumber(x)` (and folds to a no-op when `x` is
@@ -1805,7 +1933,7 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
         // mutates it, and an un-snapshotted dynamic old value would re-read the
         // new value at runtime.
         code.push(Instr::Snapshot);
-        emit_store(code);
+        emit_store(code, aux);
     }
 }
 
@@ -2884,6 +3012,35 @@ fn delete_resolves_statically(heap: &Heap, addr: usize, k: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Define own property `k` of `o` (replacing value and attributes, keeping
+/// its position), or append it.
+fn define_own(o: &mut HeapObj, k: &str, val: PVal, attrs: u8) {
+    let props = o.props_mut().expect("define_own on an object without properties");
+    match props.iter_mut().find(|p| p.key == k) {
+        Some(p) => {
+            p.val = val;
+            p.attrs = attrs;
+        }
+        None => props.push(Prop { key: k.to_string(), val, attrs }),
+    }
+}
+
+/// Is `k` a canonical array index ("0", "1", ... below 2^32 - 1)? Such keys
+/// come first in own-property order, ascending.
+fn array_index_key(k: &str) -> Option<u32> {
+    let n: u32 = k.parse().ok()?;
+    (n != u32::MAX && n.to_string() == k).then_some(n)
+}
+
+/// Own properties in JS `OrdinaryOwnPropertyKeys` order: integer keys
+/// ascending, then the rest in creation order.
+fn own_keys_order(props: &[Prop]) -> Vec<&Prop> {
+    let mut ints: Vec<&Prop> = props.iter().filter(|p| array_index_key(&p.key).is_some()).collect();
+    ints.sort_by_key(|p| array_index_key(&p.key));
+    ints.extend(props.iter().filter(|p| array_index_key(&p.key).is_none()));
+    ints
 }
 
 /// Update own data property `k` of `o`, or append it with default attributes.
@@ -4034,6 +4191,144 @@ impl Client for Js {
                 let captured: Vec<Abs> = s.top_mut().ostack.split_off(base);
                 let addr = s.alloc(HeapObj::closure(*fid, captured));
                 self.push(s, Abs::Ref(addr))
+            }
+            Instr::DefineProp { attrs } => {
+                let v = s.top_mut().ostack.pop().unwrap();
+                let key = s.top_mut().ostack.pop().unwrap();
+                let obj = s.top().ostack.last().cloned().unwrap();
+                let v = self.emit_if_maythrow(s, pc, 0, v, out);
+                if let (Abs::Ref(a), Some(k)) = (&obj, self.prop_key_static(s, &key)) {
+                    if s.heap[a].props().is_some() && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. }) {
+                        if k == "prototype" {
+                            self.ensure_prototype(s, *a);
+                        }
+                        define_own(s.heap.get_mut(a).unwrap(), &k, PVal::Data(v), *attrs);
+                        return self.advance(s);
+                    }
+                }
+                let fields = vec![
+                    ("value".to_string(), v),
+                    ("writable".to_string(), Abs::Bool(attrs & WRITABLE != 0)),
+                    ("enumerable".to_string(), Abs::Bool(attrs & ENUMERABLE != 0)),
+                    ("configurable".to_string(), Abs::Bool(attrs & CONFIGURABLE != 0)),
+                ];
+                self.residual_define(s, pc, key, fields, out);
+                self.advance(s)
+            }
+            Instr::DefineAccessor { getter, attrs } => {
+                let f = s.top_mut().ostack.pop().unwrap();
+                let key = s.top_mut().ostack.pop().unwrap();
+                let obj = s.top().ostack.last().cloned().unwrap();
+                if let (Abs::Ref(a), Some(k)) = (&obj, self.prop_key_static(s, &key)) {
+                    if s.heap[a].props().is_some() && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. }) {
+                        let o = s.heap.get_mut(a).unwrap();
+                        let (get, set) = match o.own(&k).map(|p| &p.val) {
+                            Some(PVal::Accessor { get, set }) => (get.clone(), set.clone()),
+                            _ => (Abs::Undef, Abs::Undef),
+                        };
+                        let val = if *getter { PVal::Accessor { get: f, set } } else { PVal::Accessor { get, set: f } };
+                        define_own(o, &k, val, *attrs);
+                        return self.advance(s);
+                    }
+                }
+                let fields = vec![
+                    ((if *getter { "get" } else { "set" }).to_string(), f),
+                    ("enumerable".to_string(), Abs::Bool(attrs & ENUMERABLE != 0)),
+                    ("configurable".to_string(), Abs::Bool(attrs & CONFIGURABLE != 0)),
+                ];
+                self.residual_define(s, pc, key, fields, out);
+                self.advance(s)
+            }
+            Instr::CopyProps => {
+                let src = s.top_mut().ostack.pop().unwrap();
+                let obj = s.top().ostack.last().cloned().unwrap();
+                if let Abs::Ref(a) = &obj {
+                    if matches!(&s.heap[a], HeapObj::Object { .. }) {
+                        if let Some(entries) = self.copyable_props(s, &src) {
+                            let o = s.heap.get_mut(a).unwrap();
+                            for (k, v) in entries {
+                                define_own(o, &k, PVal::Data(v), DEFAULT_ATTRS);
+                            }
+                            return self.advance(s);
+                        }
+                    }
+                }
+                // At runtime. (`Object.assign` assigns where spread defines;
+                // the two differ only for a `__proto__` own key in the source.)
+                self.forbid_residual_in_try(s, "an object spread");
+                let mut escaped = std::collections::HashSet::new();
+                let obj_r = self.operand_rexpr(s, &obj, &mut escaped, out);
+                let src_r = self.operand_rexpr(s, &src, &mut escaped, out);
+                let assign = RExpr::Get(Box::new(RExpr::Global("Object".into())), "assign".into());
+                out.push(Op::Eval { dst: self.aux_var(8, pc, 0), expr: RExpr::Call(Box::new(assign), vec![obj_r.clone(), src_r]) });
+                *s.top_mut().ostack.last_mut().unwrap() = Abs::Dyn(obj_r);
+                self.advance(s)
+            }
+            Instr::SetProto => {
+                let proto = s.top_mut().ostack.pop().unwrap();
+                let obj = s.top().ostack.last().cloned().unwrap();
+                match (&obj, &proto) {
+                    // A non-object, non-null prototype is ignored.
+                    (_, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef) => {}
+                    (Abs::Ref(a), Abs::Null | Abs::Ref(_))
+                        if matches!(&s.heap[a], HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }) =>
+                    {
+                        if let Abs::Ref(p) = &proto {
+                            // A modeled function becomes a prototype: it needs
+                            // its own `prototype` decided first (`extends`).
+                            let _ = p;
+                        }
+                        match s.heap.get_mut(a).unwrap() {
+                            HeapObj::Object { proto: pr, .. } | HeapObj::Closure { proto: pr, .. } => *pr = proto,
+                            _ => unreachable!(),
+                        }
+                    }
+                    _ => {
+                        self.forbid_residual_in_try(s, "a prototype change");
+                        let mut escaped = std::collections::HashSet::new();
+                        let obj_r = self.operand_rexpr(s, &obj, &mut escaped, out);
+                        let p_r = self.operand_rexpr(s, &proto, &mut escaped, out);
+                        let set = RExpr::Get(Box::new(RExpr::Global("Object".into())), "setPrototypeOf".into());
+                        let call = RExpr::Call(Box::new(set), vec![obj_r.clone(), p_r.clone()]);
+                        // Only objects and `null` are applied.
+                        let ty = |k: &str| {
+                            RExpr::Bin(Bop::Eq, Box::new(RExpr::Opaque("typeof".into(), vec![p_r.clone()])), Box::new(RExpr::Str(k.into())))
+                        };
+                        let guard = RExpr::Opaque("||".into(), vec![ty("object"), ty("function")]);
+                        out.push(Op::Eval { dst: self.aux_var(9, pc, 0), expr: RExpr::Opaque("&&".into(), vec![guard, call]) });
+                        *s.top_mut().ostack.last_mut().unwrap() = Abs::Dyn(obj_r);
+                    }
+                }
+                self.advance(s)
+            }
+            Instr::GetProto => {
+                let obj = s.top_mut().ostack.pop().unwrap();
+                let intrinsic = |name: &str| {
+                    Abs::Dyn(RExpr::Get(Box::new(RExpr::Global(name.into())), "prototype".into()))
+                };
+                let v = match &obj {
+                    Abs::Ref(a) => match &s.heap[a] {
+                        HeapObj::Object { proto: Abs::Undef, .. } => Some(intrinsic("Object")),
+                        HeapObj::Object { proto, .. } => Some(proto.clone()),
+                        HeapObj::Closure { known: true, proto: Abs::Undef, .. } => Some(intrinsic("Function")),
+                        HeapObj::Closure { known: true, proto, .. } => Some(proto.clone()),
+                        HeapObj::Array(_) => Some(intrinsic("Array")),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let v = match v {
+                    Some(v) => v,
+                    None => {
+                        let mut escaped = std::collections::HashSet::new();
+                        let obj_r = self.operand_rexpr(s, &obj, &mut escaped, out);
+                        let get = RExpr::Get(Box::new(RExpr::Global("Object".into())), "getPrototypeOf".into());
+                        let t = self.aux_var(10, pc, 0);
+                        self.emit_temp(s, t, RExpr::Call(Box::new(get), vec![obj_r]), pc, out);
+                        Abs::Dyn(RExpr::Var(t))
+                    }
+                };
+                self.push(s, v)
             }
             Instr::Call(nargs) => self.do_call(s, *nargs, pc, out, Abs::Undef, RetMode::Value),
             Instr::CallMethod(nargs) => {
@@ -5912,6 +6207,81 @@ impl Js {
         out.into_iter().collect()
     }
 
+    /// JS `ToPropertyKey` of a static key: a primitive's string form, or a
+    /// modeled object's static string form. `None` when it needs runtime work.
+    fn prop_key_static(&self, s: &State, key: &Abs) -> Option<String> {
+        match key {
+            Abs::Dyn(_) => None,
+            Abs::Ref(_) => self.to_string_static(s, key),
+            other => self.to_string_static(s, other),
+        }
+    }
+
+    /// Define a property at runtime on the object on top of the stack:
+    /// `Object.defineProperty(obj, key, {fields})`. The object escapes.
+    fn residual_define(&self, s: &mut State, pc: usize, key: Abs, fields: Vec<(String, Abs)>, out: &mut Vec<Op>) {
+        self.forbid_residual_in_try(s, "a property definition");
+        let obj = s.top().ostack.last().cloned().unwrap();
+        let mut escaped = std::collections::HashSet::new();
+        let obj_r = self.operand_rexpr(s, &obj, &mut escaped, out);
+        let key_r = self.operand_rexpr(s, &key, &mut escaped, out);
+        let fields_r: Vec<(String, RExpr)> =
+            fields.into_iter().map(|(k, v)| (k, self.operand_rexpr(s, &v, &mut escaped, out))).collect();
+        let desc = self.aux_var(6, pc, 0);
+        out.push(Op::NewObject { dst: desc, fields: fields_r });
+        let define = RExpr::Get(Box::new(RExpr::Global("Object".into())), "defineProperty".into());
+        out.push(Op::Eval {
+            dst: self.aux_var(7, pc, 0),
+            expr: RExpr::Call(Box::new(define), vec![obj_r.clone(), key_r, RExpr::Var(desc)]),
+        });
+        *s.top_mut().ostack.last_mut().unwrap() = Abs::Dyn(obj_r);
+    }
+
+    /// The (key, value) pairs object spread copies from `src` (its own
+    /// enumerable properties, in property order), when known statically:
+    /// `None` if any must be computed at runtime (a getter, a dynamic value
+    /// source, an array hole).
+    fn copyable_props(&self, s: &State, src: &Abs) -> Option<Vec<(String, Abs)>> {
+        match src {
+            Abs::Undef | Abs::Null | Abs::Num(_) | Abs::Bool(_) => Some(vec![]),
+            Abs::Str(st) => {
+                let mut out = vec![];
+                for (i, c) in st.chars().enumerate() {
+                    if c.len_utf16() != 1 {
+                        return None;
+                    }
+                    out.push((i.to_string(), Abs::Str(c.to_string())));
+                }
+                Some(out)
+            }
+            Abs::Ref(a) => match &s.heap[a] {
+                HeapObj::Array(xs) => {
+                    // A hole is skipped, a present `undefined` copied: the model
+                    // cannot tell them apart.
+                    if xs.iter().any(|x| *x == Abs::Undef) {
+                        return None;
+                    }
+                    Some(xs.iter().enumerate().map(|(i, x)| (i.to_string(), x.clone())).collect())
+                }
+                HeapObj::Closure { known: false, .. } | HeapObj::Builtin { .. } => None,
+                o => {
+                    let mut out = vec![];
+                    for p in own_keys_order(o.props().unwrap()) {
+                        if p.attrs & ENUMERABLE == 0 {
+                            continue;
+                        }
+                        match &p.val {
+                            PVal::Data(v) => out.push((p.key.clone(), v.clone())),
+                            PVal::Accessor { .. } => return None,
+                        }
+                    }
+                    Some(out)
+                }
+            },
+            Abs::Dyn(_) => None,
+        }
+    }
+
     /// Hand a call's result `v` to the caller per `ret` (a call that completed
     /// without pushing a frame: residual or opaque).
     fn finish_call(&self, s: &mut State, v: Abs, this: Abs, ret: RetMode, pc: usize, out: &mut Vec<Op>) {
@@ -7505,6 +7875,14 @@ impl Js {
                 Instr::NewOp(_) => panic!(
                     "the Rust reference interpreter cannot evaluate `new`; validate \
                      pass-through programs with the Node oracle"
+                ),
+                Instr::DefineProp { .. }
+                | Instr::DefineAccessor { .. }
+                | Instr::CopyProps
+                | Instr::SetProto
+                | Instr::GetProto => panic!(
+                    "the Rust reference interpreter does not model property definitions or \
+                     prototypes; validate such programs with the Node oracle"
                 ),
                 Instr::Call(nargs) | Instr::CallMethod(nargs) => {
                     let base = ostack.len() - nargs;

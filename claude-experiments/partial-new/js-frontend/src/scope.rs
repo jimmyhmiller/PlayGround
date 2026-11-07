@@ -1,0 +1,477 @@
+//! Name analysis for lowering: which names a function references, binds,
+//! captures and assigns, computed with SWC's visitor so every construct
+//! (classes, methods, accessors, templates, destructuring, ...) is covered.
+//!
+//! Scoping is per function: every binding anywhere in a function's own body
+//! (`var`, `let`, `const`, `class`, function declarations, parameters, catch
+//! parameters) counts as bound in the whole function. The lowerer resolves
+//! names block-precisely itself; this analysis only decides capture lists and
+//! boxing, where treating a block-scoped name as function-wide is the
+//! conservative direction.
+//!
+//! `this` is tracked as the pseudo-name `%this`: an arrow function refers to
+//! the `this` of the nearest enclosing non-arrow function, so an arrow that
+//! uses `this` has `%this` free, and that function captures it.
+
+use std::collections::BTreeSet;
+
+use swc_ecma_ast as ast;
+use swc_ecma_visit::{Visit, VisitWith};
+
+/// The pseudo-variable an arrow function captures for lexical `this`.
+pub const LEXICAL_THIS: &str = "%this";
+
+/// What a function's body does with names.
+#[derive(Default, Debug, Clone)]
+pub struct FnInfo {
+    /// Names referenced inside (including nested functions) and not bound
+    /// inside. Includes `%this` for an arrow that uses `this`.
+    pub free: BTreeSet<String>,
+    /// Names bound by this function itself (params and body declarations).
+    pub bound: BTreeSet<String>,
+    /// Names referenced by nested functions (their free names). A name both
+    /// bound here and in this set is captured. `%this` when a nested arrow
+    /// uses lexical `this`.
+    pub nested_free: BTreeSet<String>,
+    /// Names assigned anywhere inside (including nested functions).
+    pub assigned: BTreeSet<String>,
+    /// Names referenced by nested function *declarations* (hoisted: their
+    /// closures are created at function entry, before the body runs).
+    pub hoisted_free: BTreeSet<String>,
+    /// The function's own `var` names (function-scoped, hoisted).
+    pub vars: BTreeSet<String>,
+    /// The function's own body-level lexical names (`let`/`const`/`class`
+    /// directly in the body, not in a nested block).
+    pub top_lexical: BTreeSet<String>,
+}
+
+impl FnInfo {
+    pub fn captured(&self, name: &str) -> bool {
+        self.nested_free.contains(name)
+    }
+}
+
+/// The body of a function being analyzed.
+pub enum Body<'a> {
+    Stmts(&'a [ast::Stmt]),
+    Expr(&'a ast::Expr),
+}
+
+/// Analyze a function with these parameters and body. `is_arrow` decides
+/// whether `this` is lexical (free) or bound.
+pub fn analyze(params: &[&ast::Pat], body: Body<'_>, is_arrow: bool) -> FnInfo {
+    let mut c = Collector { is_arrow, ..Default::default() };
+    for p in params {
+        c.bind_pat(p);
+        // default values and computed keys are evaluated in the function
+        p.visit_with(&mut c);
+    }
+    match body {
+        Body::Stmts(stmts) => {
+            for s in stmts {
+                c.top_level_decl(s);
+            }
+            for s in stmts {
+                s.visit_with(&mut c);
+            }
+        }
+        Body::Expr(e) => e.visit_with(&mut c),
+    }
+    c.finish()
+}
+
+#[derive(Default)]
+struct Collector {
+    is_arrow: bool,
+    refs: BTreeSet<String>,
+    binds: BTreeSet<String>,
+    assigned: BTreeSet<String>,
+    nested_free: BTreeSet<String>,
+    hoisted_free: BTreeSet<String>,
+    vars: BTreeSet<String>,
+    top_lexical: BTreeSet<String>,
+    uses_this: bool,
+    /// Nesting depth of blocks inside the body (0 = the body itself).
+    block_depth: usize,
+}
+
+impl Collector {
+    fn finish(self) -> FnInfo {
+        let mut free: BTreeSet<String> =
+            self.refs.iter().filter(|n| !self.binds.contains(*n)).cloned().collect();
+        if !self.is_arrow {
+            // A non-arrow function binds its own `arguments`.
+            free.remove("arguments");
+        }
+        if self.is_arrow && self.uses_this {
+            free.insert(LEXICAL_THIS.to_string());
+        }
+        FnInfo {
+            free,
+            bound: self.binds,
+            nested_free: self.nested_free,
+            assigned: self.assigned,
+            hoisted_free: self.hoisted_free,
+            vars: self.vars,
+            top_lexical: self.top_lexical,
+        }
+    }
+
+    /// Record the binding names of a pattern.
+    fn bind_pat(&mut self, p: &ast::Pat) {
+        for n in pat_names(p) {
+            self.binds.insert(n);
+        }
+    }
+
+    /// Body-level declarations (for `top_lexical`).
+    fn top_level_decl(&mut self, s: &ast::Stmt) {
+        if let ast::Stmt::Decl(d) = s {
+            match d {
+                ast::Decl::Var(v) if !matches!(v.kind, ast::VarDeclKind::Var) => {
+                    for d in &v.decls {
+                        self.top_lexical.extend(pat_names(&d.name));
+                    }
+                }
+                ast::Decl::Class(c) => {
+                    self.top_lexical.insert(c.ident.sym.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Merge a nested function's analysis: its free names are references
+    /// here; its lexical `this` (arrows only) is ours.
+    fn nested(&mut self, info: FnInfo, hoisted: bool) {
+        for n in &info.free {
+            if n == LEXICAL_THIS {
+                self.uses_this = true;
+            } else {
+                self.refs.insert(n.clone());
+            }
+            self.nested_free.insert(n.clone());
+            if hoisted {
+                self.hoisted_free.insert(n.clone());
+            }
+        }
+        self.assigned.extend(info.assigned);
+    }
+
+    /// Names assigned by an assignment target (simple or destructuring).
+    fn assign_target_pat(&mut self, p: &ast::Pat) {
+        for n in pat_names(p) {
+            self.refs.insert(n.clone());
+            self.assigned.insert(n);
+        }
+        // defaults and computed keys inside the pattern are evaluated here
+        visit_pat_exprs(p, self);
+    }
+}
+
+/// The names a binding pattern binds.
+pub fn pat_names(p: &ast::Pat) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_pat_names(p, &mut out);
+    out
+}
+
+fn collect_pat_names(p: &ast::Pat, out: &mut Vec<String>) {
+    match p {
+        ast::Pat::Ident(b) => out.push(b.id.sym.to_string()),
+        ast::Pat::Array(a) => {
+            for e in a.elems.iter().flatten() {
+                collect_pat_names(e, out);
+            }
+        }
+        ast::Pat::Object(o) => {
+            for prop in &o.props {
+                match prop {
+                    ast::ObjectPatProp::KeyValue(kv) => collect_pat_names(&kv.value, out),
+                    ast::ObjectPatProp::Assign(a) => out.push(a.key.id.sym.to_string()),
+                    ast::ObjectPatProp::Rest(r) => collect_pat_names(&r.arg, out),
+                }
+            }
+        }
+        ast::Pat::Rest(r) => collect_pat_names(&r.arg, out),
+        ast::Pat::Assign(a) => collect_pat_names(&a.left, out),
+        ast::Pat::Expr(_) | ast::Pat::Invalid(_) => {}
+    }
+}
+
+/// Visit the expressions inside a pattern (defaults, computed keys, member
+/// targets) without treating its names as references.
+fn visit_pat_exprs(p: &ast::Pat, v: &mut Collector) {
+    match p {
+        ast::Pat::Ident(_) | ast::Pat::Invalid(_) => {}
+        ast::Pat::Array(a) => {
+            for e in a.elems.iter().flatten() {
+                visit_pat_exprs(e, v);
+            }
+        }
+        ast::Pat::Object(o) => {
+            for prop in &o.props {
+                match prop {
+                    ast::ObjectPatProp::KeyValue(kv) => {
+                        if let ast::PropName::Computed(c) = &kv.key {
+                            c.expr.visit_with(v);
+                        }
+                        visit_pat_exprs(&kv.value, v);
+                    }
+                    ast::ObjectPatProp::Assign(a) => {
+                        if let Some(d) = &a.value {
+                            d.visit_with(v);
+                        }
+                    }
+                    ast::ObjectPatProp::Rest(r) => visit_pat_exprs(&r.arg, v),
+                }
+            }
+        }
+        ast::Pat::Rest(r) => visit_pat_exprs(&r.arg, v),
+        ast::Pat::Assign(a) => {
+            visit_pat_exprs(&a.left, v);
+            a.right.visit_with(v);
+        }
+        // An expression target (`[o.a, o.b] = ...`) is evaluated here.
+        ast::Pat::Expr(e) => e.visit_with(v),
+    }
+}
+
+fn function_params(f: &ast::Function) -> Vec<&ast::Pat> {
+    f.params.iter().map(|p| &p.pat).collect()
+}
+
+impl Visit for Collector {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.refs.insert(i.sym.to_string());
+    }
+
+    // A binding occurrence is not a reference (bindings are recorded where
+    // their declaration is handled).
+    fn visit_binding_ident(&mut self, _: &ast::BindingIdent) {}
+
+    fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+        self.uses_this = true;
+    }
+
+    // Declarations bind; their initializers are visited.
+    fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+        for d in &v.decls {
+            let names = pat_names(&d.name);
+            if matches!(v.kind, ast::VarDeclKind::Var) {
+                self.vars.extend(names.iter().cloned());
+            }
+            self.binds.extend(names);
+            visit_pat_exprs(&d.name, self);
+            if let Some(init) = &d.init {
+                init.visit_with(self);
+            }
+        }
+    }
+
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.binds.insert(f.ident.sym.to_string());
+        let info = analyze_function(&f.function, None);
+        // A function declaration directly in the body is hoisted.
+        self.nested(info, self.block_depth == 0);
+    }
+
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        let name = f.ident.as_ref().map(|i| i.sym.to_string());
+        let info = analyze_function(&f.function, name.as_deref());
+        self.nested(info, false);
+    }
+
+    fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
+        let params: Vec<&ast::Pat> = a.params.iter().collect();
+        let info = match &*a.body {
+            ast::BlockStmtOrExpr::BlockStmt(b) => analyze(&params, Body::Stmts(&b.stmts), true),
+            ast::BlockStmtOrExpr::Expr(e) => analyze(&params, Body::Expr(e), true),
+        };
+        self.nested(info, false);
+    }
+
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.binds.insert(c.ident.sym.to_string());
+        self.visit_class_parts(&c.class, Some(&c.ident.sym.to_string()));
+    }
+
+    fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
+        let name = c.ident.as_ref().map(|i| i.sym.to_string());
+        self.visit_class_parts(&c.class, name.as_deref());
+    }
+
+    // Object-literal methods and accessors are functions.
+    fn visit_method_prop(&mut self, m: &ast::MethodProp) {
+        if let ast::PropName::Computed(c) = &m.key {
+            c.expr.visit_with(self);
+        }
+        let info = analyze_function(&m.function, None);
+        self.nested(info, false);
+    }
+
+    fn visit_getter_prop(&mut self, g: &ast::GetterProp) {
+        if let ast::PropName::Computed(c) = &g.key {
+            c.expr.visit_with(self);
+        }
+        let info = match &g.body {
+            Some(b) => analyze(&[], Body::Stmts(&b.stmts), false),
+            None => FnInfo::default(),
+        };
+        self.nested(info, false);
+    }
+
+    fn visit_setter_prop(&mut self, sp: &ast::SetterProp) {
+        if let ast::PropName::Computed(c) = &sp.key {
+            c.expr.visit_with(self);
+        }
+        let info = match &sp.body {
+            Some(b) => analyze(&[&sp.param], Body::Stmts(&b.stmts), false),
+            None => FnInfo::default(),
+        };
+        self.nested(info, false);
+    }
+
+    fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
+        if let Some(p) = &c.param {
+            self.bind_pat(p);
+            visit_pat_exprs(p, self);
+        }
+        c.body.visit_with(self);
+    }
+
+    fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+        match &a.left {
+            ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(b)) => {
+                self.refs.insert(b.id.sym.to_string());
+                self.assigned.insert(b.id.sym.to_string());
+            }
+            ast::AssignTarget::Simple(other) => other.visit_with(self),
+            ast::AssignTarget::Pat(p) => {
+                let pat: ast::Pat = match p {
+                    ast::AssignTargetPat::Array(x) => ast::Pat::Array(x.clone()),
+                    ast::AssignTargetPat::Object(x) => ast::Pat::Object(x.clone()),
+                    ast::AssignTargetPat::Invalid(x) => ast::Pat::Invalid(x.clone()),
+                };
+                self.assign_target_pat(&pat);
+            }
+        }
+        a.right.visit_with(self);
+    }
+
+    fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+        if let ast::Expr::Ident(i) = &*u.arg {
+            self.assigned.insert(i.sym.to_string());
+        }
+        u.arg.visit_with(self);
+    }
+
+    fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
+        self.for_head(&f.left);
+        f.right.visit_with(self);
+        self.block(|c| f.body.visit_with(c));
+    }
+
+    fn visit_for_of_stmt(&mut self, f: &ast::ForOfStmt) {
+        self.for_head(&f.left);
+        f.right.visit_with(self);
+        self.block(|c| f.body.visit_with(c));
+    }
+
+    fn visit_block_stmt(&mut self, b: &ast::BlockStmt) {
+        self.block(|c| b.stmts.iter().for_each(|s| s.visit_with(c)));
+    }
+
+    // Labels are not variables.
+    fn visit_labeled_stmt(&mut self, l: &ast::LabeledStmt) {
+        l.body.visit_with(self);
+    }
+    fn visit_break_stmt(&mut self, _: &ast::BreakStmt) {}
+    fn visit_continue_stmt(&mut self, _: &ast::ContinueStmt) {}
+}
+
+impl Collector {
+    fn block(&mut self, f: impl FnOnce(&mut Collector)) {
+        self.block_depth += 1;
+        f(self);
+        self.block_depth -= 1;
+    }
+
+    fn for_head(&mut self, h: &ast::ForHead) {
+        match h {
+            ast::ForHead::VarDecl(v) => v.visit_with(self),
+            ast::ForHead::Pat(p) => self.assign_target_pat(p),
+            ast::ForHead::UsingDecl(u) => u.visit_with(self),
+        }
+    }
+
+    /// A class: the heritage and computed keys are evaluated in the enclosing
+    /// scope; each method, accessor, constructor and field initializer is a
+    /// function with its own `this` (and the class name bound inside).
+    fn visit_class_parts(&mut self, class: &ast::Class, name: Option<&str>) {
+        if let Some(sc) = &class.super_class {
+            sc.visit_with(self);
+        }
+        for m in &class.body {
+            let (key, info) = match m {
+                ast::ClassMember::Constructor(c) => {
+                    let params: Vec<&ast::Pat> = c
+                        .params
+                        .iter()
+                        .filter_map(|p| match p {
+                            ast::ParamOrTsParamProp::Param(p) => Some(&p.pat),
+                            ast::ParamOrTsParamProp::TsParamProp(_) => None,
+                        })
+                        .collect();
+                    let info = match &c.body {
+                        Some(b) => analyze(&params, Body::Stmts(&b.stmts), false),
+                        None => FnInfo::default(),
+                    };
+                    (None, info)
+                }
+                ast::ClassMember::Method(m) => (Some(&m.key), analyze_function(&m.function, None)),
+                ast::ClassMember::ClassProp(p) => {
+                    let info = match &p.value {
+                        Some(v) => analyze(&[], Body::Expr(v), false),
+                        None => FnInfo::default(),
+                    };
+                    (Some(&p.key), info)
+                }
+                ast::ClassMember::StaticBlock(b) => (None, analyze(&[], Body::Stmts(&b.body.stmts), false)),
+                ast::ClassMember::PrivateMethod(m) => (None, analyze_function(&m.function, None)),
+                ast::ClassMember::PrivateProp(p) => {
+                    let info = match &p.value {
+                        Some(v) => analyze(&[], Body::Expr(v), false),
+                        None => FnInfo::default(),
+                    };
+                    (None, info)
+                }
+                ast::ClassMember::Empty(_) | ast::ClassMember::TsIndexSignature(_) | ast::ClassMember::AutoAccessor(_) => {
+                    continue
+                }
+            };
+            if let Some(ast::PropName::Computed(c)) = key {
+                c.expr.visit_with(self);
+            }
+            let mut info = info;
+            if let Some(n) = name {
+                info.free.remove(n);
+            }
+            self.nested(info, false);
+        }
+    }
+}
+
+/// Analyze a `function` (declaration, expression, method): its own name, if
+/// it is a named function expression, is bound inside it.
+pub fn analyze_function(f: &ast::Function, own_name: Option<&str>) -> FnInfo {
+    let params = function_params(f);
+    let mut info = match &f.body {
+        Some(b) => analyze(&params, Body::Stmts(&b.stmts), false),
+        None => analyze(&params, Body::Stmts(&[]), false),
+    };
+    if let Some(n) = own_name {
+        info.free.remove(n);
+    }
+    info
+}

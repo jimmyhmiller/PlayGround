@@ -12,6 +12,7 @@ use partial::residual::Program;
 
 mod codegen;
 mod lower;
+mod scope;
 mod structured;
 pub use lower::compile;
 
