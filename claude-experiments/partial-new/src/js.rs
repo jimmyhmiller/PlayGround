@@ -25,6 +25,7 @@ use crate::jsnum::JsNum;
 use std::collections::HashMap;
 
 use crate::engine::{Client, Step};
+use crate::facts::Info;
 use crate::residual::{BlockId, Program, Terminator};
 
 // ---------------------------------------------------------------------------
@@ -613,6 +614,18 @@ enum Abs {
 }
 
 impl Abs {
+    /// The abstract value of a primitive constant expression.
+    fn from_const_rexpr(e: &RExpr) -> Option<Abs> {
+        Some(match e {
+            RExpr::Num(n) => Abs::Num(*n),
+            RExpr::Str(x) => Abs::Str(x.clone()),
+            RExpr::Bool(b) => Abs::Bool(*b),
+            RExpr::Undef => Abs::Undef,
+            RExpr::Null => Abs::Null,
+            _ => return None,
+        })
+    }
+
     fn is_dynamic(&self) -> bool {
         matches!(self, Abs::Dyn(_))
     }
@@ -2776,9 +2789,10 @@ pub struct Js {
     intrinsics: Vec<&'static str>,
     /// `PE_NO_FACTS`: learn no facts (for debugging).
     facts_off: bool,
-    /// The type a `__abstract(type, ...)` call declares for the variable it
-    /// is read into, with the expression read (see `track_defs`).
-    declared_types: std::cell::RefCell<HashMap<usize, (RExpr, u16)>>,
+    /// What is known of the value a variable is assigned, with the
+    /// expression assigned (see `track_defs`): the type a `__abstract(type,
+    /// ...)` call declares, the sides of an if-converted choice.
+    declared_types: std::cell::RefCell<HashMap<usize, (RExpr, Info)>>,
     /// Per heap address, the bytecode `pc` of the `NewArray`/`NewObject` that
     /// created it. Addresses are never reused, so this is unambiguous. Used by
     /// the duplication profiler to map a duplicated abstract object back to the
@@ -7083,6 +7097,29 @@ impl Js {
                 if let Some(folded) = fold_opaque(op, &operands) {
                     return self.push(s, folded);
                 }
+                // `c ? x : y`: each side as its side of `c` makes it.
+                let operands = if op == "?:" && operands.len() == 3 && !self.facts_off {
+                    if let Abs::Dyn(c) = &operands[0] {
+                        let side = |v: &Abs, truth: bool| -> Abs {
+                            let Abs::Dyn(e) = v else { return v.clone() };
+                            let mut f = s.facts.clone();
+                            crate::facts::learn(&mut f, c, truth, self.typed_intrinsics());
+                            let e2 = self.simplify_with(&f, e);
+                            if e2 == *e {
+                                return v.clone();
+                            }
+                            match Info::of_const(&e2) {
+                                Some(_) => Abs::from_const_rexpr(&e2).unwrap_or(Abs::Dyn(e2)),
+                                None => Abs::Dyn(e2),
+                            }
+                        };
+                        vec![operands[0].clone(), side(&operands[1], true), side(&operands[2], false)]
+                    } else {
+                        operands
+                    }
+                } else {
+                    operands
+                };
                 if let Some(v) = self.decide_opaque(s, op, &operands) {
                     // (The operands not kept as the value still run.)
                     let dropped: Vec<&Abs> = operands.iter().filter(|x| **x != v).collect();
@@ -7139,6 +7176,11 @@ impl Js {
                         Step::Continue
                     }
                     None => {
+                        // Arms that do nothing at runtime need no branch.
+                        if let Some(merged) = self.try_if_convert(s, &c, pc, *t, out) {
+                            *s = merged;
+                            return Step::Continue;
+                        }
                         // Arrays/objects mutated in either arm must escape to a
                         // residual variable *before* we split, so the conditional
                         // mutations residualize and both arms rejoin identically.
@@ -7415,6 +7457,15 @@ impl Js {
             return;
         }
         for op in ops {
+            // (A fact whose cases name a variable this assigns no longer
+            // holds.)
+            let mut defs = Vec::new();
+            op_defs_deep(op, &mut defs);
+            for d in &defs {
+                if st.facts.values().any(|i| i.mentions(*d)) {
+                    st.facts = st.facts.iter().filter(|(_, i)| !i.mentions(*d)).map(|(k, i)| (*k, i.clone())).collect();
+                }
+            }
             match op {
                 Op::Assign { var, expr } | Op::Eval { dst: var, expr } => {
                     // (Only the type: a value's exact constant or range would
@@ -7424,12 +7475,11 @@ impl Js {
                         let facts = &st.facts;
                         let lookup = |v: usize| facts.get(&v).cloned();
                         let full = crate::facts::info_of(expr, &lookup, self.typed_intrinsics());
-                        // (A declared unknown value: the type it declares.)
-                        let types = match self.declared_types.borrow().get(var) {
-                            Some((e, mask)) if e == expr => *mask,
-                            _ => full.types,
-                        };
-                        crate::facts::Info { types, ..crate::facts::Info::top() }
+                        // (A declared unknown value: what is declared.)
+                        match self.declared_types.borrow().get(var) {
+                            Some((e, info)) if e == expr => info.clone(),
+                            _ => crate::facts::Info { types: full.types, ..crate::facts::Info::top() },
+                        }
                     };
                     if info.is_top() {
                         st.facts.remove(var);
@@ -7491,7 +7541,13 @@ impl Js {
                         i
                     });
                 }
-                let lookup = |x: usize| s.facts.get(&x).cloned();
+                let lookup = |x: usize| {
+                    s.facts.get(&x).cloned().or_else(|| {
+                        // (An escaped object's variable.)
+                        (x >= 100_000 && s.escaped.contains(&(x - 100_000)) && Js::escape_var(x - 100_000) == x)
+                            .then(|| Info { types: crate::facts::T_OBJ | crate::facts::T_FUNC, truthy: Some(true), ..Info::top() })
+                    })
+                };
                 Some(crate::facts::info_of(e, &lookup, self.typed_intrinsics()))
             }
             prim => crate::facts::Info::of_const(&prim.to_rexpr()),
@@ -7541,6 +7597,381 @@ impl Js {
             ("&&", [a, b]) => self.truthy_in(s, a).map(|t| if t { b.clone() } else { a.clone() }),
             ("||", [a, b]) => self.truthy_in(s, a).map(|t| if t { a.clone() } else { b.clone() }),
             _ => None,
+        }
+    }
+
+    /// If-conversion. A dynamic branch of an `if` (or `?:`, `&&`, `||`, `??`)
+    /// whose two arms reach the join doing nothing at runtime (no residual
+    /// operation: they only compute values and make fresh objects) needs no
+    /// residual branch. Each arm runs on its own copy of the state (knowing
+    /// its side of the condition); the two meet at the join with every live
+    /// value that differs chosen by the condition (`c ? a : b`), an object an
+    /// arm made written as a literal there. `None` (nothing changed) when an
+    /// arm does anything else or takes more than a few steps.
+    fn try_if_convert(&self, s: &State, c: &Abs, pc: usize, else_pc: usize, out: &mut Vec<Op>) -> Option<State> {
+        const ARM_STEPS: usize = 64;
+        if self.facts_off || self.probing.get() || !s.handlers.is_empty() || std::env::var_os("PE_NO_IFCONV").is_some() {
+            return None;
+        }
+        let (end, _) = self.if_join.get(pc)?.as_ref()?;
+        let end = *end;
+        if self.halt_at.borrow().iter().any(|&h| h > pc && h <= end) {
+            return None;
+        }
+        let Abs::Dyn(r) = c else { return None };
+        // (Arms that call code are left alone: a call's specialization would
+        // record side tables an abandoned attempt could not take back.)
+        if self.code[pc + 1..end].iter().any(|i| {
+            matches!(
+                i,
+                Instr::Call(_)
+                    | Instr::CallMethod(_)
+                    | Instr::NewOp(_)
+                    | Instr::SuperCall(_)
+                    | Instr::SuperCallSpread
+                    | Instr::Yield
+                    | Instr::Await
+                    | Instr::PushHandler { .. }
+                    | Instr::TryFinally { .. }
+                    | Instr::Throw
+                    | Instr::Ret
+                    | Instr::GetIter
+                    | Instr::IterClose
+            )
+        }) {
+            return None;
+        }
+        let depth = s.frames.len();
+        let saved = (
+            self.materialized_fids.borrow().clone(),
+            self.shared_fn_objects.borrow().clone(),
+            self.try_taint.get(),
+            self.branched_contexts.borrow().clone(),
+            self.loop_cond_seen.borrow().clone(),
+            self.loop_exit_dynamic.borrow().clone(),
+        );
+        let restore = || {
+            *self.materialized_fids.borrow_mut() = saved.0.clone();
+            *self.shared_fn_objects.borrow_mut() = saved.1.clone();
+            self.try_taint.set(saved.2);
+            *self.branched_contexts.borrow_mut() = saved.3.clone();
+            *self.loop_cond_seen.borrow_mut() = saved.4.clone();
+            *self.loop_exit_dynamic.borrow_mut() = saved.5.clone();
+        };
+        // Run an arm to the join; false if it does anything at runtime or
+        // leaves the `if` (a `break`, a `continue`, a loop).
+        let run = |st: &mut State| -> bool {
+            let mut ops = Vec::new();
+            let mut at_entry = false;
+            for _ in 0..ARM_STEPS {
+                if st.frames.len() == depth && st.top().pc == end {
+                    return true;
+                }
+                let at = st.top().pc;
+                if st.frames.len() != depth || !(at > pc && at < end) {
+                    return false;
+                }
+                if std::env::var_os("IFCONV_TRACE").is_some() {
+                    eprintln!("[IFCONV]   pc={at} depth={} {:?}", st.frames.len(), self.code.get(at));
+                }
+                match self.step(st, &mut ops, at_entry) {
+                    Step::Continue if ops.is_empty() => at_entry = false,
+                    // (A jump within the arm, or a block boundary: the next
+                    // step starts a block, as the engine's would.)
+                    Step::Jump(next) if ops.is_empty() => {
+                        *st = next;
+                        at_entry = true;
+                    }
+                    other => {
+                        if std::env::var_os("IFCONV_DEBUG").is_some() {
+                            let kind = match other {
+                                Step::Continue => "continue",
+                                Step::Jump(_) => "jump",
+                                Step::Branch { .. } => "branch",
+                                Step::Halt => "halt",
+                            };
+                            eprintln!("[IFCONV]   step at pc={at} {:?}: {kind}, ops {:?}", self.code.get(at), ops);
+                        }
+                        return false;
+                    }
+                }
+            }
+            false
+        };
+        let base = s.next_addr;
+        let dbg = std::env::var_os("IFCONV_DEBUG").is_some();
+        let mut st_t = s.clone();
+        st_t.top_mut().pc = pc + 1;
+        crate::facts::learn(&mut st_t.facts, r, true, self.typed_intrinsics());
+        if !run(&mut st_t) {
+            if dbg {
+                eprintln!("[IFCONV] pc={pc} end={end}: truthy arm stopped at pc={} {:?}", st_t.top().pc, self.code.get(st_t.top().pc));
+            }
+            restore();
+            return None;
+        }
+        let mut st_f = s.clone();
+        st_f.top_mut().pc = else_pc;
+        st_f.next_addr = st_t.next_addr;
+        crate::facts::learn(&mut st_f.facts, r, false, self.typed_intrinsics());
+        if !run(&mut st_f) {
+            if dbg {
+                eprintln!("[IFCONV] pc={pc} end={end}: falsy arm stopped at pc={} {:?}", st_f.top().pc, self.code.get(st_f.top().pc));
+            }
+            restore();
+            return None;
+        }
+        match self.merge_arms(s, &st_t, &st_f, r, base, pc, end, out) {
+            Ok(m) => Some(m),
+            Err(why) => {
+                if dbg {
+                    eprintln!("[IFCONV] pc={pc} end={end}: arms do not merge: {why}");
+                }
+                restore();
+                None
+            }
+        }
+    }
+
+    /// The state after an if-converted branch (see `try_if_convert`): `a`
+    /// (the truthy arm) and `b` (the falsy one) meet at `end`.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_arms(&self, s: &State, a: &State, b: &State, cond: &RExpr, base: usize, pc: usize, end: usize, out: &mut Vec<Op>) -> Result<State, &'static str> {
+        let fi = a.frames.len() - 1;
+        if a.frames.len() != b.frames.len() || a.frames[..fi] != b.frames[..fi] {
+            return Err("frames differ");
+        }
+        let (fa, fb) = (&a.frames[fi], &b.frames[fi]);
+        if fa.func != fb.func || fa.ostack != fb.ostack || fa.this != fb.this || fa.ret != fb.ret || fa.new_target != fb.new_target || fa.generator != fb.generator || fa.locals.len() != fb.locals.len() {
+            return Err("top frame differs");
+        }
+        if a.globals != b.globals || a.fns != b.fns || a.pending_joins != b.pending_joins || a.handlers != b.handlers || a.escaped != b.escaped {
+            return Err("globals/fns/joins differ");
+        }
+        // The objects that existed before are as they were on both paths.
+        for (addr, o) in a.heap.iter() {
+            if *addr < base && b.heap.get(addr) != Some(o) {
+                return Err("an object that existed changed");
+            }
+        }
+
+        // How often each fresh object is referenced (once, to be a literal).
+        let refs = |st: &State| -> HashMap<usize, usize> {
+            let mut n: HashMap<usize, usize> = HashMap::new();
+            let mut count = |v: &Abs| {
+                if let Abs::Ref(x) = v {
+                    if *x >= base {
+                        *n.entry(*x).or_insert(0) += 1;
+                    }
+                }
+            };
+            for f in &st.frames {
+                for v in f.values() {
+                    count(v);
+                }
+            }
+            for v in st.globals.values().map(|(v, _)| v).chain(st.fns.values()) {
+                count(v);
+            }
+            for (_, o) in st.heap.iter() {
+                for c in o.children() {
+                    count(c);
+                }
+            }
+            n
+        };
+        let (ra, rb) = (refs(a), refs(b));
+        let live = self.live_in.get(end).and_then(|l| l.as_ref());
+        let is_live = |slot: usize| live.map_or(true, |bits| bits.get(slot / 64).is_some_and(|w| w & (1u64 << (slot % 64)) != 0));
+        // (An object one arm no longer references may be collected there:
+        // the merged heap has the ones that existed from either.)
+        let mut m = a.clone();
+        m.heap = a.heap.iter().chain(b.heap.iter()).filter(|(addr, _)| **addr < base).map(|(k, v)| (*k, v.clone())).collect();
+        m.next_addr = b.next_addr;
+        m.facts = crate::facts::merge(&a.facts, &b.facts, false);
+        {
+            let mf = m.top_mut();
+            let sf = s.top();
+            mf.dyn_ctl = sf.dyn_ctl;
+            mf.branched = sf.branched;
+        }
+        m.branched_since_head = s.branched_since_head;
+        // (Every value that differs is unset until its choice is made: the
+        // truthy arm's fresh objects are not in the merged heap.)
+        for slot in 0..fa.locals.len() {
+            if fa.locals[slot] != fb.locals[slot] {
+                m.top_mut().locals[slot] = Abs::Undef;
+            }
+        }
+        // The choices to make: each live slot that differs, its two sides.
+        let mut choices: Vec<(usize, RExpr, RExpr, bool)> = Vec::new();
+        for slot in 0..fa.locals.len() {
+            let (va, vb) = (&fa.locals[slot], &fb.locals[slot]);
+            if va == vb || !is_live(slot) {
+                continue;
+            }
+            // (A static value of a slot that drives dispatch stays split, as
+            // at an `if`'s join: merged it would leave the dispatch dynamic.)
+            if self.drives_dispatch[fa.func].get(slot).copied().unwrap_or(false) && (!va.is_dynamic() || !vb.is_dynamic()) {
+                return Err("a static dispatch value stays split");
+            }
+            let (ea, oa) = self.ite_operand(&mut m, a, va, base, &ra, out).ok_or("a value is no operand")?;
+            let (eb, ob) = self.ite_operand(&mut m, b, vb, base, &rb, out).ok_or("a value is no operand")?;
+            choices.push((slot, ea, eb, oa || ob));
+        }
+        if choices.is_empty() {
+            m.prune_facts();
+            return Ok(m);
+        }
+        // A temp assigned here is one no side still to be used reads (its
+        // previous value may be one of them).
+        let mut busy: Vec<usize> = Vec::new();
+        crate::coalesce::rexpr_vars(cond, &mut busy);
+        for (_, ea, eb, _) in &choices {
+            crate::coalesce::rexpr_vars(ea, &mut busy);
+            crate::coalesce::rexpr_vars(eb, &mut busy);
+        }
+        let mut fresh = |tag: u8, a: usize, busy: &mut Vec<usize>| -> usize {
+            let mut k = 0;
+            loop {
+                let v = self.aux_var(tag, pc, a * 8 + k);
+                if !busy.contains(&v) {
+                    busy.push(v);
+                    return v;
+                }
+                k += 1;
+            }
+        };
+        // (The condition is read once.)
+        let c = match cond {
+            RExpr::Var(_) | RExpr::Global(_) => cond.clone(),
+            e if Info::of_const(e).is_some() => cond.clone(),
+            // (Reading it again does nothing: it stays itself, so what later
+            // branches learn of its parts applies.)
+            e if !self.throws(e) && !converts_unknown(e) => cond.clone(),
+            e => {
+                let t = fresh(49, 0, &mut busy);
+                self.emit_temp(&mut m, t, e.clone(), pc, out);
+                RExpr::Var(t)
+            }
+        };
+        let atom = |e: &RExpr| matches!(e, RExpr::Var(_) | RExpr::Global(_)) || Info::of_const(e).is_some();
+        for (slot, ea, eb, object) in choices {
+            let small = atom(&c) && atom(&ea) && atom(&eb);
+            let ite = RExpr::Opaque("?:".into(), vec![c.clone(), ea, eb]);
+            // (An object literal is made once, where the original made it;
+            // a larger choice is computed once, not again at each use.)
+            m.top_mut().locals[slot] = if object || !small {
+                let t = fresh(48, slot, &mut busy);
+                let info = {
+                    let facts = &m.facts;
+                    let lookup = |v: usize| facts.get(&v).cloned();
+                    crate::facts::info_of(&ite, &lookup, self.typed_intrinsics())
+                };
+                self.declared_types.borrow_mut().insert(t, (ite.clone(), info));
+                self.emit_temp(&mut m, t, ite, pc, out);
+                Abs::Dyn(RExpr::Var(t))
+            } else {
+                Abs::Dyn(ite)
+            };
+        }
+        // (No fresh object is referenced but by a value now a literal.)
+        let mut left = Vec::new();
+        for f in &m.frames {
+            for v in f.values() {
+                if matches!(v, Abs::Ref(x) if *x >= base) {
+                    left.push(());
+                }
+            }
+        }
+        if !left.is_empty() {
+            return Err("?");
+        }
+        m.prune_facts();
+        Ok(m)
+    }
+
+    /// A value as an operand of an if-converted choice: its residual
+    /// expression, or, for an object the arm made (referenced once), a
+    /// literal (and whether one was made).
+    fn ite_operand(&self, m: &mut State, st: &State, v: &Abs, base: usize, refs: &HashMap<usize, usize>, out: &mut Vec<Op>) -> Option<(RExpr, bool)> {
+        match v {
+            Abs::Ref(x) if *x >= base => {
+                if refs.get(x) != Some(&1) {
+                    return None;
+                }
+                match st.heap.get(x)? {
+                    HeapObj::Object { props, proto, class } if *proto == INTRINSIC_PROTO && *class == ObjClass::Ordinary => {
+                        let mut fields = Vec::with_capacity(props.len());
+                        for p in props {
+                            let PVal::Data(pv) = &p.val else { return None };
+                            if p.attrs != DEFAULT_ATTRS || p.key == "__proto__" {
+                                return None;
+                            }
+                            fields.push((p.key.clone(), self.ite_operand(m, st, pv, base, refs, out)?.0));
+                        }
+                        Some((RExpr::ObjectLit(fields), true))
+                    }
+                    HeapObj::Array(arr) if arr.props.is_empty() => {
+                        let mut elems = Vec::with_capacity(arr.elems.len());
+                        for (i, e) in arr.elems.iter().enumerate() {
+                            if arr.holes.contains(&i) {
+                                elems.push(RExpr::Hole);
+                            } else {
+                                elems.push(self.ite_operand(m, st, e, base, refs, out)?.0);
+                            }
+                        }
+                        Some((RExpr::ArrayLit(elems), true))
+                    }
+                    _ => None,
+                }
+            }
+            // An object that existed before the branch: its runtime value
+            // (it escapes here, at the join).
+            Abs::Ref(x) => {
+                if !matches!(m.heap.get(x), Some(HeapObj::Object { .. } | HeapObj::Array(_) | HeapObj::Closure { .. })) {
+                    return None;
+                }
+                let mut escaped = std::collections::HashSet::new();
+                let e = self.operand_rexpr(m, v, &mut escaped, out);
+                Some((e, false))
+            }
+            Abs::Dyn(e) => Some((self.simplify_under(st, e), false)),
+            prim => Some((prim.to_rexpr(), false)),
+        }
+    }
+
+    /// `e` as what the path `st` knows makes it: a choice whose condition
+    /// it settles is that side (a variable holding one, that side's
+    /// constant).
+    fn simplify_under(&self, st: &State, e: &RExpr) -> RExpr {
+        self.simplify_with(&st.facts, e)
+    }
+
+    /// `simplify_under`, with the facts given.
+    fn simplify_with(&self, facts: &crate::facts::Facts, e: &RExpr) -> RExpr {
+        let lookup = |v: usize| facts.get(&v).cloned();
+        let settled = |c: &RExpr| crate::facts::info_of(c, &lookup, self.typed_intrinsics()).truthiness();
+        match e {
+            RExpr::Opaque(op, xs) if op == "?:" && xs.len() == 3 => match settled(&xs[0]) {
+                Some(true) => self.simplify_with(facts, &xs[1]),
+                Some(false) => self.simplify_with(facts, &xs[2]),
+                None => e.clone(),
+            },
+            RExpr::Var(v) => {
+                if let Some(cases) = facts.get(v).and_then(|i| i.cases.clone()) {
+                    let side = match settled(&cases.0) {
+                        Some(true) => &cases.1,
+                        Some(false) => &cases.2,
+                        None => return e.clone(),
+                    };
+                    if let Some(c) = &side.eq {
+                        return c.clone();
+                    }
+                }
+                e.clone()
+            }
+            _ => e.clone(),
         }
     }
 
@@ -7607,7 +8038,7 @@ impl Js {
                     mask |= crate::facts::T_UNDEF;
                 }
                 let dst = Js::opaque_call_var(pc);
-                self.declared_types.borrow_mut().insert(dst, (expr.clone(), mask));
+                self.declared_types.borrow_mut().insert(dst, (expr.clone(), Info { types: mask, ..Info::top() }));
                 self.emit_temp(s, dst, expr, pc, out);
                 s.top_mut().pc += 1;
                 self.finish_call(s, Abs::Dyn(RExpr::Var(dst)), Abs::Undef, ret, pc, out);

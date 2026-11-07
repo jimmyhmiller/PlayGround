@@ -70,11 +70,14 @@ pub struct Info {
     pub eq: Option<RExpr>,
     /// Strictly unequal to each of these primitive constants.
     pub ne: Vec<RExpr>,
+    /// The value of `c ? x : y`: the condition and what each side is (a
+    /// decision holds of the value when it holds of both sides).
+    pub cases: Option<Box<(RExpr, Info, Info)>>,
 }
 
 impl Info {
     pub fn top() -> Info {
-        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new() }
+        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None }
     }
 
     fn of_types(types: u16) -> Info {
@@ -148,7 +151,20 @@ impl Info {
             truthy: if self.truthy == o.truthy { self.truthy } else { None },
             eq: if self.eq == o.eq { self.eq.clone() } else { None },
             ne: self.ne.iter().filter(|c| o.ne.contains(c)).cloned().collect(),
+            cases: if self.cases == o.cases { self.cases.clone() } else { None },
         }
+    }
+
+    /// The info of `c ? x : y` from the sides' infos.
+    pub fn choice(c: &RExpr, x: Info, y: Info) -> Info {
+        let mut i = x.join(&y);
+        if let (Some(a), Some(b)) = (x.truthiness(), y.truthiness()) {
+            if a == b {
+                i.truthy = Some(a);
+            }
+        }
+        i.cases = Some(Box::new((c.clone(), x, y)));
+        i
     }
 
     /// `join`, but a bound the two disagree on is dropped (at a loop head:
@@ -168,6 +184,13 @@ impl Info {
     pub fn truthiness(&self) -> Option<bool> {
         if self.truthy.is_some() {
             return self.truthy;
+        }
+        if let Some(c) = &self.cases {
+            if let (Some(a), Some(b)) = (c.1.truthiness(), c.2.truthiness()) {
+                if a == b {
+                    return Some(a);
+                }
+            }
         }
         if let Some(c) = &self.eq {
             return Info::of_const(c).and_then(|i| i.truthy);
@@ -193,6 +216,13 @@ impl Info {
 
     /// `typeof` of the value, when every possible type gives the same answer.
     pub fn typeof_name(&self) -> Option<&'static str> {
+        if let Some(c) = &self.cases {
+            if let (Some(a), Some(b)) = (c.1.typeof_name(), c.2.typeof_name()) {
+                if a == b {
+                    return Some(a);
+                }
+            }
+        }
         let mut name = None;
         for (bit, n) in TYPE_NAMES {
             if self.types & bit != 0 {
@@ -316,10 +346,50 @@ pub fn info_of(e: &RExpr, lookup: Lookup, typed_fns: &[&str]) -> Info {
         RExpr::Var(v) => lookup(*v).unwrap_or_else(Info::top),
         RExpr::Bin(op, a, b) => {
             let (ia, ib) = (info_of(a, lookup, typed_fns), info_of(b, lookup, typed_fns));
+            // (A comparison the facts decide is that boolean.)
+            let decided = match op {
+                Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge => decide_rel(*op, &ia, &ib),
+                Bop::Eq => decide_strict_eq(&ia, &ib),
+                Bop::Ne => decide_strict_eq(&ia, &ib).map(|r| !r),
+                _ => None,
+            };
+            if let Some(r) = decided {
+                return Info::of_const(&RExpr::Bool(r)).unwrap();
+            }
             bin_info(*op, &ia, &ib)
+        }
+        RExpr::Opaque(op, xs) if op == "?:" && xs.len() == 3 => {
+            let c = info_of(&xs[0], lookup, typed_fns);
+            let (x, y) = (info_of(&xs[1], lookup, typed_fns), info_of(&xs[2], lookup, typed_fns));
+            match c.truthiness() {
+                Some(true) => x,
+                Some(false) => y,
+                None => Info::choice(&xs[0], x, y),
+            }
         }
         RExpr::Opaque(op, xs) => {
             let infos: Vec<Info> = xs.iter().map(|x| info_of(x, lookup, typed_fns)).collect();
+            // (`v == null` and `typeof v` the facts decide.)
+            match (op.as_str(), xs.as_slice()) {
+                ("==" | "!=", [a, b]) => {
+                    let other = match (a, b) {
+                        (x, RExpr::Null | RExpr::Undef) => Some(x),
+                        (RExpr::Null | RExpr::Undef, x) => Some(x),
+                        _ => None,
+                    };
+                    if let Some(x) = other {
+                        if let Some(r) = decide_nullish(&info_of(x, lookup, typed_fns)) {
+                            return Info::of_const(&RExpr::Bool(if op == "==" { r } else { !r })).unwrap();
+                        }
+                    }
+                }
+                ("typeof", [_]) => {
+                    if let Some(t) = infos[0].typeof_name() {
+                        return Info::of_const(&RExpr::Str(t.to_string())).unwrap();
+                    }
+                }
+                _ => {}
+            }
             opaque_info(op, &infos)
         }
         RExpr::Call(c, args) => {
@@ -459,8 +529,27 @@ fn opaque_info(op: &str, xs: &[Info]) -> Info {
     }
 }
 
+/// A decision about `a` and `b` that holds of every side of either's
+/// `cases`.
+fn over_cases(a: &Info, b: &Info, f: &dyn Fn(&Info, &Info) -> Option<bool>) -> Option<bool> {
+    if let Some(c) = &a.cases {
+        let (x, y) = (over_cases(&c.1, b, f)?, over_cases(&c.2, b, f)?);
+        return (x == y).then_some(x);
+    }
+    if let Some(c) = &b.cases {
+        let (x, y) = (over_cases(a, &c.1, f)?, over_cases(a, &c.2, f)?);
+        return (x == y).then_some(x);
+    }
+    f(a, b)
+}
+
 /// Decide `a op b` for a relational operator from the operands' infos.
 pub fn decide_rel(op: Bop, a: &Info, b: &Info) -> Option<bool> {
+    if a.cases.is_some() || b.cases.is_some() {
+        if let Some(r) = over_cases(a, b, &|x, y| decide_rel(op, x, y)) {
+            return Some(r);
+        }
+    }
     // (A Symbol operand throws; a comparison of two strings compares text.)
     if (a.types | b.types) & T_SYM != 0 {
         return None;
@@ -528,6 +617,11 @@ fn const_strict_eq(a: &RExpr, b: &RExpr) -> Option<bool> {
 
 /// Decide `a === b` from the operands' infos.
 pub fn decide_strict_eq(a: &Info, b: &Info) -> Option<bool> {
+    if a.cases.is_some() || b.cases.is_some() {
+        if let Some(r) = over_cases(a, b, &decide_strict_eq) {
+            return Some(r);
+        }
+    }
     if a.types & b.types == 0 {
         return Some(false);
     }
@@ -570,12 +664,34 @@ pub fn decide_strict_eq(a: &Info, b: &Info) -> Option<bool> {
 /// never loosely equal to null here: the one exotic exception,
 /// `document.all`, does not exist outside a browser.)
 pub fn decide_nullish(a: &Info) -> Option<bool> {
+    if let Some(c) = &a.cases {
+        if let (Some(x), Some(y)) = (decide_nullish(&c.1), decide_nullish(&c.2)) {
+            if x == y {
+                return Some(x);
+            }
+        }
+    }
     if a.types & !(T_UNDEF | T_NULL) == 0 {
         Some(true)
     } else if a.types & (T_UNDEF | T_NULL) == 0 {
         Some(false)
     } else {
         None
+    }
+}
+
+impl Info {
+    /// Whether this info's `cases` name variable `v` (they describe its
+    /// value at the time: once `v` is assigned they no longer hold).
+    pub fn mentions(&self, v: usize) -> bool {
+        match &self.cases {
+            Some(c) => {
+                let mut vs = Vec::new();
+                crate::coalesce::rexpr_vars(&c.0, &mut vs);
+                vs.contains(&v) || c.1.mentions(v) || c.2.mentions(v)
+            }
+            None => false,
+        }
     }
 }
 
