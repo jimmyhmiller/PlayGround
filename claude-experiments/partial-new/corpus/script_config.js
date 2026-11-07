@@ -1,5 +1,5 @@
 // inputs: [0, 1, 2, 5]
-// forbid-main: lookup\(|TABLE\[|ops\.length|new 
+// forbid-return: lookup\(|TABLE\[|ops\.length|new 
 // Configuration built by top-level code, then used by main: folds away.
 var ops = ["add", "mul", "sub"];
 var TABLE = {};

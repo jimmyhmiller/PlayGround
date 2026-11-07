@@ -79,11 +79,12 @@ fn visit(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
 /// The direct subexpressions of `e`, in evaluation order.
 fn children(e: &RExpr) -> Vec<&RExpr> {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) => {
             vec![]
         }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![a, b],
-        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) => vec![o],
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) | RExpr::OwnMember { obj: o, .. } => vec![o],
+        RExpr::ClassSrc { parent, .. } => parent.iter().map(|p| &**p).collect(),
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().collect(),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => std::iter::once(&**c).chain(xs.iter()).collect(),
         RExpr::BoundMethod { func, recv } => vec![func, recv],
@@ -237,12 +238,17 @@ fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
         return;
     }
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             substitute(a, t, value);
             substitute(b, t, value);
         }
-        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) => substitute(o, t, value),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) | RExpr::OwnMember { obj: o, .. } => substitute(o, t, value),
+        RExpr::ClassSrc { parent, .. } => {
+            if let Some(p) = parent {
+                substitute(p, t, value);
+            }
+        }
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => {
             xs.iter_mut().for_each(|x| substitute(x, t, value))
         }
@@ -467,12 +473,17 @@ fn rewrite(e: &mut RExpr, num: &HashSet<usize>) {
 
 fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
         }
-        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) => f(o),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) | RExpr::OwnMember { obj: o, .. } => f(o),
+        RExpr::ClassSrc { parent, .. } => {
+            if let Some(p) = parent {
+                f(p);
+            }
+        }
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter_mut().for_each(|x| f(x)),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {
             f(c);
@@ -580,7 +591,7 @@ pub fn hoist_common_prefix(prog: &mut Program<Op, Cond>) {
     fn state_free(e: &RExpr) -> bool {
         match e {
             RExpr::Var(_) | RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::BigInt(_) | RExpr::This => true,
-            RExpr::NewFn { .. } | RExpr::Verbatim(_) | RExpr::Hole | RExpr::RegexLit(..) => true,
+            RExpr::NewFn { .. } | RExpr::Verbatim(..) | RExpr::Hole | RExpr::RegexLit(..) => true,
             RExpr::FnRef { caps, .. } => caps.iter().all(state_free),
             RExpr::ArrayLit(xs) => xs.iter().all(state_free),
             RExpr::ObjectLit(fs) => fs.iter().all(|(_, x)| state_free(x)),

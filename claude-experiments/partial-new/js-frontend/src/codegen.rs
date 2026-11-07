@@ -64,6 +64,17 @@ pub fn program_to_js(
     // render inline where they are made (inner ones first: an inline body may
     // make another).
     INLINE.with(|m| m.borrow_mut().clear());
+    CLASS_TEXT.with(|m| {
+        let mut m = m.borrow_mut();
+        m.clear();
+        for (fid, src) in sources.iter().enumerate() {
+            if let Some(src) = src {
+                if let Some((before, after)) = crate::source_mode::class_text(src) {
+                    m.insert(fid, (before, after, src.globals.iter().cloned().collect()));
+                }
+            }
+        }
+    });
     // (A sloppy function made inside strict code would turn strict inline:
     // only one that no strict function makes is inlined.)
     let mut made_in_strict: HashSet<usize> = HashSet::new();
@@ -542,7 +553,13 @@ fn program_reads_var(prog: &Program<Op, Cond>, v: usize) -> bool {
 
 fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) => {}
+        RExpr::OwnMember { obj, .. } => f(obj),
+        RExpr::ClassSrc { parent, .. } => {
+            if let Some(p) = parent {
+                f(p);
+            }
+        }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
@@ -905,6 +922,10 @@ thread_local! {
     /// each one's function expression, and the globals it refers to (which a
     /// local of the enclosing function must not shadow).
     static INLINE: RefCell<HashMap<usize, (String, HashSet<String>)>> = RefCell::new(HashMap::new());
+    /// The source of each class the residual makes from it (by its
+    /// constructor's fid): the text before and after its heritage (none for
+    /// a base class), and the globals it names.
+    static CLASS_TEXT: RefCell<HashMap<usize, (String, Option<String>, Vec<String>)>> = RefCell::new(HashMap::new());
 }
 
 /// Short names for one residual function: its variables, most used first,
@@ -1041,7 +1062,20 @@ fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, g
 fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut HashSet<String>) {
     match e {
         RExpr::Var(v) => *counts.entry(*v).or_insert(0) += 1,
-        RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::Hole | RExpr::Verbatim(_) => {}
+        RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::Hole => {}
+        // (The globals a function kept as source names.)
+        RExpr::Verbatim(_, gs) => globals.extend(gs.iter().cloned()),
+        RExpr::ClassSrc { fid, parent } => {
+            CLASS_TEXT.with(|m| {
+                if let Some((_, _, gs)) = m.borrow().get(fid) {
+                    globals.extend(gs.iter().cloned());
+                }
+            });
+            if let Some(p) = parent {
+                count_rexpr(p, counts, globals);
+            }
+        }
+        RExpr::OwnMember { obj, .. } => count_rexpr(obj, counts, globals),
         RExpr::NewFn { rfid } => INLINE.with(|m| {
             if let Some((_, gs)) = m.borrow().get(rfid) {
                 globals.extend(gs.iter().cloned());
@@ -1366,7 +1400,23 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::Delete(x) => format!("(delete {})", js(x, P_UNARY)),
         RExpr::ArrayLit(xs) => array_literal(xs),
         RExpr::Hole => unreachable!("a hole is only an element of an array literal"),
-        RExpr::Verbatim(t) => wrap(P_ASSIGN, t.clone()),
+        RExpr::Verbatim(t, _) => wrap(P_ASSIGN, t.clone()),
+        RExpr::ClassSrc { fid, parent } => {
+            let text = CLASS_TEXT.with(|m| m.borrow().get(fid).map(|(a, b, _)| (a.clone(), b.clone())));
+            let (before, after) = text.unwrap_or_else(|| panic!("internal: no source for the class of function {fid}"));
+            match (parent, after) {
+                (Some(p), Some(after)) => format!("({before}({}){after})", js(p, P_ASSIGN)),
+                (None, None) => format!("({before})"),
+                _ => panic!("internal: a class's heritage and its source disagree"),
+            }
+        }
+        RExpr::OwnMember { obj, key, kind } => match kind {
+            0 => wrap(P_MEMBER, format!("{}{}", base_js(obj), member_suffix(key))),
+            k => wrap(
+                P_MEMBER,
+                format!("Object.getOwnPropertyDescriptor({}, {}).{}", js(obj, P_ASSIGN), js_string(key), if *k == 1 { "get" } else { "set" }),
+            ),
+        },
         RExpr::ObjectLit(fs) => {
             let parts: Vec<String> = fs.iter().map(|(k, x)| format!("{}: {}", literal_key(k), js_assign(x))).collect();
             format!("{{{}}}", parts.join(", "))

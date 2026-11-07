@@ -338,7 +338,12 @@ fn scan_expr(e: &RExpr, cx: &Ctx, w: &mut Writes) {
             scan_expr(a, cx, w);
             scan_expr(b, cx, w);
         }
-        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => scan_expr(o, cx, w),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::OwnMember { obj: o, .. } => scan_expr(o, cx, w),
+        RExpr::ClassSrc { parent, .. } => {
+            if let Some(p) = parent {
+                scan_expr(p, cx, w);
+            }
+        }
         // `delete o.k` / `delete o[k]` for its value: a write of the key.
         RExpr::Delete(t) => {
             match &**t {
@@ -358,6 +363,6 @@ fn scan_expr(e: &RExpr, cx: &Ctx, w: &mut Writes) {
             scan_expr(recv, cx, w);
         }
         RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| scan_expr(x, cx, w)),
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) => {}
     }
 }

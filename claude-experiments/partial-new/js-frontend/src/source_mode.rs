@@ -66,6 +66,37 @@ pub fn expr(js_name: &str, src: &FnSource) -> Option<String> {
     Some(if needs_directive(src) { format!("(function () {{\n  \"use strict\";\n  return {expr};\n}})()") } else { expr })
 }
 
+/// A class made from its source (`FnNode::Class`): the text of its class
+/// expression before and after its heritage (the parent's expression goes
+/// between them), or the whole text for a base class. `None` for any other
+/// source, or one that names a global the residual defines.
+pub fn class_text(src: &FnSource) -> Option<(String, Option<String>)> {
+    let FnNode::Class { class, name, hint } = &src.node else { return None };
+    if src.globals.iter().any(|g| residual_name(g)) {
+        return None;
+    }
+    let text = print(&ast::Expr::Class(ast::ClassExpr { ident: name.clone(), class: Box::new(class.clone()) }))?;
+    // (An anonymous class named where it is defined is named by a property
+    // definition, as an anonymous function is.)
+    let text = if name.is_none() && !hint.is_empty() {
+        let k = json_string(hint);
+        format!("{{{k}: {text}}}[{k}]")
+    } else if name.is_none() {
+        format!("(0, {text})")
+    } else {
+        text
+    };
+    if class.super_class.is_none() {
+        return Some((text, None));
+    }
+    let (before, after) = text.split_once(PARENT_PLACEHOLDER)?;
+    Some((before.to_string(), Some(after.to_string())))
+}
+
+/// The identifier a class source's heritage is replaced by (see
+/// `FnNode::Class`).
+pub const PARENT_PLACEHOLDER: &str = "__pe_parent";
+
 /// Strict code whose own body does not say so: the directive goes in the
 /// factory.
 fn needs_directive(src: &FnSource) -> bool {
@@ -73,6 +104,8 @@ fn needs_directive(src: &FnSource) -> bool {
         return false;
     }
     let body = match &src.node {
+        // (A class body is strict code.)
+        FnNode::Class { .. } => return false,
         FnNode::Function { func, .. } => func.body.as_ref().map(|b| &b.stmts),
         FnNode::Method(m) => m.function.body.as_ref().map(|b| &b.stmts),
         FnNode::Arrow(a) => match &*a.body {
@@ -142,6 +175,7 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
     // Refuse what the rewrite cannot express.
     let mut check = Check { boxed: &boxed, refuse: false, allow_eval };
     match &node {
+        FnNode::Class { .. } => return None,
         FnNode::Function { func, own_name } => {
             if own_name.as_ref().is_some_and(|n| boxed.contains(&n.sym.to_string())) {
                 return None;
@@ -165,6 +199,7 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
         FnNode::Function { func, .. } => func.visit_mut_with(&mut rw),
         FnNode::Arrow(a) => a.visit_mut_with(&mut rw),
         FnNode::Method(m) => m.function.visit_mut_with(&mut rw),
+        FnNode::Class { .. } => return None,
     }
     let named = |text: String| -> String {
         if js_name.is_empty() {
@@ -175,6 +210,7 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
         }
     };
     let expr = match node {
+        FnNode::Class { .. } => return None,
         // A declaration's name is a binding of its scope (a capture, if the
         // body uses it), not of the function: an anonymous function named by
         // its property definition.

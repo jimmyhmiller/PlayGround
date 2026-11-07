@@ -13,6 +13,9 @@
 //   // forbid-main: <regex>        the residual's `main` must not match (a folding
 //                                  claim about main alone: a script's top-level
 //                                  declarations stay in the residual as globals)
+//   // forbid-return: <regex>      the final top-level `return` of the residual's
+//                                  `main` must not match (what main computes
+//                                  folded, whatever else main defines)
 //   // max-lines: <n>              the residual must have at most n lines
 //
 // Every file gets one verdict:
@@ -171,9 +174,15 @@ for (const f of files) {
     // (Codegen emits the residual's `main` last.)
     const mainAt = residual.lastIndexOf('\nfunction main(');
     const mainText = mainAt < 0 ? residual : residual.slice(mainAt);
+    const forbidReturn = header(src, 'forbid-return');
+    const retAt = mainText.lastIndexOf('\n  return ');
+    const returnText = retAt < 0 ? '' : mainText.slice(retAt, mainText.indexOf(';\n', retAt) + 1);
     if (forbid && new RegExp(forbid).test(residual)) {
       verdict = 'BLOAT';
       detail = 'residual matches forbidden /' + forbid + '/: ' + residual.match(new RegExp(forbid))[0];
+    } else if (forbidReturn && new RegExp(forbidReturn).test(returnText)) {
+      verdict = 'BLOAT';
+      detail = 'residual main return matches forbidden /' + forbidReturn + '/: ' + returnText.match(new RegExp(forbidReturn))[0];
     } else if (forbidMain && new RegExp(forbidMain).test(mainText)) {
       verdict = 'BLOAT';
       detail = 'residual main matches forbidden /' + forbidMain + '/: ' + mainText.match(new RegExp(forbidMain))[0];

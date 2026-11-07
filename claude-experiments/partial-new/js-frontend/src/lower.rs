@@ -59,6 +59,11 @@ pub enum FnNode {
     Arrow(ast::ArrowExpr),
     /// A method of an object literal.
     Method(ast::MethodProp),
+    /// A class (its constructor's source), its heritage, if any, the
+    /// identifier `__pe_parent` standing for the parent the residual gives
+    /// it; `name` its own name, if any, else `hint` the name it takes from
+    /// where it is defined (`const Bar = class {}`).
+    Class { class: ast::Class, name: Option<ast::Ident>, hint: String },
 }
 
 /// `compile_with_entry`, with each function's source (`None` for declared
@@ -625,6 +630,7 @@ impl Compiler {
                 mapped_arguments,
                 script_globals: if self.decls[i].module_body.is_some() { std::mem::take(&mut self.script_decls) } else { vec![] },
                 script_entry: if self.decls[i].module_body.is_some() { self.script_entry.clone() } else { None },
+                class_source: false,
                 kind: if self.decls[i].function.as_ref().is_some_and(|f| f.is_generator) {
                     FnKind::Generator
                 } else {
@@ -1576,6 +1582,9 @@ impl Compiler {
     /// static fields. Inside the class, its name is a binding to the
     /// constructor; methods find `super` through their home object.
     fn lower_class(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx) -> R<Expr> {
+        // (Decided in the enclosing scope, before the class's own.)
+        let source_globals = self.class_source_globals(class, name, ctx);
+        let hint = ctx.name_hint.clone().unwrap_or_default();
         let mut stmts = Vec::new();
         ctx.push();
         let derived = class.super_class.is_some();
@@ -1734,6 +1743,7 @@ impl Compiler {
         };
         let caps = self.capture_exprs(&caps, ctx)?;
         stmts.push(Stmt::Let(class_slot, Expr::Closure(fid, caps)));
+        let ctor_fid = fid;
         // (The rest of the class body refers to the class itself.)
         if let Some(cell) = self_cell {
             stmts.push(Binding { slot: cell, boxed: true, mapped: None }.write(Expr::Var(class_slot)));
@@ -1920,7 +1930,77 @@ impl Compiler {
         }
         ctx.privates = saved_privates;
         ctx.pop();
+        // A class the residual may make from its source: remembered as its
+        // definition leaves it (see `Instr::MarkClass`).
+        if let Some(globals) = source_globals {
+            let mut c = class.clone();
+            if c.super_class.is_some() {
+                c.super_class = Some(Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(
+                    crate::source_mode::PARENT_PLACEHOLDER.into(),
+                    Default::default(),
+                ))));
+            }
+            let name = name.map(|n| ast::Ident::new_no_ctxt(n.into(), Default::default()));
+            let i = ctor_fid - self.decls.len();
+            self.lifted_sources[i] = Some(FnSource { node: FnNode::Class { class: c, name, hint }, captures: vec![], globals, strict: true });
+            self.lifted[i].class_source = true;
+            return Ok(Expr::Seq(stmts, Box::new(Expr::MarkClass(Box::new(Expr::Var(class_slot))))));
+        }
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(class_slot))))
+    }
+
+    /// The globals a class names when the residual can make it from its
+    /// source: it refers to nothing of the enclosing functions but its
+    /// heritage (which the residual supplies), has no private members, no
+    /// static fields or blocks and no computed keys (evaluated when the
+    /// class is made), and no decorators. `None` otherwise.
+    fn class_source_globals(&self, class: &ast::Class, name: Option<&str>, ctx: &FnCtx) -> Option<BTreeSet<String>> {
+        if !class.decorators.is_empty() {
+            return None;
+        }
+        let computed = |k: &ast::PropName| matches!(k, ast::PropName::Computed(_));
+        let mut free: Vec<String> = Vec::new();
+        let mut add = |params: &[ast::Pat], body: &[ast::Stmt], arrow: bool| {
+            let refs: Vec<&ast::Pat> = params.iter().collect();
+            free.extend(scope::analyze(&refs, scope::Body::Stmts(body), arrow).free);
+        };
+        for m in &class.body {
+            match m {
+                ast::ClassMember::Constructor(c) => {
+                    let mut ps = Vec::new();
+                    for p in &c.params {
+                        match p {
+                            ast::ParamOrTsParamProp::Param(p) => ps.push(p.pat.clone()),
+                            ast::ParamOrTsParamProp::TsParamProp(_) => return None,
+                        }
+                    }
+                    add(&ps, c.body.as_ref().map(|b| b.stmts.as_slice()).unwrap_or(&[]), false);
+                }
+                ast::ClassMember::Method(m) if !computed(&m.key) => {
+                    let ps: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
+                    add(&ps, m.function.body.as_ref().map(|b| b.stmts.as_slice()).unwrap_or(&[]), false);
+                }
+                ast::ClassMember::ClassProp(p) if !p.is_static && !computed(&p.key) && p.decorators.is_empty() => {
+                    if let Some(v) = &p.value {
+                        let ret = ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(v.clone()) });
+                        add(&[], &[ret], true);
+                    }
+                }
+                ast::ClassMember::Empty(_) => {}
+                _ => return None,
+            }
+        }
+        let mut globals = BTreeSet::new();
+        for n in free {
+            if Some(n.as_str()) == name || n == "arguments" {
+                continue;
+            }
+            if ctx.resolve_binding(&n).is_some() || ctx.outer_names.contains(&n) || self.name_to_fid.contains_key(&n) {
+                return None;
+            }
+            globals.insert(n);
+        }
+        Some(globals)
     }
 
     fn finish_with_sources(mut self) -> (Vec<FuncDef>, Vec<Option<FnSource>>) {
@@ -2026,9 +2106,9 @@ impl Compiler {
             globals.insert(n.clone());
         }
         let strict = ctx.strict || has_use_strict(&body);
-        let src = FnSource { node: FnNode::Function { func: func.clone(), own_name }, captures: vec![], globals, strict };
+        let src = FnSource { node: FnNode::Function { func: func.clone(), own_name }, captures: vec![], globals: globals.clone(), strict };
         match crate::source_mode::verbatim(js_name, &src) {
-            Some(text) => Ok(Some(Expr::Verbatim(text))),
+            Some(text) => Ok(Some(Expr::Verbatim(text, globals.into_iter().collect()))),
             None => Err("a function with a direct `eval(...)` of code not known here cannot be emitted as is (it uses `super` or a name the residual reserves)".into()),
         }
     }
@@ -2255,6 +2335,7 @@ impl Compiler {
             mapped_arguments: ctx.mapped_arguments,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind,
             is_async: opts.is_async,
             strict: ctx.strict,

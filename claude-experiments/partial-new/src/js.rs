@@ -95,7 +95,11 @@ pub enum Expr {
     /// A function the specializer runs as is (its source text, an
     /// expression): each evaluation a new function object, called at
     /// runtime (a function with a direct `eval` of code it cannot see).
-    Verbatim(String),
+    /// With the globals it names.
+    Verbatim(String, Vec<String>),
+    /// The class `e` evaluates to, just defined: remembered as its
+    /// definition left it (`Instr::MarkClass`); its value is the class.
+    MarkClass(Box<Expr>),
     Bool(bool),
     Undefined,
     Null,
@@ -318,6 +322,10 @@ pub struct FuncDef {
     /// residual's entry takes (the script defines no global of that name, so
     /// the two cannot collide).
     pub script_entry: Option<String>,
+    /// A class constructor whose class the residual may emit from its
+    /// source when the class is as its definition left it (see
+    /// `Instr::MarkClass`).
+    pub class_source: bool,
     pub kind: FnKind,
     /// An async function (or async arrow or method): calls of it are never
     /// inlined, its body is a residual `async` function.
@@ -360,7 +368,7 @@ enum Instr {
     PushStr(String),
     /// Push the BigInt literal with these decimal digits (a runtime value).
     PushBigInt(String),
-    PushVerbatim(String),
+    PushVerbatim(String, Vec<String>),
     PushBool(bool),
     PushUndef,
     PushNull,
@@ -377,6 +385,9 @@ enum Instr {
     /// `x++` whose place residualizes: the old value must be captured before the
     /// write, otherwise the residual re-reads the (already-incremented) place.
     Snapshot,
+    /// Peek at a class just defined (its constructor on top) and remember
+    /// its objects as its definition left them (see `Js::class_snapshots`).
+    MarkClass,
     Bin(Bop),
     NewObject(Vec<String>),
     NewArray(usize),
@@ -524,8 +535,16 @@ pub enum RExpr {
     /// An elision in an array literal (`[1, , 3]`): only an element of
     /// `ArrayLit` / `Op::NewArray`.
     Hole,
-    /// A function expression's source text, run as is (see `Expr::Verbatim`).
-    Verbatim(String),
+    /// A function expression's source text, run as is (see `Expr::Verbatim`),
+    /// with the globals it names.
+    Verbatim(String, Vec<String>),
+    /// The class of constructor `fid` made from its source (with `parent`
+    /// as its heritage): it is as its definition left it (see
+    /// `Instr::MarkClass`).
+    ClassSrc { fid: usize, parent: Option<Box<RExpr>> },
+    /// A method (`kind` 0), getter (1) or setter (2) a class definition put
+    /// on `obj` under `key`: reading it has no effect.
+    OwnMember { obj: Box<RExpr>, key: String, kind: u8 },
     /// A fresh function object of a capture-free residual function (its
     /// factory of no captures, called): each evaluation a new object.
     NewFn { rfid: usize },
@@ -787,6 +806,34 @@ struct PendingJoin {
     depth: usize,
     mods: Vec<usize>,
     globals: Vec<String>,
+}
+
+/// The objects of the class whose constructor is at `c`: the constructor,
+/// its prototype, then the functions on either (its methods and accessors).
+fn class_objects(heap: &Heap, c: usize) -> Option<Vec<(usize, HeapObj)>> {
+    let co = heap.get(&c)?;
+    let HeapObj::Closure { props, .. } = co else { return None };
+    let p = props.iter().find_map(|pr| match (&*pr.key, &pr.val) {
+        ("prototype", PVal::Data(Abs::Ref(p))) => Some(*p),
+        _ => None,
+    })?;
+    let po = heap.get(&p)?;
+    let HeapObj::Object { props: pprops, .. } = po else { return None };
+    let mut out = vec![(c, co.clone()), (p, po.clone())];
+    for pr in props.iter().filter(|pr| pr.key != "prototype").chain(pprops.iter().filter(|pr| pr.key != "constructor")) {
+        let vals: Vec<&Abs> = match &pr.val {
+            PVal::Data(v) => vec![v],
+            PVal::Accessor { get, set } => vec![get, set],
+        };
+        for v in vals {
+            if let Abs::Ref(m) = v {
+                if let Some(o @ HeapObj::Closure { .. }) = heap.get(m) {
+                    out.push((*m, o.clone()));
+                }
+            }
+        }
+    }
+    Some(out)
 }
 
 /// How much data a static loop may build before it is a runtime loop (see
@@ -1325,7 +1372,7 @@ fn analyze_loop_mutations(
         }
         match &code[pc] {
             Instr::Load(s) => stack.push(Some(*s)),
-            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushVerbatim(_) | Instr::PushBool(_) | Instr::PushUndef
+            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushVerbatim(..) | Instr::PushBool(_) | Instr::PushUndef
             | Instr::PushNull | Instr::PushThis | Instr::PushGlobal(_) | Instr::PushFunc(_) => {
                 stack.push(None)
             }
@@ -1333,7 +1380,7 @@ fn analyze_loop_mutations(
                 let t = stack.last().copied().unwrap_or(None);
                 stack.push(t);
             }
-            Instr::Snapshot | Instr::ChkCoercible(_) => {} // peek/transform top in place
+            Instr::Snapshot | Instr::MarkClass | Instr::ChkCoercible(_) => {} // peek/transform top in place
             Instr::Pop | Instr::Store(_) | Instr::SetGlobalOp(_) | Instr::Throw | Instr::Ret => {
                 popn!(1)
             }
@@ -1478,7 +1525,7 @@ fn analyze_dispatch_drivers(
         }
         match &code[pc] {
             Instr::Load(s) => stack.push(Ent { slot: Some(*s), ff: BTreeSet::new() }),
-            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushVerbatim(_) | Instr::PushBool(_) | Instr::PushUndef
+            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushVerbatim(..) | Instr::PushBool(_) | Instr::PushUndef
             | Instr::PushNull | Instr::PushThis | Instr::PushGlobal(_) | Instr::PushFunc(_) => {
                 stack.push(Ent::default())
             }
@@ -1486,7 +1533,7 @@ fn analyze_dispatch_drivers(
                 let t = stack.last().cloned().unwrap_or_default();
                 stack.push(t);
             }
-            Instr::Snapshot | Instr::ChkCoercible(_) => {}
+            Instr::Snapshot | Instr::MarkClass | Instr::ChkCoercible(_) => {}
             Instr::GetProp(_) => {
                 let e = pop!();
                 stack.push(Ent { slot: None, ff: consumed(e) });
@@ -2068,7 +2115,11 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
         Expr::Num(n) => code.push(Instr::PushNum(*n)),
         Expr::Str(s) => code.push(Instr::PushStr(s.clone())),
         Expr::BigInt(d) => code.push(Instr::PushBigInt(d.clone())),
-        Expr::Verbatim(t) => code.push(Instr::PushVerbatim(t.clone())),
+        Expr::Verbatim(t, g) => code.push(Instr::PushVerbatim(t.clone(), g.clone())),
+        Expr::MarkClass(e) => {
+            compile_expr(e, code, aux);
+            code.push(Instr::MarkClass);
+        }
         Expr::Bool(b) => code.push(Instr::PushBool(*b)),
         Expr::Undefined => code.push(Instr::PushUndef),
         Expr::Null => code.push(Instr::PushNull),
@@ -2598,6 +2649,13 @@ pub struct Js {
     object_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Temps that only ever hold a fresh symbol (`Symbol()` results).
     symbol_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Per function: a class constructor whose class may be emitted from
+    /// its source (`FuncDef::class_source`).
+    fn_class_source: Vec<bool>,
+    /// The objects of each class just defined (by its constructor's address:
+    /// the constructor, its prototype, then its member functions), as its
+    /// definition left them.
+    class_snapshots: std::cell::RefCell<HashMap<usize, Vec<(usize, HeapObj)>>>,
     /// Per function: the capture-free closure object (by address) the residual
     /// shares one function object for; any other is made fresh.
     shared_fn_objects: std::cell::RefCell<HashMap<usize, usize>>,
@@ -3199,6 +3257,8 @@ impl Js {
             entry_name: program.iter().find_map(|f| f.script_entry.clone()).unwrap_or_else(|| "main".to_string()),
             object_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             symbol_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
+            fn_class_source: program.iter().map(|f| f.class_source).collect(),
+            class_snapshots: std::cell::RefCell::new(HashMap::new()),
             shared_fn_objects: std::cell::RefCell::new(HashMap::new()),
             is_recursive,
             has_try,
@@ -4592,7 +4652,7 @@ fn bigint_mix(op: Bop, a: &RExpr, b: &RExpr) -> bool {
 /// regular expression, `Object.create`)?
 pub fn makes_object(e: &RExpr) -> bool {
     match e {
-        RExpr::New(..) | RExpr::ObjectLit(_) | RExpr::ArrayLit(_) | RExpr::FnRef { .. } | RExpr::NewFn { .. } | RExpr::RegexLit(..) | RExpr::Verbatim(_) => true,
+        RExpr::New(..) | RExpr::ObjectLit(_) | RExpr::ArrayLit(_) | RExpr::FnRef { .. } | RExpr::NewFn { .. } | RExpr::RegexLit(..) | RExpr::Verbatim(..) => true,
         RExpr::Call(c, _) => matches!(&**c, RExpr::Get(o, m) if m == "create" && matches!(&**o, RExpr::Global(g) if g == "Object")),
         _ => false,
     }
@@ -5409,10 +5469,20 @@ impl Client for Js {
             Instr::PushNum(n) => self.push(s, Abs::Num(*n)),
             Instr::PushStr(st) => self.push(s, Abs::Str(st.clone())),
             Instr::PushBigInt(d) => self.push(s, Abs::Dyn(RExpr::BigInt(d.clone()))),
+            Instr::MarkClass => {
+                if let Some(Abs::Ref(c)) = s.top().ostack.last().cloned() {
+                    if matches!(s.heap.get(&c), Some(HeapObj::Closure { fid, .. }) if self.fn_class_source[*fid]) {
+                        if let Some(objs) = class_objects(&s.heap, c) {
+                            self.class_snapshots.borrow_mut().insert(c, objs);
+                        }
+                    }
+                }
+                self.advance(s)
+            }
             // A function run as is: made here, at runtime.
-            Instr::PushVerbatim(t) => {
+            Instr::PushVerbatim(t, g) => {
                 let dst = self.aux_var(47, pc, 0);
-                self.emit_temp(s, dst, RExpr::Verbatim(t.clone()), pc, out);
+                self.emit_temp(s, dst, RExpr::Verbatim(t.clone(), g.clone()), pc, out);
                 self.push(s, Abs::Dyn(RExpr::Var(dst)))
             }
             Instr::PushBool(b) => self.push(s, Abs::Bool(*b)),
@@ -11528,6 +11598,100 @@ impl Js {
         }
     }
 
+    /// Materialize the class whose constructor is at `addr` from its source
+    /// (`RExpr::ClassSrc`) when its objects are as its definition left them
+    /// (see `class_snapshots`) and none of them is materialized yet: its
+    /// prototype and member functions are then read from it. `false` when
+    /// it is not.
+    #[allow(clippy::too_many_arguments)]
+    fn class_from_source(
+        &self,
+        dst: usize,
+        addr: usize,
+        o: &HeapObj,
+        fid: usize,
+        heap: &Heap,
+        shells: &mut Vec<Op>,
+        seen: &mut HashMap<usize, usize>,
+    ) -> bool {
+        let Some(objs) = self.class_snapshots.borrow().get(&addr).cloned() else {
+            if std::env::var_os("CLASS_DEBUG").is_some() {
+                eprintln!("[CLASS] fid {fid} @{addr}: no snapshot");
+            }
+            return false;
+        };
+        // (An object it refers to that has escaped since is the same object:
+        // its escape variable.)
+        let same = |then: &HeapObj, now: Option<&HeapObj>| {
+            let unescape = |o: &HeapObj| {
+                let mut o = o.clone();
+                for v in o.children_mut() {
+                    if let Abs::Dyn(RExpr::Var(var)) = v {
+                        if (Js::escape_var(0)..Js::escape_var(400_000)).contains(var) {
+                            *v = Abs::Ref(*var - Js::escape_var(0));
+                        }
+                    }
+                }
+                o
+            };
+            now.is_some_and(|now| unescape(then) == unescape(now))
+        };
+        if !objs.iter().all(|(a, ob)| same(ob, heap.get(a))) || objs.iter().skip(1).any(|(a, _)| seen.contains_key(a)) {
+            if std::env::var_os("CLASS_DEBUG").is_some() {
+                for (a, ob) in &objs {
+                    if !same(ob, heap.get(a)) {
+                        eprintln!("[CLASS] fid {fid}: @{a} changed: {:?}\n   now {:?}", ob, heap.get(a));
+                    }
+                }
+            }
+            return false;
+        }
+        // (`extends null`: the prototype has no parent, the constructor
+        // keeps Function.prototype.)
+        let extends_null = matches!(&objs[1].1, HeapObj::Object { proto: Abs::Null, .. });
+        let parent = match (o, &self.fn_kinds[fid]) {
+            (HeapObj::Closure { .. }, FnKind::ClassCtor { derived: true }) if extends_null => Some(Box::new(RExpr::Null)),
+            (HeapObj::Closure { proto, .. }, FnKind::ClassCtor { derived: true }) => {
+                let mut no_fills = Vec::new();
+                let r = self.mat_value(proto, heap, shells, &mut no_fills, seen);
+                if !no_fills.is_empty() {
+                    // (The parent's fills would have to come first: not
+                    // from source then.)
+                    return false;
+                }
+                Some(Box::new(r))
+            }
+            _ => None,
+        };
+        shells.push(Op::Assign { var: dst, expr: RExpr::ClassSrc { fid, parent } });
+        let p = objs[1].0;
+        let pvar = Js::escape_var(p);
+        seen.insert(p, pvar);
+        shells.push(Op::Eval { dst: pvar, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(dst)), key: "prototype".into(), kind: 0 } });
+        for (holder, var, skip) in [(addr, dst, "prototype"), (p, pvar, "constructor")] {
+            let props = match &heap[&holder] {
+                HeapObj::Closure { props, .. } | HeapObj::Object { props, .. } => props.clone(),
+                _ => Vec::new(),
+            };
+            for pr in props.iter().filter(|pr| pr.key != skip) {
+                let vals: Vec<(&Abs, u8)> = match &pr.val {
+                    PVal::Data(v) => vec![(v, 0)],
+                    PVal::Accessor { get, set } => vec![(get, 1), (set, 2)],
+                };
+                for (v, kind) in vals {
+                    if let Abs::Ref(m) = v {
+                        if !seen.contains_key(m) {
+                            let mv = Js::escape_var(*m);
+                            seen.insert(*m, mv);
+                            shells.push(Op::Eval { dst: mv, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(var)), key: pr.key.clone(), kind } });
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// The prototype of the class constructor at `addr` when it is still the
     /// one its class definition made: `C.prototype` non-writable, an
     /// ordinary object whose first own property is `constructor`, `C`,
@@ -11661,6 +11825,10 @@ impl Js {
             // phase so the cells it captures already exist as shells.
             o @ HeapObj::Closure { fid, captured, .. } => {
                 let (o, fid, captured) = (o.clone(), *fid, captured.clone());
+                // A class as its definition left it: made from its source.
+                if self.fn_class_source[fid] && self.class_from_source(dst, addr, &o, fid, heap, shells, seen) {
+                    return;
+                }
                 let caps: Vec<RExpr> = captured
                     .iter()
                     .map(|c| self.mat_value(c, heap, shells, fills, seen))
@@ -13190,7 +13358,7 @@ impl Js {
                 Instr::PushBigInt(_) => panic!(
                     "the Rust reference interpreter does not model BigInt; validate with the Node oracle"
                 ),
-                Instr::PushVerbatim(_) => panic!(
+                Instr::PushVerbatim(..) => panic!(
                     "the Rust reference interpreter cannot run a function kept as source; validate with the Node oracle"
                 ),
                 Instr::PushBool(b) => ostack.push(JsVal::Bool(*b)),
@@ -13201,7 +13369,7 @@ impl Js {
                      with the Node oracle"
                 ),
                 Instr::Load(slot) => ostack.push(locals[*slot].clone()),
-                Instr::Snapshot => {} // identity for concrete execution
+                Instr::Snapshot | Instr::MarkClass => {} // identity for concrete execution
                 Instr::Store(slot) => locals[*slot] = ostack.pop().unwrap(),
                 Instr::Pop => {
                     ostack.pop();
@@ -13851,7 +14019,7 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -
             heap.push(CHeap::Object(vs));
             JsVal::Ref(heap.len() - 1)
         }
-        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {
+        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) | RExpr::ClassSrc { .. } | RExpr::OwnMember { .. } => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
                  read / call / new / residual function / bound method; validate with the Node oracle"
@@ -13964,7 +14132,12 @@ fn fmt_rexpr(e: &RExpr) -> String {
         RExpr::RegexLit(p, f) => format!("/{}/{f}", regex_literal_source(p)),
         RExpr::BigInt(d) => format!("{d}n"),
         RExpr::Hole => String::new(),
-        RExpr::Verbatim(t) => format!("({t})"),
+        RExpr::Verbatim(t, _) => format!("({t})"),
+        RExpr::ClassSrc { fid, parent } => match parent {
+            Some(p) => format!("(class:{fid} extends {})", fmt_rexpr(p)),
+            None => format!("(class:{fid})"),
+        },
+        RExpr::OwnMember { obj, key, kind } => format!("{}.{key}#{kind}", fmt_rexpr(obj)),
         RExpr::NewFn { rfid } => format!("__mk{rfid}()"),
         RExpr::Await(e) => format!("(await {})", fmt_rexpr(e)),
         RExpr::Delete(e) => format!("(delete {})", fmt_rexpr(e)),
@@ -14074,6 +14247,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14136,6 +14310,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14179,6 +14354,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14247,6 +14423,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14297,6 +14474,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14345,6 +14523,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14390,6 +14569,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14406,6 +14586,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14433,6 +14614,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14479,6 +14661,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14532,6 +14715,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14548,6 +14732,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14580,6 +14765,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14722,6 +14908,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -14801,6 +14988,7 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
+            class_source: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
