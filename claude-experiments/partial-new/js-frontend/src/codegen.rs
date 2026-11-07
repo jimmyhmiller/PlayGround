@@ -1581,11 +1581,12 @@ fn js(e: &RExpr, min: u8) -> String {
             let a: Vec<String> = args.iter().map(|x| js(x, P_ASSIGN)).collect();
             render_new(callee, js(callee, 0), &a)
         }
-        // (A function expression needs parentheses only where it would be
-        // read as more than one: a callee or a member's base.)
+        // (A function expression without parentheses only as an assignment
+        // expression: a right-hand side, an argument, an element. A callee,
+        // a member's base or a statement's start would read it otherwise.)
         RExpr::FnRef { rfid, caps } if caps.is_empty() && INLINE_VALUE.with(|m| m.borrow().contains_key(rfid)) => {
             let text = INLINE_VALUE.with(|m| m.borrow()[rfid].0.clone());
-            if min > P_ASSIGN { format!("({text})") } else { text }
+            if min == P_ASSIGN { text } else { format!("({text})") }
         }
         RExpr::FnRef { rfid, caps } => {
             let cs: Vec<String> = caps.iter().map(|x| js(x, P_ASSIGN)).collect();
