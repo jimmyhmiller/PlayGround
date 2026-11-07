@@ -722,10 +722,20 @@ mod tests {
     /// specialize.
     #[test]
     fn passthrough_global_call() {
-        let src = r#"function main(x) { return parseInt("42") + x; }"#;
+        let src = r#"function main(x) { return encodeURIComponent("a b") + x; }"#;
         let js = to_js(src).unwrap();
-        assert!(js.contains(r#"parseInt("42")"#), "got:\n{js}");
+        assert!(js.contains(r#"encodeURIComponent("a b")"#), "got:\n{js}");
         assert_node_equiv(src, &[0, 5, -3, 100]);
+    }
+
+    /// `parseInt`/`parseFloat`/`isNaN` and the `Number.*` predicates fold on
+    /// static arguments.
+    #[test]
+    fn number_parsing_folds() {
+        let src = r#"function main(x) { return [parseInt("  42px"), parseInt("-0"), parseInt("0x1f"), parseInt("z", 36), parseInt("12", 1), parseFloat("3.5e2x"), parseFloat(".5"), isNaN("a"), isFinite("1e3"), Number.isNaN("x"), Number.isInteger(5), Number.isSafeInteger(2 ** 53), Number.parseInt("7"), 1 / parseInt("-0"), x]; }"#;
+        let js = to_js(src).unwrap();
+        assert!(!js.contains("parse") && !js.contains("isNaN") && !js.contains("isFinite"), "got:\n{js}");
+        assert_node_equiv(src, &[0, 3]);
     }
 
     /// A method call on a runtime global (`Math.floor`) passes through, with the

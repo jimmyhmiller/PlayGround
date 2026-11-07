@@ -157,6 +157,108 @@ impl JsNum {
     }
 }
 
+/// The global `parseInt(string, radix)` on an already-converted string and
+/// `ToInt32(radix)`: leading whitespace and a sign are skipped, radix 0
+/// means 10 (or 16 after a `0x`/`0X` prefix), then the longest prefix of
+/// radix digits is read; no digits is `NaN`. `None` when the value is not
+/// exactly computable here (a non-decimal radix with more digits than an
+/// `f64` holds exactly, where engines round differently).
+pub fn parse_int(s: &str, radix: i32) -> Option<JsNum> {
+    let mut t = s.trim_start_matches(is_js_whitespace);
+    let mut sign = 1.0;
+    if let Some(r) = t.strip_prefix('-') {
+        sign = -1.0;
+        t = r;
+    } else if let Some(r) = t.strip_prefix('+') {
+        t = r;
+    }
+    let mut r = radix;
+    let mut strip_prefix = true;
+    if r != 0 {
+        if !(2..=36).contains(&r) {
+            return Some(JsNum(f64::NAN));
+        }
+        if r != 16 {
+            strip_prefix = false;
+        }
+    } else {
+        r = 10;
+    }
+    if strip_prefix && t.len() >= 2 && (t.starts_with("0x") || t.starts_with("0X")) {
+        t = &t[2..];
+        r = 16;
+    }
+    let r = r as u32;
+    let end = t.char_indices().find(|(_, c)| c.to_digit(r).is_none()).map_or(t.len(), |(i, _)| i);
+    let digits = &t[..end];
+    if digits.is_empty() {
+        return Some(JsNum(f64::NAN));
+    }
+    let v = if r == 10 {
+        // Correctly rounded, as engines do for decimal.
+        digits.parse::<f64>().ok()?
+    } else {
+        let mut v: u128 = 0;
+        for c in digits.chars() {
+            v = v.checked_mul(r as u128)?.checked_add(c.to_digit(r)? as u128)?;
+        }
+        if v > (1u128 << 53) {
+            return None;
+        }
+        v as f64
+    };
+    Some(JsNum(sign * v))
+}
+
+/// The global `parseFloat(string)` on an already-converted string: leading
+/// whitespace is skipped and the longest prefix that is a
+/// `StrDecimalLiteral` (with sign and `Infinity`) is read; none is `NaN`.
+pub fn parse_float(s: &str) -> JsNum {
+    let t = s.trim_start_matches(is_js_whitespace);
+    let (sign, body) = match t.as_bytes().first() {
+        Some(b'+') => (1.0, &t[1..]),
+        Some(b'-') => (-1.0, &t[1..]),
+        _ => (1.0, t),
+    };
+    if body.starts_with("Infinity") {
+        return JsNum(sign * f64::INFINITY);
+    }
+    let b = body.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut mant = i;
+    if i < b.len() && b[i] == b'.' {
+        let f = i + 1;
+        let mut j = f;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        mant += j - f;
+        if mant > 0 {
+            i = j;
+        }
+    }
+    if mant == 0 {
+        return JsNum(f64::NAN);
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let e = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > e {
+            i = j;
+        }
+    }
+    JsNum(sign * body[..i].parse::<f64>().unwrap_or(f64::NAN))
+}
+
 /// `StrUnsignedDecimalLiteral` without `Infinity`: digits with an optional
 /// fraction and exponent, at least one digit in the mantissa.
 fn is_decimal_literal(s: &str) -> bool {
@@ -300,5 +402,43 @@ mod tests {
         assert!(JsNum(0.0).js_eq(JsNum(-0.0)));
         assert_eq!(JsNum(f64::NAN), JsNum(-f64::NAN));
         assert!(!JsNum(f64::NAN).js_eq(JsNum(f64::NAN)));
+    }
+}
+
+#[cfg(test)]
+mod parse_global_tests {
+    use super::*;
+    fn pi(s: &str, r: i32) -> String {
+        parse_int(s, r).map(|n| n.to_js_string()).unwrap_or("none".into())
+    }
+    #[test]
+    fn parse_int_cases() {
+        assert_eq!(pi("  42px", 0), "42");
+        assert_eq!(pi("-0", 0), "0");
+        assert!(parse_int("-0", 0).unwrap().f().is_sign_negative());
+        assert_eq!(pi("0x1F", 0), "31");
+        assert_eq!(pi("0x1F", 16), "31");
+        assert_eq!(pi("0x1F", 10), "0");
+        assert_eq!(pi("z", 36), "35");
+        assert_eq!(pi("12", 1), "NaN");
+        assert_eq!(pi("", 0), "NaN");
+        assert_eq!(pi("-", 0), "NaN");
+        assert_eq!(pi("1e3", 0), "1");
+        assert_eq!(pi("123456789012345678901234567890", 10), "1.2345678901234568e+29");
+        assert_eq!(pi("ffffffffffffffffffff", 16), "none");
+    }
+    #[test]
+    fn parse_float_cases() {
+        let pf = |s: &str| parse_float(s).to_js_string();
+        assert_eq!(pf(" 3.14abc"), "3.14");
+        assert_eq!(pf("1e"), "1");
+        assert_eq!(pf("1e+"), "1");
+        assert_eq!(pf("1.5e3x"), "1500");
+        assert_eq!(pf(".5"), "0.5");
+        assert_eq!(pf("5."), "5");
+        assert_eq!(pf("."), "NaN");
+        assert_eq!(pf("-Infinityx"), "-Infinity");
+        assert_eq!(pf("0x10"), "0");
+        assert!(parse_float("-0").f().is_sign_negative());
     }
 }

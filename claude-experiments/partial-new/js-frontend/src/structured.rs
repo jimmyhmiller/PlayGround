@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use partial::js::{Bop, Cond, Op, RExpr};
+use partial::js::{may_throw, Bop, Cond, Op, RExpr};
 use partial::residual::{Program, Terminator};
 
 use crate::codegen::{op_to_js, rexpr_to_js};
@@ -39,6 +39,8 @@ enum Stmt<'a> {
     Loop { label: String, cond: Option<CondExpr>, body: Vec<Stmt<'a>> },
     Break(String),
     Continue(String),
+    /// An expression evaluated for its effect (an `if` with empty arms).
+    Eval(RExpr),
 }
 
 /// A branch condition, kept as an expression so it can be negated cleanly.
@@ -342,7 +344,7 @@ fn mentions_label(stmts: &[Stmt], label: &str) -> bool {
         Stmt::Break(l) | Stmt::Continue(l) => l == label,
         Stmt::If { then, els, .. } => mentions_label(then, label) || mentions_label(els, label),
         Stmt::Block { body, .. } | Stmt::Loop { body, .. } => mentions_label(body, label),
-        Stmt::Op(_) | Stmt::Exit(_) => false,
+        Stmt::Op(_) | Stmt::Exit(_) | Stmt::Eval(_) => false,
     })
 }
 
@@ -413,8 +415,11 @@ fn cleanup<'a>(stmts: Vec<Stmt<'a>>, changed: &mut bool) -> Vec<Stmt<'a>> {
                 let then = cleanup(then, changed);
                 let els = cleanup(els, changed);
                 if then.is_empty() && els.is_empty() {
-                    // Keep the condition's evaluation (it may throw).
-                    out.push(Stmt::If { cond, then, els });
+                    // Only the condition's evaluation remains (it may throw).
+                    *changed = true;
+                    if may_throw(&cond.expr) {
+                        out.push(Stmt::Eval(cond.expr));
+                    }
                 } else if then.is_empty() {
                     *changed = true;
                     out.push(Stmt::If { cond: cond.not(), then: els, els: Vec::new() });
@@ -442,7 +447,7 @@ fn nesting(stmts: &[Stmt]) -> usize {
         .map(|s| match s {
             Stmt::If { then, els, .. } => 1 + nesting(then).max(nesting(els)),
             Stmt::Block { body, .. } | Stmt::Loop { body, .. } => 1 + nesting(body),
-            Stmt::Op(_) | Stmt::Exit(_) | Stmt::Break(_) | Stmt::Continue(_) => 0,
+            Stmt::Op(_) | Stmt::Exit(_) | Stmt::Eval(_) | Stmt::Break(_) | Stmt::Continue(_) => 0,
         })
         .max()
         .unwrap_or(0)
@@ -473,7 +478,7 @@ fn needed_labels(stmts: &[Stmt], loops: &mut Vec<String>, need: &mut HashSet<Str
                 needed_labels(body, loops, need);
                 loops.pop();
             }
-            Stmt::Op(_) | Stmt::Exit(_) => {}
+            Stmt::Op(_) | Stmt::Exit(_) | Stmt::Eval(_) => {}
         }
     }
 }
@@ -512,6 +517,17 @@ fn print(stmts: &[Stmt], ind: &str, loops: &mut Vec<String>, need: &HashSet<Stri
                     let _ = writeln!(out, "{ind}}} else {{");
                     print(els, &inner, loops, need, out);
                     let _ = writeln!(out, "{ind}}}");
+                }
+            }
+            Stmt::Eval(e) => {
+                let js = rexpr_to_js(e);
+                // An expression statement may not start with `{`, `function`,
+                // `class` or `let [`.
+                let ambiguous = js.starts_with('{') || js.starts_with("function") || js.starts_with("class") || js.starts_with("let");
+                if ambiguous {
+                    let _ = writeln!(out, "{ind}({js});");
+                } else {
+                    let _ = writeln!(out, "{ind}{js};");
                 }
             }
             Stmt::Block { label, body } => {

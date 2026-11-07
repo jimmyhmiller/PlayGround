@@ -799,6 +799,14 @@ struct Frame {
     /// `PartialEq`/`Hash`): it steers that one decision and must not split
     /// otherwise-equal states.
     dyn_ctl: bool,
+    /// A dynamic branch was taken in this activation itself (not inherited
+    /// from its caller). A recursive call is checked for static progress
+    /// against an earlier activation of its function only when some activation
+    /// from that one up to the call branched dynamically: otherwise every
+    /// decision on the way from one activation to the next was static, so the
+    /// recursion is the concrete program's own and terminates exactly when it
+    /// does. Not part of the frame's identity.
+    branched: bool,
     /// The static skeleton of the arguments this activation was entered with,
     /// for the repetition test on recursive calls (see `do_call`). A snapshot,
     /// since the heap objects behind the arguments may be gone by then. Not
@@ -1013,7 +1021,7 @@ fn abs_weight(a: &Abs) -> u64 {
 /// that can throw is still emitted for effect (a discarded one that cannot throw
 /// is dropped). Conservative over-approximation is safe: emitting a discarded
 /// expression that turns out not to throw is a harmless extra read.
-fn may_throw(e: &RExpr) -> bool {
+pub fn may_throw(e: &RExpr) -> bool {
     match e {
         RExpr::Get(..) | RExpr::Index(..) | RExpr::Call(..) | RExpr::New(..) => true,
         RExpr::Bin(_, a, b) => may_throw(a) || may_throw(b),
@@ -2844,8 +2852,9 @@ impl Js {
                 locals,
                 ostack: Vec::new(),
                 dyn_ctl: false,
+                branched: false,
                 // A residual function's parameters are all dynamic.
-                entry_skel: vec![Skel::Dyn; nparams],
+                entry_skel: vec![Skel::Dyn; nparams + self.ncaptured[fid]],
                 // A derived constructor has no `this` until its `super(...)`.
                 this: if matches!(self.fn_kinds[fid], FnKind::ClassCtor { derived: true }) {
                     Abs::Undef
@@ -2904,6 +2913,7 @@ impl Js {
                 locals,
                 ostack: Vec::new(),
                 dyn_ctl: false,
+                branched: false,
                 entry_skel: Vec::new(),
                 this: Abs::Dyn(RExpr::This),
                 ret: RetMode::Value,
@@ -5241,9 +5251,11 @@ impl Client for Js {
                         let mut tstate = s.clone();
                         tstate.top_mut().pc = *t; // falsy branch
                         tstate.top_mut().dyn_ctl = true;
+                        tstate.top_mut().branched = true;
                         let mut fstate = s.clone();
                         fstate.top_mut().pc = pc + 1; // truthy branch
                         fstate.top_mut().dyn_ctl = true;
+                        fstate.top_mut().branched = true;
                         // Only schedule a join merge when arms assign primitive
                         // slots differently. With nothing to merge (e.g. an empty
                         // else, or arms that only push to an already-escaped
@@ -6016,6 +6028,13 @@ impl Js {
     /// JS `ToNumber` for a statically-known value. `None` if dynamic or a
     /// value whose conversion this model does not fold (a function, an object
     /// with its own `toString`/`valueOf`).
+    /// `parseInt(string, radix)` when both conversions are static.
+    fn parse_int_static(&self, s: &State, args: &[Abs]) -> Option<Abs> {
+        let t = self.to_string_static(s, args.first().unwrap_or(&Abs::Undef))?;
+        let r = self.to_number_static(s, args.get(1).unwrap_or(&Abs::Undef))?;
+        crate::jsnum::parse_int(&t, r.to_int32()).map(Abs::Num)
+    }
+
     fn to_number_static(&self, s: &State, v: &Abs) -> Option<JsNum> {
         match v {
             Abs::Ref(_) => Some(JsNum::parse(&self.to_string_static(s, v)?)),
@@ -6901,6 +6920,12 @@ impl Js {
                 ("Number", Some(v)) => self.to_number_static(s, v).map(Abs::Num),
                 ("Boolean", None) => Some(Abs::Bool(false)),
                 ("Boolean", Some(v)) => v.truthy().map(Abs::Bool),
+                ("parseInt", _) => self.parse_int_static(s, &args),
+                ("parseFloat", v) => {
+                    self.to_string_static(s, v.unwrap_or(&Abs::Undef)).map(|t| Abs::Num(crate::jsnum::parse_float(&t)))
+                }
+                ("isNaN", v) => self.to_number_static(s, v.unwrap_or(&Abs::Undef)).map(|n| Abs::Bool(n.f().is_nan())),
+                ("isFinite", v) => self.to_number_static(s, v.unwrap_or(&Abs::Undef)).map(|n| Abs::Bool(n.f().is_finite())),
                 _ => None,
             };
             if let Some(v) = folded {
@@ -6922,6 +6947,35 @@ impl Js {
         // when static, otherwise fall through to a pass-through call.
         if let Abs::Dyn(RExpr::Get(obj, method)) = &callee {
             if let RExpr::Global(g) = &**obj {
+                // `Number.parseInt`/`parseFloat` are the global functions; the
+                // `Number.is*` predicates do not coerce, so any static
+                // primitive decides them.
+                let a0 = args.first().unwrap_or(&Abs::Undef);
+                let is_num = |f: fn(f64) -> bool| -> Option<Abs> {
+                    match a0 {
+                        Abs::Num(n) => Some(Abs::Bool(f(n.f()))),
+                        Abs::Undef | Abs::Null | Abs::Bool(_) | Abs::Str(_) | Abs::Ref(_) => Some(Abs::Bool(false)),
+                        _ => None,
+                    }
+                };
+                let folded = match (g.as_str(), method.as_str()) {
+                    ("Number", "parseInt") => self.parse_int_static(s, &args),
+                    ("Number", "parseFloat") => {
+                        self.to_string_static(s, a0).map(|t| Abs::Num(crate::jsnum::parse_float(&t)))
+                    }
+                    ("Number", "isNaN") => is_num(|f| f.is_nan()),
+                    ("Number", "isFinite") => is_num(|f| f.is_finite()),
+                    ("Number", "isInteger") => is_num(|f| f.is_finite() && f.trunc() == f),
+                    ("Number", "isSafeInteger") => {
+                        is_num(|f| f.is_finite() && f.trunc() == f && f.abs() <= 9007199254740991.0)
+                    }
+                    _ => None,
+                };
+                if let Some(v) = folded {
+                    s.top_mut().pc += 1;
+                    self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                    return Step::Continue;
+                }
                 if let Some(v) = self.try_builtin_static(g, method, &args) {
                     s.top_mut().pc += 1;
                     s.top_mut().ostack.push(v);
@@ -7071,15 +7125,21 @@ impl Js {
         // (Recursive: statically, through named references, or now, with an
         // activation of `fid` already on the stack, which also covers
         // recursion through closures and boxed variables.)
+        //
+        // The static context of a call is its arguments AND the closure's
+        // captured values: a function of no arguments that walks state it
+        // closes over (a recursive-descent parser advancing a captured `pos`)
+        // recurses with the same context when that state is dynamic.
         let recursive = self.is_recursive[fid] || s.frames.iter().any(|f| f.func == fid);
+        let context: Vec<Abs> = args.iter().chain(captured.iter()).cloned().collect();
+        let now = skeleton_of(&s.heap, &context);
         let dynamic_recursion = recursive
-            && !args.is_empty()
-            && (args.iter().all(|a| a.is_dynamic())
+            && ((!args.is_empty() && args.iter().all(|a| a.is_dynamic()))
                 || (s.top().dyn_ctl
-                    && {
-                        let now = skeleton_of(&s.heap, &args);
-                        s.frames.iter().any(|f| f.func == fid && !skel_progress(&f.entry_skel, &now))
-                    }));
+                    && !context.is_empty()
+                    && s.frames.iter().enumerate().any(|(i, f)| {
+                        f.func == fid && !skel_progress(&f.entry_skel, &now) && s.frames[i..].iter().any(|g| g.branched)
+                    })));
         //
         // Shared specializations: a call under dynamic control whose context
         // (function and static skeleton of its arguments) was already inlined
@@ -7092,9 +7152,7 @@ impl Js {
         // unbounded. A context whose inlining folded to straight-line code
         // keeps being inlined: there is nothing to share.
         let dynamic_recursion = dynamic_recursion
-            || (s.top().dyn_ctl
-                && !args.is_empty()
-                && self.branched_contexts.borrow().contains(&(fid, skeleton_of(&s.heap, &args))));
+            || (s.top().dyn_ctl && !context.is_empty() && self.branched_contexts.borrow().contains(&(fid, now.clone())));
         if dynamic_recursion && std::env::var_os("RESID_DEBUG").is_some() {
             eprintln!("[RESID] {} depth={}", self.names[fid], s.frames.len());
         }
@@ -7149,7 +7207,8 @@ impl Js {
         }
 
         if s.frames.len() >= MAX_DEPTH {
-            panic!("inlining depth exceeded (non-terminating static recursion?)");
+            let tail: Vec<String> = s.frames.iter().rev().take(8).map(|f| self.names[f.func].clone()).collect();
+            panic!("inlining depth exceeded (non-terminating static recursion?); innermost calls: {}", tail.join(" < "));
         }
 
         // Arguments are evaluated even when the inlined callee ignores them (an
@@ -7178,7 +7237,7 @@ impl Js {
                 locals[aslot] = Abs::Ref(addr);
             }
         }
-        let entry_skel = skeleton_of(&s.heap, &args);
+        let entry_skel = now;
         // Only the declared parameters bind to slots; any extra arguments are
         // reachable solely through `arguments` (and must not clobber locals or
         // the `arguments` slot).
@@ -7202,6 +7261,7 @@ impl Js {
                 locals,
                 ostack: Vec::new(),
                 dyn_ctl,
+                branched: false,
                 entry_skel,
                 this,
                 ret: RetMode::Value,
@@ -7219,6 +7279,7 @@ impl Js {
             locals,
             ostack: Vec::new(),
             dyn_ctl,
+            branched: false,
             entry_skel,
             this,
             ret,
@@ -9625,13 +9686,13 @@ impl Js {
                 }
                 // An instruction the dry run cannot execute (a call): decide by
                 // what this loop's condition has been when it actually ran:
-                // dynamic if it ever was, static if it always was so far.
+                // dynamic if it ever was, static if it always was so far. A
+                // loop not yet run is unrolled: if its condition turns out
+                // dynamic, the dynamic branch puts it under dynamic control and
+                // the whistle generalizes it at the next head.
                 _ => {
                     let head = s.top().pc;
-                    return match self.loop_cond_seen.borrow().get(&head) {
-                        Some(&dynamic) => dynamic,
-                        None => true,
-                    };
+                    return self.loop_cond_seen.borrow().get(&head).copied().unwrap_or(false);
                 }
             }
             probe.top_mut().pc += 1;
@@ -10841,6 +10902,7 @@ fn canonicalize_state(s: &State) -> State {
             locals: f.locals.iter().map(&remap).collect(),
             ostack: f.ostack.iter().map(&remap).collect(),
             dyn_ctl: f.dyn_ctl,
+            branched: f.branched,
             entry_skel: f.entry_skel.clone(),
             this: remap(&f.this),
             ret: f.ret,
