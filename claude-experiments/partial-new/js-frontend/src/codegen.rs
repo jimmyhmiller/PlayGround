@@ -175,6 +175,14 @@ pub fn program_to_js(
         }
         once
     };
+    {
+        let mut progs: Vec<&Program<Op, Cond>> = vec![main_prog];
+        progs.extend(reachable.iter().map(|&r| &fns[r].body));
+        let pool = string_pool(&progs);
+        STRING_POOL.with(|p| *p.borrow_mut() = pool);
+        let writes = partial::pristine::scan_all(&progs);
+        STRING_REPEAT.with(|c| c.set(!writes.wild && !writes.names.contains("String")));
+    }
     // Each function's text, and whether it is its source (which refers to
     // no residual function): reachability is decided again after.
     let mut segments: Vec<(usize, usize, usize)> = Vec::new();
@@ -385,6 +393,12 @@ pub fn program_to_js(
     if !decl.is_empty() {
         s = format!("{decl}\n{s}");
     }
+    // The pooled strings, defined first.
+    let pool = STRING_POOL.with(|p| p.borrow().clone());
+    if !pool.is_empty() {
+        let defs: Vec<String> = pool.iter().enumerate().map(|(i, t)| format!("var __s{i} = {};\n", string_literal(t))).collect();
+        s = format!("{}\n{s}", defs.concat());
+    }
     // Runtime helpers the residual uses (see `runtime.js`), each once.
     let mut used = String::new();
     for (name, text) in runtime_helpers() {
@@ -560,6 +574,80 @@ fn inline_fn_expr(rf: &ResidualFn, short_names: bool) -> Option<String> {
     } else {
         let sp = if name.is_empty() { String::new() } else { format!(" {name}") };
         format!("{asy}function{star}{sp}({ps}) {{\n{body}}}")
+    })
+}
+
+/// The long strings (`MIN_POOLED` characters or more) the string values of
+/// `progs` repeat, longest first: each occurs at least twice in all of them
+/// together (as a whole value or inside one), and contains or is contained
+/// in no string pooled before it.
+fn string_pool(progs: &[&Program<Op, Cond>]) -> Vec<String> {
+    const MIN_POOLED: usize = 32;
+    let mut values: Vec<String> = Vec::new();
+    fn collect(e: &RExpr, out: &mut Vec<String>) {
+        if let RExpr::Str(s) = e {
+            out.push(s.clone());
+        }
+        for_each_child(e, &mut |c| collect(c, out));
+    }
+    for p in progs {
+        for_each_program_expr(p, &mut |e| collect(e, &mut values));
+    }
+    let mut candidates: Vec<String> = values.iter().filter(|v| v.chars().count() >= MIN_POOLED).cloned().collect();
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    candidates.dedup();
+    let mut pool: Vec<String> = Vec::new();
+    for c in candidates {
+        if pool.iter().any(|p| p.contains(c.as_str()) || c.contains(p.as_str())) {
+            continue;
+        }
+        let occurrences: usize = values.iter().map(|v| v.matches(c.as_str()).count()).sum();
+        if occurrences >= 2 {
+            pool.push(c);
+        }
+    }
+    pool
+}
+
+/// A string value as source: a literal, or `"u".repeat(n)` for a long one
+/// that is a short unit repeated (when the residual writes nothing of
+/// `String`). Either is a member-call or primary expression.
+fn string_literal(s: &str) -> String {
+    let n = s.chars().count();
+    if n >= 32 && STRING_REPEAT.with(|c| c.get()) {
+        let chars: Vec<char> = s.chars().collect();
+        for len in 1..=8 {
+            if n % len == 0 && n / len >= 4 && chars.chunks(len).all(|c| c == &chars[..len]) {
+                let unit: String = chars[..len].iter().collect();
+                return format!("{}.repeat({})", js_string(&unit), n / len);
+            }
+        }
+    }
+    js_string(s)
+}
+
+/// `s` as a concatenation naming the pooled strings it holds (see
+/// `STRING_POOL`), or `None` when it holds none.
+fn pooled_string(s: &str) -> Option<String> {
+    STRING_POOL.with(|pool| {
+        let pool = pool.borrow();
+        let (i, p) = pool.iter().enumerate().find(|(_, p)| s.contains(p.as_str()))?;
+        let name = format!("__s{i}");
+        let mut parts: Vec<String> = Vec::new();
+        let mut rest = s;
+        while let Some(at) = rest.find(p.as_str()) {
+            if at > 0 {
+                parts.push(pooled_string(&rest[..at]).unwrap_or_else(|| string_literal(&rest[..at])));
+            }
+            parts.push(name.clone());
+            rest = &rest[at + p.len()..];
+        }
+        if !rest.is_empty() {
+            parts.push(pooled_string(rest).unwrap_or_else(|| string_literal(rest)));
+        }
+        // (A lone name that is not first is still a string: the first part
+        // is a literal or a pooled string.)
+        Some(parts.join(" + "))
     })
 }
 
@@ -1010,6 +1098,13 @@ thread_local! {
     /// loop, rendered where referenced (by residual fid): their expression
     /// and the globals it names.
     static INLINE_VALUE: RefCell<HashMap<usize, (String, HashSet<String>)>> = RefCell::new(HashMap::new());
+    /// Long strings the residual's string values repeat, each defined once
+    /// (`var __s<i> = "..."`): a literal holding one prints as a
+    /// concatenation naming it (see `string_pool`).
+    static STRING_POOL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// The residual writes nothing of `String` (so `"x".repeat(n)` is the
+    /// standard one: see `string_literal`).
+    static STRING_REPEAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The source of each class the residual makes from it (by its
     /// constructor's fid): the text before and after its heritage (none for
     /// a base class), and the globals it names.
@@ -1415,7 +1510,15 @@ fn js(e: &RExpr, min: u8) -> String {
             // A negative literal is a unary minus.
             if s.starts_with('-') { wrap(P_UNARY, s) } else { s }
         }
-        RExpr::Str(s) => js_string(s),
+        RExpr::Str(s) => match pooled_string(s) {
+            // (A lone name needs no parentheses; a concatenation may.)
+            Some(text) if text.starts_with("__s") && !text.contains(' ') => text,
+            Some(text) => {
+                let p = binary_prec("+").expect("`+` has a precedence");
+                if p < min { format!("({text})") } else { text }
+            }
+            None => string_literal(s),
+        },
         RExpr::Bool(b) => b.to_string(),
         // (`void 0`: shorter, and no binding can shadow it.)
         RExpr::Undef => wrap(P_UNARY, "void 0".to_string()),
