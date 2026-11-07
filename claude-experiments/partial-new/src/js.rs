@@ -508,6 +508,9 @@ pub enum RExpr {
     Delete(Box<RExpr>),
     /// A BigInt literal (decimal digits).
     BigInt(String),
+    /// A fresh function object of a capture-free residual function (its
+    /// factory of no captures, called): each evaluation a new object.
+    NewFn { rfid: usize },
 }
 
 #[derive(Debug)]
@@ -722,7 +725,11 @@ enum HeapObj {
     /// the entry function once code that could change it has run at runtime.
     /// Its code is still known (calls inline); every property access happens
     /// at runtime on the residual function object.
-    Closure { fid: usize, captured: Vec<Abs>, props: Vec<Prop>, proto: Abs, known: bool },
+    ///
+    /// `once`: this object is the only one its creation makes in a run of the
+    /// program (a top-level function, or a closure `main` creates under static
+    /// control), so the residual may share one function object for it.
+    Closure { fid: usize, captured: Vec<Abs>, props: Vec<Prop>, proto: Abs, known: bool, once: bool },
     /// A modeled built-in value (e.g. a `TextDecoder` instance, or a bound
     /// method like `TextDecoder.decode`). `kind` selects the Rust model and
     /// `data` carries any captured static state. Built-ins fold at
@@ -779,7 +786,7 @@ impl HeapObj {
         HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }
     }
     fn closure(fid: usize, captured: Vec<Abs>) -> HeapObj {
-        HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: true }
+        HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: true, once: false }
     }
     /// Every value this object holds, in a fixed order: an object's property
     /// values (a getter then a setter for an accessor) then its prototype; an
@@ -2515,6 +2522,9 @@ pub struct Js {
     /// Residual temps known to hold objects (results of `new`,
     /// `Object.create`): a coercion of one can run user code (`valueOf`).
     object_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Per function: the capture-free closure object (by address) the residual
+    /// shares one function object for; any other is made fresh.
+    shared_fn_objects: std::cell::RefCell<HashMap<usize, usize>>,
     is_recursive: Vec<bool>,
     /// Whether each function contains a `try`. Such a function is never inlined:
     /// it is residualized as a function so a `return` in its body is a real
@@ -2692,6 +2702,9 @@ pub struct ResidualFn {
     /// form binds it to the native `arguments`. (A capture-free function reads
     /// the native `arguments` itself.)
     pub args_var: Option<usize>,
+    /// Some value of it is a fresh function object (`RExpr::NewFn`): it has
+    /// a factory of no captures.
+    pub fresh_values: bool,
 }
 
 impl Js {
@@ -2964,6 +2977,7 @@ impl Js {
             fn_strict: program.iter().map(|f| f.strict).collect(),
             mapped_arguments: program.iter().map(|f| f.mapped_arguments).collect(),
             object_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
+            shared_fn_objects: std::cell::RefCell::new(HashMap::new()),
             is_recursive,
             has_try,
             names,
@@ -3115,6 +3129,7 @@ impl Js {
             is_async: self.is_async[fid],
             strict: self.fn_strict[fid],
             args_var: self.args_var(fid, rfid),
+            fresh_values: false,
         });
 
         let ncap = self.ncaptured[fid];
@@ -3223,6 +3238,7 @@ impl Js {
             is_async: false,
             strict: self.fn_strict[fid],
             args_var: None,
+            fresh_values: false,
         });
         let locals: Vec<Abs> = param_vars[..nslots].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
         let mut ostack: Vec<Abs> = param_vars[nslots..].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
@@ -3307,6 +3323,27 @@ impl Js {
             (HeapObj::Array(_), Abs::Num(n)) => n.as_index().is_some(),
             (HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }, Abs::Str(k)) => delete_resolves_statically(&s.heap, addr, k),
             _ => false,
+        }
+    }
+
+    /// The residual value of the closure object `o` at `addr`: its factory
+    /// called with its captures; a capture-free one is the shared residual
+    /// function only when it is the one object of its function made in a run
+    /// (else a fresh function object, from a factory of no captures).
+    fn closure_value(&self, rfid: usize, addr: usize, o: &HeapObj, caps: Vec<RExpr>) -> RExpr {
+        let HeapObj::Closure { fid, once, .. } = o else { unreachable!("not a closure") };
+        if !caps.is_empty() {
+            return RExpr::FnRef { rfid, caps };
+        }
+        // (A top-level function's object, whatever its address now, is the
+        // program's one function.)
+        let top_level = self.creation_pc.borrow().get(&addr).is_some_and(|pc| *pc >= self.code.len());
+        let shared = top_level || (*once && *self.shared_fn_objects.borrow_mut().entry(*fid).or_insert(addr) == addr);
+        if shared {
+            RExpr::FnRef { rfid, caps }
+        } else {
+            self.residual_fns.borrow_mut()[rfid].fresh_values = true;
+            RExpr::NewFn { rfid }
         }
     }
 
@@ -3449,8 +3486,9 @@ impl Js {
     fn alloc_fn_objects(&self, s: &mut State, known: bool) {
         for &fid in &self.pushed_fns {
             let mut obj = HeapObj::closure(fid, Vec::new());
-            if let HeapObj::Closure { known: k, .. } = &mut obj {
+            if let HeapObj::Closure { known: k, once, .. } = &mut obj {
                 *k = known;
+                *once = true;
             }
             let addr = s.alloc(obj);
             self.creation_pc.borrow_mut().insert(addr, self.code.len() + 2 * fid);
@@ -3565,6 +3603,7 @@ impl Js {
         self.resume_memo.borrow_mut().clear();
         self.assumed_pristine.borrow_mut().clear();
         self.fresh_freezes.set(0);
+        self.shared_fn_objects.borrow_mut().clear();
         self.halt_at.borrow_mut().clear();
         self.residual_try_stack.borrow_mut().clear();
         self.probing.set(false);
@@ -4272,7 +4311,7 @@ fn bigint_mix(op: Bop, a: &RExpr, b: &RExpr) -> bool {
 /// regular expression, `Object.create`)?
 pub fn makes_object(e: &RExpr) -> bool {
     match e {
-        RExpr::New(..) | RExpr::ObjectLit(_) | RExpr::ArrayLit(_) | RExpr::FnRef { .. } | RExpr::RegexLit(..) => true,
+        RExpr::New(..) | RExpr::ObjectLit(_) | RExpr::ArrayLit(_) | RExpr::FnRef { .. } | RExpr::NewFn { .. } | RExpr::RegexLit(..) => true,
         RExpr::Call(c, _) => matches!(&**c, RExpr::Get(o, m) if m == "create" && matches!(&**o, RExpr::Global(g) if g == "Object")),
         _ => false,
     }
@@ -5983,8 +6022,9 @@ impl Client for Js {
                     Abs::Ref(_) => v,
                     _ => {
                         let mut obj = HeapObj::closure(*fid, Vec::new());
-                        if let HeapObj::Closure { known, .. } = &mut obj {
+                        if let HeapObj::Closure { known, once, .. } = &mut obj {
                             *known = false;
+                            *once = true;
                         }
                         let fresh = s.alloc(obj);
                         self.creation_pc.borrow_mut().insert(fresh, self.code.len() + 2 * fid);
@@ -5997,7 +6037,13 @@ impl Client for Js {
             Instr::MakeClosure(fid, ncap) => {
                 let base = s.top().ostack.len() - *ncap;
                 let captured: Vec<Abs> = s.top_mut().ostack.split_off(base);
-                let addr = s.alloc(HeapObj::closure(*fid, captured));
+                let mut obj = HeapObj::closure(*fid, captured);
+                // (Made at most once per run: in `main`, every decision on the
+                // way here static.)
+                if let HeapObj::Closure { once, .. } = &mut obj {
+                    *once = !self.in_residual_body.get() && s.frames.iter().all(|f| !f.dyn_ctl);
+                }
+                let addr = s.alloc(obj);
                 self.push(s, Abs::Ref(addr))
             }
             Instr::DefineProp { attrs } => {
@@ -9954,8 +10000,9 @@ impl Js {
             if has_props {
                 self.escape(s, addr, &mut std::collections::HashSet::new(), out);
                 let mut obj = HeapObj::closure(fid, Vec::new());
-                if let HeapObj::Closure { known, .. } = &mut obj {
+                if let HeapObj::Closure { known, once, .. } = &mut obj {
                     *known = false;
+                    *once = true;
                 }
                 let fresh = s.alloc(obj);
                 self.creation_pc.borrow_mut().insert(fresh, self.code.len() + 2 * fid);
@@ -10687,7 +10734,8 @@ impl Js {
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
                     self.exposed_fns.borrow_mut().insert(fid);
                 }
-                out.push(Op::Assign { var: dst, expr: RExpr::FnRef { rfid, caps } });
+                let value = self.closure_value(rfid, addr, &o, caps);
+                out.push(Op::Assign { var: dst, expr: value });
                 let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
                 self.emit_props(dst, addr, &o, &kids, heap, out);
             }
@@ -10946,7 +10994,8 @@ impl Js {
                 // Created with the shells: its captured objects' shells exist
                 // now (captures hold them by reference), and every fill may
                 // then use the function (a cell holding its own closure).
-                shells.push(Op::Assign { var: dst, expr: RExpr::FnRef { rfid, caps } });
+                let value = self.closure_value(rfid, addr, &o, caps);
+                shells.push(Op::Assign { var: dst, expr: value });
                 let kids: Vec<RExpr> =
                     o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
                 let mut ops = Vec::new();
@@ -13007,7 +13056,7 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -
             heap.push(CHeap::Object(vs));
             JsVal::Ref(heap.len() - 1)
         }
-        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) | RExpr::BigInt(_) => {
+        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
                  read / call / new / residual function / bound method; validate with the Node oracle"
@@ -13119,6 +13168,7 @@ fn fmt_rexpr(e: &RExpr) -> String {
         RExpr::Yield(e) => format!("(yield {})", fmt_rexpr(e)),
         RExpr::RegexLit(p, f) => format!("/{}/{f}", regex_literal_source(p)),
         RExpr::BigInt(d) => format!("{d}n"),
+        RExpr::NewFn { rfid } => format!("__mk{rfid}()"),
         RExpr::Await(e) => format!("(await {})", fmt_rexpr(e)),
         RExpr::Delete(e) => format!("(delete {})", fmt_rexpr(e)),
         RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(fmt_rexpr).collect::<Vec<_>>().join(", ")),

@@ -64,6 +64,8 @@ pub fn program_to_js(
     // no residual function): reachability is decided again after.
     let mut segments: Vec<(usize, usize, usize)> = Vec::new();
     let mut from_source_used: HashSet<usize> = HashSet::new();
+    // (Functions whose specialized body a factory of no captures holds.)
+    let mut specialized_factory: HashSet<usize> = HashSet::new();
     for (rfid, rf) in fns.iter().enumerate() {
         if let Some(last) = segments.last_mut() {
             last.2 = s.len();
@@ -72,6 +74,21 @@ pub fn program_to_js(
             continue;
         }
         segments.push((rfid, s.len(), s.len()));
+        // A capture-free function some value of which is a fresh object
+        // (`NewFn`): its factory of no captures (the shared value too only if
+        // something refers to it).
+        if rf.fresh_values && rf.ncaptured == 0 {
+            let nestable = matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator);
+            if nestable {
+                let _ = writeln!(s, "{}", nested_factory(rfid, rf, short_names));
+                specialized_factory.insert(rfid);
+                if !flat_refs.contains(&rfid) {
+                    continue;
+                }
+            } else {
+                let _ = writeln!(s, "{}", closure_factory(rfid, rf));
+            }
+        }
         let mut params: Vec<usize> = rf.param_vars.clone();
         if let Some(a) = rf.args_var {
             // (The flat form takes its arguments object after the captures.)
@@ -172,7 +189,7 @@ pub fn program_to_js(
     let mut work: Vec<usize> = Vec::new();
     program_fn_refs(main_prog, &mut work);
     while let Some(r) = work.pop() {
-        if needed.insert(r) && !from_source_used.contains(&r) {
+        if needed.insert(r) && (!from_source_used.contains(&r) || specialized_factory.contains(&r)) {
             program_fn_refs(&fns[r].body, &mut work);
         }
     }
@@ -317,7 +334,7 @@ fn program_flat_refs(prog: &Program<Op, Cond>, out: &mut HashSet<usize>) {
 /// value).
 fn program_fn_refs(prog: &Program<Op, Cond>, out: &mut Vec<usize>) {
     fn expr(e: &RExpr, out: &mut Vec<usize>) {
-        if let RExpr::FnRef { rfid, .. } = e {
+        if let RExpr::FnRef { rfid, .. } | RExpr::NewFn { rfid } = e {
             out.push(*rfid);
         }
         for_each_child(e, &mut |c| expr(c, out));
@@ -335,7 +352,7 @@ fn program_reads_var(prog: &Program<Op, Cond>, v: usize) -> bool {
 
 fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
@@ -419,8 +436,14 @@ fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
     }
     let params = ps.join(", ");
     // (A function reading `arguments` gets this one's after its captures.)
-    let pass = if rf.args_var.is_some() { format!("{cs}, arguments") } else { cs.clone() };
-    let fwd = format!("__rf{rfid}.call(this, {pass}, ...arguments)");
+    // The forwarded leading arguments: the captures (and, for a function
+    // reading `arguments`, this one's), each followed by a comma.
+    let mut lead: Vec<String> = caps.clone();
+    if rf.args_var.is_some() {
+        lead.push("arguments".into());
+    }
+    let pass: String = lead.iter().map(|x| format!("{x}, ")).collect();
+    let fwd = format!("__rf{rfid}.call(this, {pass}...arguments)");
     // A strict function's wrapper is strict too (a sloppy one would pass the
     // global object as an undefined `this`).
     let directive = if rf.strict { "\"use strict\";\n  " } else { "" };
@@ -443,11 +466,11 @@ fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
         FnKind::Generator => ("function*", format!("return yield* {fwd};")),
         // Called without `new`, `Reflect.construct` throws its TypeError.
         FnKind::ClassCtor { .. } => {
-            ("function", format!("return Reflect.construct(__rf{rfid}, [{pass}, ...arguments], new.target);"))
+            ("function", format!("return Reflect.construct(__rf{rfid}, [{pass}...arguments], new.target);"))
         }
         FnKind::Normal => (
             "function",
-            format!("return new.target ? Reflect.construct(__rf{rfid}, [{pass}, ...arguments], new.target) : {fwd};"),
+            format!("return new.target ? Reflect.construct(__rf{rfid}, [{pass}...arguments], new.target) : {fwd};"),
         ),
     };
     let reserved_here = ["Reflect", "arguments", "eval"];
@@ -799,7 +822,7 @@ fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, g
 fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut HashSet<String>) {
     match e {
         RExpr::Var(v) => *counts.entry(*v).or_insert(0) += 1,
-        RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
+        RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
         RExpr::Global(g) => {
             // `a.b` style global paths count by their first identifier.
             let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
@@ -1032,6 +1055,7 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::Global(name) => name.clone(),
         RExpr::RegexLit(p, f) => format!("/{}/{f}", partial::js::regex_literal_source(p)),
         RExpr::BigInt(d) => format!("{d}n"),
+        RExpr::NewFn { rfid } => format!("__mk{rfid}()"),
         RExpr::Get(o, k) => render_get(o, js(o, 0), k),
         RExpr::Call(callee, args) => {
             let a: Vec<String> = args.iter().map(|x| js(x, P_ASSIGN)).collect();

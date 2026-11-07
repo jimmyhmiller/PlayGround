@@ -2049,7 +2049,14 @@ impl Compiler {
             }
         };
         let fid = self.decls.len() + self.lifted.len();
-        let source = if capture_mapped.iter().any(|m| m.is_some()) { None } else { opts.source.clone() };
+        // (Its source cannot be emitted as is when it captures a mapped
+        // parameter, or names a top-level function of the program, which the
+        // residual names differently.)
+        let source = if capture_mapped.iter().any(|m| m.is_some()) || globals.iter().any(|g| self.name_to_fid.contains_key(g)) {
+            None
+        } else {
+            opts.source.clone()
+        };
         self.lifted_sources.push(source.map(|node| FnSource {
             node,
             captures: captures.clone(),
