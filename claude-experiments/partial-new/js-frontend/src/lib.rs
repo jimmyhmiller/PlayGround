@@ -138,7 +138,7 @@ mod tests {
             }";
         // sum = x + (x+1) + 7 = 2x + 8
         let prog = check(src, &[0, 3, 10]);
-        assert_eq!(run_residual(src, 3).unwrap(), DeepVal::Num(2 * 3 + 8));
+        assert_eq!(run_residual(src, 3).unwrap(), DeepVal::num(2 * 3 + 8));
         assert_eq!(prog.blocks.len(), 1, "static loop should fully unroll");
     }
 
@@ -170,7 +170,7 @@ mod tests {
             function main(input) { return fact(4) + input; }";
         let prog = check(src, &[0, 5, -3]);
         assert_eq!(prog.blocks.len(), 1, "static-depth recursion should fully unroll");
-        assert_eq!(run_residual(src, 5).unwrap(), DeepVal::Num(29)); // 24 + 5
+        assert_eq!(run_residual(src, 5).unwrap(), DeepVal::num(29)); // 24 + 5
     }
 
     #[test]
@@ -204,7 +204,7 @@ mod tests {
             }
             function main(input) { return sum(5, input); }";
         let prog = check(src, &[0, 1, 100, -7]);
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(15)); // 5+4+3+2+1
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(15)); // 5+4+3+2+1
         assert_eq!(prog.blocks.len(), 1);
     }
 
@@ -217,7 +217,7 @@ mod tests {
             }
             function main(input) { return fib(7) + input; }";
         let prog = check(src, &[0, 4]);
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(13)); // fib(7)
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(13)); // fib(7)
         assert_eq!(prog.blocks.len(), 1);
     }
 
@@ -259,8 +259,8 @@ mod tests {
         // unconditionally, returning 1 instead of 0 at input=0.)
         let src = "function main(input) { var x = input && (++input); return input; }";
         check(src, &[0, 1, 2, -1, 3, 7]);
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(0)); // skipped
-        assert_eq!(run_residual(src, 1).unwrap(), DeepVal::Num(2)); // taken
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(0)); // skipped
+        assert_eq!(run_residual(src, 1).unwrap(), DeepVal::num(2)); // taken
     }
 
     #[test]
@@ -268,16 +268,16 @@ mod tests {
         // `input || (++input)`: when `input` is truthy the `||` short-circuits.
         let src = "function main(input) { var x = input || (++input); return input; }";
         check(src, &[0, 1, 2, -1, 3, 7]);
-        assert_eq!(run_residual(src, 1).unwrap(), DeepVal::Num(1)); // skipped
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(1)); // taken
+        assert_eq!(run_residual(src, 1).unwrap(), DeepVal::num(1)); // skipped
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(1)); // taken
     }
 
     #[test]
     fn ternary_only_runs_the_taken_branch_side_effect() {
         let src = "function main(input) { var x = input ? (++input) : (input - 1); return input; }";
         check(src, &[0, 1, 2, -1, 3, 7]);
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(0)); // else: no ++
-        assert_eq!(run_residual(src, 5).unwrap(), DeepVal::Num(6)); // then: ++
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(0)); // else: no ++
+        assert_eq!(run_residual(src, 5).unwrap(), DeepVal::num(6)); // then: ++
     }
 
     #[test]
@@ -301,8 +301,8 @@ mod tests {
                 return n;
             }";
         check(src, &[0, 1, 2, -1]);
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(0)); // bump skipped
-        assert_eq!(run_residual(src, 1).unwrap(), DeepVal::Num(1)); // bump called
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(0)); // bump skipped
+        assert_eq!(run_residual(src, 1).unwrap(), DeepVal::num(1)); // bump called
     }
 
     #[test]
@@ -312,14 +312,14 @@ mod tests {
         // (Regression: the PE returned the boolean `false` instead of 0. Not
         // `check`-able: the reference interpreter can't coerce `false - 0`.)
         let src = "function main(input) { var x = false; return (x--); }";
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(0));
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(0));
     }
 
     #[test]
     fn postfix_update_on_number_is_unchanged() {
         // The coercion must be a no-op for an already-numeric place: 5;x++ -> 11.
         let src = "function main(input) { var x = 5; var y = x++; return y + x; }";
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(11));
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(11));
     }
 
     #[test]
@@ -328,7 +328,7 @@ mod tests {
         // (which would concatenate): `"3"++` is 4, not "31". (Regression: the
         // statement-position lowering dropped the coercion.)
         let src = "function main(input) { var s = \"3\"; s++; return s; }";
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(4));
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(4));
     }
 
     #[test]
@@ -349,7 +349,7 @@ mod tests {
         let src = "function main(input) { (input + 1); (2 >= 3); return 0; }";
         let prog = specialize(src).unwrap().1;
         assert_eq!(prog.blocks.len(), 1);
-        assert_eq!(run_residual(src, 5).unwrap(), DeepVal::Num(0));
+        assert_eq!(run_residual(src, 5).unwrap(), DeepVal::num(0));
     }
 
     #[test]
@@ -361,20 +361,22 @@ mod tests {
         // 5 + 7 + 9 + 1 + (-1) = 21. (Not `check`-able: the reference interpreter
         // can't resolve the `Math` global; the residual folds to a constant.)
         let prog = specialize(src).unwrap().1;
-        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::Num(21));
+        assert_eq!(run_residual(src, 0).unwrap(), DeepVal::num(21));
         assert_eq!(prog.blocks.len(), 1, "static Math should fully fold");
     }
 
     #[test]
     fn math_dynamic_float_and_random_pass_through() {
-        // A dynamic arg, a float-producing method, and the non-deterministic
-        // `random` must all residualize (folding them would be lossy/unsound).
+        // A dynamic arg, an implementation-approximated method (`sin`), and
+        // the non-deterministic `random` must all residualize. `sqrt` is
+        // correctly rounded by IEEE, so it folds.
         assert!(to_js("function main(input) { return Math.floor(input); }")
             .unwrap()
             .contains("Math.floor"));
-        assert!(to_js("function main(input) { return Math.sqrt(16); }")
+        assert!(to_js("function main(input) { return Math.sin(1); }")
             .unwrap()
-            .contains("Math.sqrt"));
+            .contains("Math.sin"));
+        assert_folds_to("function main(input) { return Math.sqrt(2); }", "return 1.4142135623730951;");
         assert!(to_js("function main(input) { return Math.random(); }")
             .unwrap()
             .contains("Math.random"));
@@ -394,7 +396,7 @@ mod tests {
         let prog = check(src, &[0, 3, 9]);
         assert_eq!(
             run_residual(src, 3).unwrap(),
-            DeepVal::Array(vec![DeepVal::Num(6), DeepVal::Num(8), DeepVal::Num(14)])
+            DeepVal::Array(vec![DeepVal::num(6), DeepVal::num(8), DeepVal::num(14)])
         );
         let _ = prog;
     }
@@ -431,8 +433,13 @@ mod tests {
             "interpreter + AST did not fully specialize away"
         );
         // residual computes (x + 3) * (x + x)
+        // (in f64: x = -3 gives 0 * -6 = -0, as in JS)
         for x in [-3i64, 0, 1, 7, 42] {
-            assert_eq!(run_residual(src, x).unwrap(), DeepVal::Num((x + 3) * (x + x)));
+            let xf = x as f64;
+            assert_eq!(
+                run_residual(src, x).unwrap(),
+                DeepVal::Num(partial::jsnum::JsNum((xf + 3.0) * (xf + xf)))
+            );
         }
     }
 
@@ -502,7 +509,7 @@ mod tests {
         for x in [0i64, 1, 5, 65, 200] {
             assert_eq!(
                 run_residual(src, x).unwrap(),
-                DeepVal::Array(vec![DeepVal::Num(x + 6), DeepVal::Num(65)])
+                DeepVal::Array(vec![DeepVal::num(x + 6), DeepVal::num(65)])
             );
         }
     }
@@ -517,7 +524,7 @@ mod tests {
     /// Serialize a DeepVal the way `JSON.stringify` would, for node comparison.
     fn dv_json(v: &DeepVal) -> String {
         match v {
-            DeepVal::Num(n) => n.to_string(),
+            DeepVal::Num(n) => if n.f().is_finite() { n.to_js_string() } else { "null".to_string() },
             DeepVal::Bool(b) => b.to_string(),
             DeepVal::Str(s) => format!("{s:?}"),
             DeepVal::Undef => "null".to_string(), // JSON.stringify(undefined inside) -> null
@@ -1725,20 +1732,17 @@ mod tests {
     }
 
     #[test]
-    fn static_integer_mod_and_exact_div_fold() {
+    fn static_arithmetic_folds_with_ieee_semantics() {
         assert_folds_to("function main(input) { return 13 % 2; }", "return 1;");
         assert_folds_to("function main(input) { return 12 / 4; }", "return 3;");
-        // Not folded: fractional quotient, -0 results, division by zero.
-        for src in [
-            "function main(input) { return 13 / 2; }",
-            "function main(input) { return -4 % 2; }",
-            "function main(input) { return 0 / -5; }",
-            "function main(input) { return 1 % 0; }",
-        ] {
-            let js = to_js(src).unwrap();
-            assert!(js.contains('%') || js.contains('/'), "should stay residual:\n{js}");
-            assert_node_equiv(src, &[0]);
-        }
+        // IEEE semantics: fractions, -0, NaN and Infinity all fold exactly.
+        assert_folds_to("function main(input) { return 13 / 2; }", "return 6.5;");
+        assert_folds_to("function main(input) { return -4 % 2; }", "return -0;");
+        assert_folds_to("function main(input) { return 0 / -5; }", "return -0;");
+        assert_folds_to("function main(input) { return 1 % 0; }", "return NaN;");
+        assert_folds_to("function main(input) { return -1 / 0; }", "return -Infinity;");
+        assert_folds_to("function main(input) { return 2 ** 10; }", "return 1024;");
+        assert_folds_to("function main(input) { return 0.1 + 0.2; }", "return 0.30000000000000004;");
     }
 
     /// A slot's residual variable is named by (function, slot). Reassigning it

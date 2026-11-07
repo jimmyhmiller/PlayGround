@@ -33,7 +33,7 @@ fn base_js(e: &RExpr) -> String {
 /// (`Bin`, `Opaque`), so it is already safe before `[`.
 fn index_base_js(e: &RExpr) -> String {
     match e {
-        RExpr::Num(n) if *n < 0 => format!("({})", rexpr_to_js(e)),
+        RExpr::Num(n) if n.f().is_sign_negative() => format!("({})", rexpr_to_js(e)),
         _ => rexpr_to_js(e),
     }
 }
@@ -231,9 +231,20 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
     }
 }
 
+/// A JS number as a literal expression: `-0` keeps its sign, and the
+/// non-finite values use the global constants (residual locals are all `vN`,
+/// so nothing shadows them).
+fn num_to_js(x: f64) -> String {
+    if x == 0.0 && x.is_sign_negative() {
+        "-0".to_string()
+    } else {
+        partial::jsnum::JsNum(x).to_js_string()
+    }
+}
+
 pub(crate) fn rexpr_to_js(e: &RExpr) -> String {
     match e {
-        RExpr::Num(n) => n.to_string(),
+        RExpr::Num(n) => num_to_js(n.f()),
         RExpr::Str(s) => js_string(s),
         RExpr::Bool(b) => b.to_string(),
         RExpr::Undef => "undefined".to_string(),

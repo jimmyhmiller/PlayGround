@@ -21,6 +21,7 @@
 //!     escaping into the residual as a runtime value; a dynamic property key or
 //!     array index; dynamic-depth recursion (use `fun`).
 
+use crate::jsnum::JsNum;
 use std::collections::HashMap;
 
 use crate::engine::{Client, Step};
@@ -86,7 +87,7 @@ impl Bop {
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub enum Expr {
-    Num(i64),
+    Num(JsNum),
     Str(String),
     Bool(bool),
     Undefined,
@@ -123,7 +124,7 @@ pub enum Expr {
 }
 
 pub fn num(n: i64) -> Expr {
-    Expr::Num(n)
+    Expr::Num(JsNum::int(n))
 }
 pub fn str_(s: &str) -> Expr {
     Expr::Str(s.to_string())
@@ -223,7 +224,7 @@ pub struct FuncDef {
 
 #[derive(Debug)]
 enum Instr {
-    PushNum(i64),
+    PushNum(JsNum),
     PushStr(String),
     PushBool(bool),
     PushUndef,
@@ -289,7 +290,7 @@ enum Instr {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RExpr {
-    Num(i64),
+    Num(JsNum),
     Str(String),
     Bool(bool),
     Undef,
@@ -378,7 +379,7 @@ pub enum Cond {
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Abs {
-    Num(i64),
+    Num(JsNum),
     Str(String),
     Bool(bool),
     Undef,
@@ -410,7 +411,7 @@ impl Abs {
     /// JS-ish truthiness for statics; None if it must be decided at runtime.
     fn truthy(&self) -> Option<bool> {
         match self {
-            Abs::Num(n) => Some(*n != 0),
+            Abs::Num(n) => Some(n.truthy()),
             Abs::Str(s) => Some(!s.is_empty()),
             Abs::Bool(b) => Some(*b),
             Abs::Undef => Some(false),
@@ -1489,9 +1490,9 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
             // `++`/`--` coerce the place to a number first: `obj++` stores
             // `ToNumber(obj) + 1` (NaN), not `obj + 1` (string concat). `x - 0`
             // is `ToNumber(x)` and folds to nothing when `x` is already numeric.
-            code.push(Instr::PushNum(0));
+            code.push(Instr::PushNum(JsNum::int(0)));
             code.push(Instr::Bin(Bop::Sub));
-            code.push(Instr::PushNum(1));
+            code.push(Instr::PushNum(JsNum::int(1)));
             code.push(Instr::Bin(op));
             code.push(Instr::Store(*slot));
         }
@@ -1503,9 +1504,9 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
             // `++`/`--` coerce the place to a number first: `obj++` stores
             // `ToNumber(obj) + 1` (NaN), not `obj + 1` (string concat). `x - 0`
             // is `ToNumber(x)` and folds to nothing when `x` is already numeric.
-            code.push(Instr::PushNum(0));
+            code.push(Instr::PushNum(JsNum::int(0)));
             code.push(Instr::Bin(Bop::Sub));
-            code.push(Instr::PushNum(1));
+            code.push(Instr::PushNum(JsNum::int(1)));
             code.push(Instr::Bin(op));
             code.push(Instr::SetPropOp(k.clone()));
         }
@@ -1519,9 +1520,9 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
             // `++`/`--` coerce the place to a number first: `obj++` stores
             // `ToNumber(obj) + 1` (NaN), not `obj + 1` (string concat). `x - 0`
             // is `ToNumber(x)` and folds to nothing when `x` is already numeric.
-            code.push(Instr::PushNum(0));
+            code.push(Instr::PushNum(JsNum::int(0)));
             code.push(Instr::Bin(Bop::Sub));
-            code.push(Instr::PushNum(1));
+            code.push(Instr::PushNum(JsNum::int(1)));
             code.push(Instr::Bin(op));
             code.push(Instr::SetIndexOp);
         }
@@ -1546,7 +1547,7 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>) {
         // `x - 0` is exactly `ToNumber(x)` (and folds to a no-op when `x` is
         // already a number). The prefix form needs no coercion: its result is the
         // stored `place ± 1`, which the `Bin` already coerces.
-        code.push(Instr::PushNum(0));
+        code.push(Instr::PushNum(JsNum::int(0)));
         code.push(Instr::Bin(Bop::Sub));
         // Capture it before the store: if the place residualizes, the store
         // mutates it, and an un-snapshotted dynamic old value would re-read the
@@ -2099,7 +2100,7 @@ impl Js {
                 );
                 locals[aslot] = Abs::Dyn(RExpr::Call(
                     Box::new(slice_call),
-                    vec![RExpr::Var(ARGUMENTS_VAR_ID), RExpr::Num(ncap as i64)],
+                    vec![RExpr::Var(ARGUMENTS_VAR_ID), RExpr::Num(JsNum::int(ncap as i64))],
                 ));
             }
         }
@@ -2261,25 +2262,13 @@ impl Js {
     fn eval_bin(op: Bop, a: &Abs, b: &Abs) -> Abs {
         use Abs::*;
         match (a, b) {
-            (Num(x), Num(y)) => match op {
-                Bop::Add => Num(x + y),
-                Bop::Sub => Num(x - y),
-                Bop::Mul => Num(x * y),
-                Bop::Lt => Bool(x < y),
-                Bop::Le => Bool(x <= y),
-                Bop::Gt => Bool(x > y),
-                Bop::Ge => Bool(x >= y),
-                Bop::Eq => Bool(x == y),
-                Bop::Ne => Bool(x != y),
-                // 32-bit integer semantics, matching JS: operands are truncated
-                // to int32 (shift count masked to 5 bits); `>>>` is unsigned.
-                Bop::BitAnd => Num(((*x as i32) & (*y as i32)) as i64),
-                Bop::BitOr => Num(((*x as i32) | (*y as i32)) as i64),
-                Bop::BitXor => Num(((*x as i32) ^ (*y as i32)) as i64),
-                Bop::Shl => Num(((*x as i32) << ((*y as u32) & 31)) as i64),
-                Bop::Shr => Num(((*x as i32) >> ((*y as u32) & 31)) as i64),
-                Bop::UShr => Num(((*x as u32) >> ((*y as u32) & 31)) as i64),
+            (Num(x), Num(y)) => match num_bin(op, *x, *y) {
+                NumRes::Num(n) => Num(n),
+                NumRes::Bool(b) => Bool(b),
             },
+            (Str(x), Str(y)) if matches!(op, Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge) => {
+                Bool(str_rel(op, x, y))
+            }
             (Str(x), Str(y)) if op == Bop::Add => Str(format!("{x}{y}")),
             (Str(x), Str(y)) if op == Bop::Eq => Bool(x == y),
             (Str(x), Str(y)) if op == Bop::Ne => Bool(x != y),
@@ -2294,7 +2283,7 @@ impl Js {
             // coerces to 0). This is common in interpreter dispatch and keeps the
             // result static.
             _ if is_bitwise(op) => match (to_int32(a), to_int32(b)) {
-                (Some(x), Some(y)) => Num(int32_bitwise(op, x, y)),
+                (Some(x), Some(y)) => Num(JsNum::int(int32_bitwise(op, x, y))),
                 // a non-coercible operand (a `Dyn` is already handled above):
                 // fall through to residualize.
                 _ => Dyn(RExpr::Bin(op, Box::new(a.to_rexpr()), Box::new(b.to_rexpr()))),
@@ -2315,12 +2304,50 @@ impl Js {
     }
 }
 
+/// The result of a modeled binary operator on two numbers.
+enum NumRes {
+    Num(JsNum),
+    Bool(bool),
+}
+
+/// A modeled binary operator on two JS numbers, with JS semantics: IEEE
+/// arithmetic, comparisons false on NaN, and 32-bit integer bitwise/shift
+/// operators over `ToInt32`/`ToUint32` (shift count masked to 5 bits).
+fn num_bin(op: Bop, x: JsNum, y: JsNum) -> NumRes {
+    let (a, b) = (x.f(), y.f());
+    match op {
+        Bop::Add => NumRes::Num(JsNum(a + b)),
+        Bop::Sub => NumRes::Num(JsNum(a - b)),
+        Bop::Mul => NumRes::Num(JsNum(a * b)),
+        Bop::Lt => NumRes::Bool(a < b),
+        Bop::Le => NumRes::Bool(a <= b),
+        Bop::Gt => NumRes::Bool(a > b),
+        Bop::Ge => NumRes::Bool(a >= b),
+        Bop::Eq => NumRes::Bool(a == b),
+        Bop::Ne => NumRes::Bool(a != b),
+        Bop::UShr => NumRes::Num(JsNum((x.to_uint32() >> (y.to_uint32() & 31)) as f64)),
+        _ => NumRes::Num(JsNum::int(int32_bitwise(op, x.to_int32(), y.to_int32()))),
+    }
+}
+
+/// `<`/`<=`/`>`/`>=` on two strings: JS compares UTF-16 code unit sequences.
+fn str_rel(op: Bop, x: &str, y: &str) -> bool {
+    let o = x.encode_utf16().cmp(y.encode_utf16());
+    match op {
+        Bop::Lt => o.is_lt(),
+        Bop::Le => o.is_le(),
+        Bop::Gt => o.is_gt(),
+        Bop::Ge => o.is_ge(),
+        _ => unreachable!("not a relational operator: {op:?}"),
+    }
+}
+
 /// JS strict equality (`===`) over statically-known values: equal iff same type
 /// and same value (object identity for heap refs).
 fn static_strict_eq(a: &Abs, b: &Abs) -> bool {
     match (a, b) {
         (Abs::Null, Abs::Null) | (Abs::Undef, Abs::Undef) => true,
-        (Abs::Num(x), Abs::Num(y)) => x == y,
+        (Abs::Num(x), Abs::Num(y)) => x.js_eq(*y),
         (Abs::Str(x), Abs::Str(y)) => x == y,
         (Abs::Bool(x), Abs::Bool(y)) => x == y,
         (Abs::Ref(x), Abs::Ref(y)) => x == y,
@@ -2384,16 +2411,44 @@ fn rexpr_contains(e: &RExpr, pred: &dyn Fn(&RExpr) -> bool) -> bool {
 /// would be `NaN` or a float, which stays residualized).
 /// The ASCII members of JS's `trim` whitespace set (note `\v` = U+000B, which
 /// Rust's `char::is_ascii_whitespace` omits but JS trims).
-fn is_js_ascii_ws(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | ' ')
+/// A string's JS `length`: its UTF-16 code unit count.
+fn utf16_len(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
 }
 
-fn parse_js_int(s: &str) -> Option<i64> {
-    let t = s.trim();
-    if t.is_empty() {
-        return Some(0);
+/// The UTF-16 code unit at index `n` of `s`, as a one-character string:
+/// `Some(None)` past the end, `None` when the unit is half of a surrogate pair
+/// (a lone surrogate has no Rust `String` form, so the caller residualizes).
+fn utf16_unit_at(s: &str, n: usize) -> Option<Option<String>> {
+    let mut i = 0;
+    for c in s.chars() {
+        let w = c.len_utf16();
+        if n < i + w {
+            return if w == 1 { Some(Some(c.to_string())) } else { None };
+        }
+        i += w;
     }
-    t.parse::<i64>().ok()
+    Some(None)
+}
+
+/// JS `Math.round`: round half up (toward +Infinity), keeping `-0` for
+/// inputs in `[-0.5, -0]`.
+fn js_round(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    if x < 0.0 && x >= -0.5 {
+        return -0.0;
+    }
+    let f = x.floor();
+    // `x - f` is exact (f and x are within 1 of each other).
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+
+/// JS `ToIntegerOrInfinity` on a number: NaN is 0, others truncate.
+fn to_integer_or_inf(x: f64) -> f64 {
+    if x.is_nan() { 0.0 } else { x.trunc() + 0.0 }
 }
 
 fn is_object_proto_member(k: &str) -> bool {
@@ -2437,20 +2492,61 @@ fn int32_bitwise(op: Bop, x: i32, y: i32) -> i64 {
 /// null/undefined are 0, and a string is parsed as a number (non-numeric → 0).
 /// `None` for a heap reference (object coercion is not modeled).
 fn to_int32(a: &Abs) -> Option<i32> {
+    prim_to_number(a).map(|n| n.to_int32())
+}
+
+/// JS `ToNumber` for a static primitive: booleans are 0/1, `null` is 0,
+/// `undefined` is NaN, a string goes through `StringToNumber`. `None` for a
+/// heap reference (that coercion runs user code) or a dynamic value.
+fn prim_to_number(a: &Abs) -> Option<JsNum> {
     match a {
-        Abs::Num(n) => Some(*n as i32),
-        Abs::Bool(b) => Some(*b as i32),
-        Abs::Undef | Abs::Null => Some(0),
-        Abs::Str(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                Some(0)
-            } else {
-                Some(t.parse::<f64>().ok().filter(|f| f.is_finite()).map_or(0, |f| f as i32))
-            }
-        }
+        Abs::Num(n) => Some(*n),
+        Abs::Bool(b) => Some(JsNum::int(*b as i64)),
+        Abs::Null => Some(JsNum::int(0)),
+        Abs::Undef => Some(JsNum(f64::NAN)),
+        Abs::Str(s) => Some(JsNum::parse(s)),
         Abs::Ref(_) | Abs::Dyn(_) => None,
     }
+}
+
+/// JS `Number ** Number` (`Number::exponentiate`). Folded only when the
+/// result is exact: an integer power of an integer with an exactly
+/// representable result, or one of the cases the spec pins down (NaN, a zero
+/// or infinite operand, exponent 0 or 1). Everything else is implementation-
+/// approximated, so it is left for the runtime to compute.
+fn js_pow(x: JsNum, y: JsNum) -> Option<JsNum> {
+    let (a, b) = (x.f(), y.f());
+    if b.is_nan() {
+        return Some(JsNum(f64::NAN));
+    }
+    if b == 0.0 {
+        return Some(JsNum(1.0));
+    }
+    if a.is_nan() {
+        return Some(JsNum(f64::NAN));
+    }
+    if b == 1.0 {
+        return Some(x);
+    }
+    if a.abs() == 1.0 && b.is_infinite() {
+        return Some(JsNum(f64::NAN));
+    }
+    if a.is_infinite() || a == 0.0 || b.is_infinite() {
+        // The spec's case table; `powf` follows the same IEEE pow rules here.
+        return Some(JsNum(a.powf(b)));
+    }
+    let (xi, yi) = (x.as_i64()?, y.as_i64()?);
+    if yi < 0 || yi > 1100 {
+        return None;
+    }
+    let mut acc: i128 = 1;
+    for _ in 0..yi {
+        acc = acc.checked_mul(xi as i128)?;
+        if acc.unsigned_abs() > 1u128 << 53 {
+            return None;
+        }
+    }
+    Some(JsNum(acc as f64))
 }
 
 /// JS loose equality (`==`) restricted to cases we can decide statically and
@@ -2462,7 +2558,7 @@ fn loose_eq_static(a: &Abs, b: &Abs) -> Option<bool> {
     use Abs::*;
     match (a, b) {
         (Dyn(_), _) | (_, Dyn(_)) => None,
-        (Num(x), Num(y)) => Some(x == y),
+        (Num(x), Num(y)) => Some(x.js_eq(*y)),
         (Str(x), Str(y)) => Some(x == y),
         (Bool(x), Bool(y)) => Some(x == y),
         (Ref(x), Ref(y)) => Some(x == y),
@@ -2482,7 +2578,8 @@ fn fold_opaque(op: &str, xs: &[Abs]) -> Option<Abs> {
     match (op, xs) {
         ("?:", [c, a, b]) => c.truthy().map(|t| if t { a.clone() } else { b.clone() }),
         ("!", [x]) => x.truthy().map(|t| Bool(!t)),
-        ("~", [Num(n)]) => Some(Num((!(*n as i32)) as i64)),
+        ("~", [x]) => prim_to_number(x).map(|n| Num(JsNum::int(!n.to_int32() as i64))),
+        ("-", [x]) => prim_to_number(x).map(|n| Num(JsNum(-n.f()))),
         // `void e` yields undefined; fold only a static operand (a dynamic one
         // may have a side effect that must be preserved in the residual).
         ("void", [x]) if !x.is_dynamic() => Some(Undef),
@@ -2506,27 +2603,14 @@ fn fold_opaque(op: &str, xs: &[Abs]) -> Option<Abs> {
         },
         ("==", [a, b]) => loose_eq_static(a, b).map(Bool),
         ("!=", [a, b]) => loose_eq_static(a, b).map(|e| Bool(!e)),
-        // Integer `%` and exact `/` fold when JS gives the same integer. Not
-        // folded: a zero divisor (NaN/Infinity), a `-0` result (`-4 % 2`,
-        // `0 / -5`), a fractional quotient, or operands past 2^53 (where JS
-        // numbers stop being exact integers).
-        ("%", [Num(a), Num(b)]) if js_exact_int(*a) && js_exact_int(*b) && *b != 0 => {
-            let r = a.checked_rem(*b)?;
-            if r == 0 && *a < 0 { None } else { Some(Num(r)) }
-        }
-        ("/", [Num(a), Num(b)]) if js_exact_int(*a) && js_exact_int(*b) && *b != 0 => {
-            if a.checked_rem(*b)? != 0 || (*a == 0 && *b < 0) {
-                return None;
-            }
-            Some(Num(a.checked_div(*b)?))
-        }
+        // IEEE division and remainder are exactly JS's `/` and `%` (Rust's
+        // `%` on f64 is C `fmod`: the sign of the dividend, NaN for a zero
+        // divisor). Operands are coerced only when both are static primitives.
+        ("/", [a, b]) => Some(Num(JsNum(prim_to_number(a)?.f() / prim_to_number(b)?.f()))),
+        ("%", [a, b]) => Some(Num(JsNum(prim_to_number(a)?.f() % prim_to_number(b)?.f()))),
+        ("**", [a, b]) => Some(Num(js_pow(prim_to_number(a)?, prim_to_number(b)?)?)),
         _ => None,
     }
-}
-
-/// Is `n` an integer a JS number represents exactly (|n| <= 2^53)?
-fn js_exact_int(n: i64) -> bool {
-    n.unsigned_abs() <= 1u64 << 53
 }
 
 /// The static skeleton of a value: what is known about it at specialization
@@ -3130,7 +3214,7 @@ impl Client for Js {
                         let v = self.emit_if_maythrow(s, pc, 0, v, out);
                         match (s.heap.get_mut(&addr).unwrap(), &i) {
                             (HeapObj::Array(elems), Abs::Num(n)) => {
-                                let n = *n as usize;
+                                let n = n.as_index().expect("index_is_static admits only array indices");
                                 if n >= elems.len() {
                                     elems.resize(n + 1, Abs::Undef);
                                 }
@@ -3219,7 +3303,7 @@ impl Client for Js {
                     Abs::Ref(addr) if served => {
                         match (s.heap.get_mut(&addr).unwrap(), &i) {
                             (HeapObj::Array(elems), Abs::Num(n)) => {
-                                let n = *n as usize;
+                                let n = n.as_index().expect("index_is_static admits only array indices");
                                 if n < elems.len() {
                                     elems[n] = Abs::Undef;
                                 }
@@ -3837,11 +3921,12 @@ impl Js {
                         .map(|(_, v)| v.clone())
                         .unwrap_or(Abs::Undef),
                 ),
-                HeapObj::Array(elems) if k == "length" => Some(Abs::Num(elems.len() as i64)),
+                HeapObj::Array(elems) if k == "length" => Some(Abs::Num(JsNum::int(elems.len() as i64))),
                 _ => None,
             },
-            // A static string's `.length` folds (JSFuck uses it for digits).
-            Abs::Str(st) if k == "length" => Some(Abs::Num(st.chars().count() as i64)),
+            // A static string's `.length` (UTF-16 code units) folds (JSFuck
+            // uses it for digits).
+            Abs::Str(st) if k == "length" => Some(Abs::Num(JsNum::int(utf16_len(st) as i64))),
             // A property read on a dynamic value (a runtime global, a string,
             // an escaped object) passes through as an opaque `base.key` read.
             Abs::Dyn(r) => Some(Abs::Dyn(RExpr::Get(Box::new(r.clone()), k.to_string()))),
@@ -3854,11 +3939,13 @@ impl Js {
         // string, or `undefined` out of range — this is how JSFuck harvests
         // letters out of coerced primitive strings.
         if let (Abs::Str(st), Abs::Num(n)) = (a, i) {
-            if *n >= 0 {
-                return match st.chars().nth(*n as usize) {
-                    Some(c) => Abs::Str(c.to_string()),
-                    None => Abs::Undef,
-                };
+            if let Some(n) = n.as_index() {
+                match utf16_unit_at(st, n) {
+                    Some(Some(c)) => return Abs::Str(c),
+                    Some(None) => return Abs::Undef,
+                    // half of a surrogate pair: not representable statically
+                    None => {}
+                }
             }
         }
         let addr = match a {
@@ -3875,7 +3962,7 @@ impl Js {
         };
         match (&s.heap[&addr], i) {
             (HeapObj::Array(elems), Abs::Num(n)) => {
-                elems.get(*n as usize).cloned().unwrap_or(Abs::Undef)
+                n.as_index().and_then(|n| elems.get(n).cloned()).unwrap_or(Abs::Undef)
             }
             (HeapObj::Object(fields), Abs::Str(k)) => fields
                 .iter()
@@ -3905,7 +3992,7 @@ impl Js {
         on_stack: &mut std::collections::HashSet<usize>,
     ) -> Option<String> {
         Some(match v {
-            Abs::Num(n) => n.to_string(),
+            Abs::Num(n) => n.to_js_string(),
             Abs::Str(st) => st.clone(),
             Abs::Bool(b) => b.to_string(),
             Abs::Null => "null".to_string(),
@@ -3931,7 +4018,14 @@ impl Js {
                             .collect();
                         parts?.join(",")
                     }
-                    HeapObj::Object(_) => "[object Object]".to_string(),
+                    // A plain object stringifies to "[object Object]" unless it
+                    // carries its own `toString`/`valueOf` (user code runs
+                    // then: not folded).
+                    HeapObj::Object(fields)
+                        if !fields.iter().any(|(k, _)| k == "toString" || k == "valueOf") =>
+                    {
+                        "[object Object]".to_string()
+                    }
                     _ => {
                         on_stack.remove(addr);
                         return None; // closure / builtin
@@ -3944,19 +4038,13 @@ impl Js {
         })
     }
 
-    /// JS `ToNumber` for a statically-known value, as an `i64`. `None` if dynamic,
-    /// a function, or the result is not an integer this model can hold (e.g.
-    /// `NaN` from `+undefined` or `+"x"`, or a fractional value) — those stay
-    /// residualized, which is sound; folding them needs a richer number model.
-    fn to_number_static(&self, s: &State, v: &Abs) -> Option<i64> {
+    /// JS `ToNumber` for a statically-known value. `None` if dynamic or a
+    /// value whose conversion this model does not fold (a function, an object
+    /// with its own `toString`/`valueOf`).
+    fn to_number_static(&self, s: &State, v: &Abs) -> Option<JsNum> {
         match v {
-            Abs::Num(n) => Some(*n),
-            Abs::Bool(b) => Some(if *b { 1 } else { 0 }),
-            Abs::Null => Some(0),
-            Abs::Undef => None, // NaN
-            Abs::Str(st) => parse_js_int(st),
-            Abs::Ref(_) => parse_js_int(&self.to_string_static(s, v)?),
-            Abs::Dyn(_) => None,
+            Abs::Ref(_) => Some(JsNum::parse(&self.to_string_static(s, v)?)),
+            other => prim_to_number(other),
         }
     }
 
@@ -3991,34 +4079,28 @@ impl Js {
                     let sb = self.to_string_static(s, &pb)?;
                     Some(Abs::Str(format!("{sa}{sb}")))
                 } else {
-                    Some(Abs::Num(self.to_number_static(s, &pa)?.wrapping_add(self.to_number_static(s, &pb)?)))
+                    Some(Abs::Num(JsNum(
+                        self.to_number_static(s, &pa)?.f() + self.to_number_static(s, &pb)?.f(),
+                    )))
                 }
             }
-            Sub => Some(Abs::Num(
-                self.to_number_static(s, a)?.wrapping_sub(self.to_number_static(s, b)?),
-            )),
-            Mul => Some(Abs::Num(
-                self.to_number_static(s, a)?.wrapping_mul(self.to_number_static(s, b)?),
-            )),
+            Sub => Some(Abs::Num(JsNum(
+                self.to_number_static(s, a)?.f() - self.to_number_static(s, b)?.f(),
+            ))),
+            Mul => Some(Abs::Num(JsNum(
+                self.to_number_static(s, a)?.f() * self.to_number_static(s, b)?.f(),
+            ))),
             Lt | Le | Gt | Ge => {
                 let pa = self.to_primitive_static(s, a)?;
                 let pb = self.to_primitive_static(s, b)?;
-                if matches!(pa, Abs::Str(_)) && matches!(pb, Abs::Str(_)) {
-                    let (sa, sb) = (self.to_string_static(s, &pa)?, self.to_string_static(s, &pb)?);
-                    Some(Abs::Bool(match op {
-                        Lt => sa < sb,
-                        Le => sa <= sb,
-                        Gt => sa > sb,
-                        _ => sa >= sb,
-                    }))
+                if let (Abs::Str(sa), Abs::Str(sb)) = (&pa, &pb) {
+                    Some(Abs::Bool(str_rel(op, sa, sb)))
                 } else {
                     let (na, nb) = (self.to_number_static(s, &pa)?, self.to_number_static(s, &pb)?);
-                    Some(Abs::Bool(match op {
-                        Lt => na < nb,
-                        Le => na <= nb,
-                        Gt => na > nb,
-                        _ => na >= nb,
-                    }))
+                    match num_bin(op, na, nb) {
+                        NumRes::Bool(b) => Some(Abs::Bool(b)),
+                        NumRes::Num(_) => unreachable!("relational operators yield booleans"),
+                    }
                 }
             }
             // Bitwise/shift already coerce via `to_int32` in `eval_bin`; strict
@@ -4038,7 +4120,7 @@ impl Js {
         }
         match a {
             Abs::Ref(addr) => match (&s.heap[addr], i) {
-                (HeapObj::Array(_), Abs::Num(n)) => *n >= 0,
+                (HeapObj::Array(_), Abs::Num(n)) => n.as_index().is_some(),
                 (HeapObj::Object(_), Abs::Str(_)) => true,
                 _ => false,
             },
@@ -4098,13 +4180,15 @@ impl Js {
     fn uint8_init(&self, arg: Option<&Abs>, s: &State) -> Option<Vec<Abs>> {
         match arg {
             None | Some(Abs::Undef) => Some(vec![]),
-            Some(Abs::Num(n)) => Some(vec![Abs::Num(0); (*n).max(0) as usize]),
+            // `new Uint8Array(len)`: a valid length is an integer in range;
+            // anything else (a RangeError at runtime) is left to the runtime.
+            Some(Abs::Num(n)) => Some(vec![Abs::Num(JsNum::int(0)); n.as_index().filter(|l| *l <= 1 << 24)?]),
             Some(Abs::Ref(addr)) => match &s.heap[addr] {
                 HeapObj::Array(elems) => {
                     let mut out = Vec::with_capacity(elems.len());
                     for e in elems {
                         match e {
-                            Abs::Num(n) => out.push(Abs::Num(n & 0xff)),
+                            Abs::Num(n) => out.push(Abs::Num(JsNum::int((n.to_uint32() & 0xff) as i64))),
                             _ => return None, // a non-static element: can't fold
                         }
                     }
@@ -4134,155 +4218,215 @@ impl Js {
     /// passes through to Node unchanged). Adding a static-method built-in is local:
     /// add an arm here.
     ///
-    /// Math: only the **deterministic, integer-result** methods are modeled. In
-    /// the i64 number model every value is an integer, so `floor`/`ceil`/`round`/
-    /// `trunc` are the identity; `abs`/`sign`/`max`/`min` fold over static numbers.
-    /// Float-producing methods (`sqrt`, `pow`, `hypot`, …) and the non-deterministic
-    /// `random` are deliberately NOT modeled — folding them would be unsound or
-    /// lossy, so they pass through to the runtime.
+    /// Math: only methods whose result the spec pins down exactly are folded
+    /// (rounding, `abs`, `sign`, `sqrt`, which IEEE rounds correctly,
+    /// `fround`, `max`/`min`, `imul`, `clz32`, and exact `pow`). The
+    /// transcendental ones (`sin`, `exp`, `log`, ...) are implementation-
+    /// approximated, so a value folded here could differ in the last bit from
+    /// the engine that runs the residual; they stay runtime calls, as does the
+    /// non-deterministic `random`.
     fn try_builtin_static(&self, obj: &str, method: &str, args: &[Abs]) -> Option<Abs> {
-        // A single static integer argument.
-        let num1 = || match args.first() {
-            Some(Abs::Num(n)) => Some(*n),
-            _ => None,
+        // Every argument as a static number (`ToNumber` on static primitives),
+        // missing ones as `undefined` up to `arity`.
+        let nums = |arity: usize| -> Option<Vec<f64>> {
+            let mut v = Vec::new();
+            for i in 0..args.len().max(arity) {
+                v.push(prim_to_number(args.get(i).unwrap_or(&Abs::Undef))?.f());
+            }
+            Some(v)
         };
+        let num = |f: f64| Some(Abs::Num(JsNum(f)));
         match (obj, method) {
             ("String", "fromCharCode") => {
                 let mut st = String::new();
                 for a in args {
-                    match a {
-                        Abs::Num(n) => st.push(char::from_u32((*n as u32) & 0xffff)?),
-                        _ => return None,
-                    }
+                    let u = prim_to_number(a)?.to_uint32() & 0xffff;
+                    st.push(char::from_u32(u)?); // a lone surrogate: residualize
                 }
                 Some(Abs::Str(st))
             }
-            // Integer-preserving rounding is the identity in the i64 model.
-            ("Math", "floor") | ("Math", "ceil") | ("Math", "round") | ("Math", "trunc") => {
-                num1().map(Abs::Num)
+            ("Math", "floor") => num(nums(1)?[0].floor()),
+            ("Math", "ceil") => num(nums(1)?[0].ceil()),
+            ("Math", "trunc") => num(nums(1)?[0].trunc()),
+            ("Math", "round") => num(js_round(nums(1)?[0])),
+            ("Math", "abs") => num(nums(1)?[0].abs()),
+            ("Math", "sqrt") => num(nums(1)?[0].sqrt()),
+            ("Math", "fround") => num(nums(1)?[0] as f32 as f64),
+            ("Math", "sign") => {
+                let x = nums(1)?[0];
+                num(if x.is_nan() || x == 0.0 { x } else { x.signum() })
             }
-            // `checked_abs` residualizes the lone overflow case (`abs(i64::MIN)`),
-            // whose true JS value is a float we can't represent.
-            ("Math", "abs") => num1()?.checked_abs().map(Abs::Num),
-            ("Math", "sign") => num1().map(|n| Abs::Num(n.signum())),
             ("Math", "max") | ("Math", "min") => {
-                // `max()`/`min()` with no args are ±Infinity (not representable);
-                // require at least one arg and all-static-numeric args.
-                let mut nums = Vec::with_capacity(args.len());
-                for a in args {
-                    match a {
-                        Abs::Num(n) => nums.push(*n),
-                        _ => return None,
+                let xs = nums(0)?;
+                let max = method == "max";
+                let mut r = if max { f64::NEG_INFINITY } else { f64::INFINITY };
+                for x in xs {
+                    if x.is_nan() {
+                        return num(f64::NAN);
+                    }
+                    // `+0` is larger than `-0` for these two.
+                    let better = if max {
+                        x > r || (x == 0.0 && r == 0.0 && r.is_sign_negative())
+                    } else {
+                        x < r || (x == 0.0 && r == 0.0 && x.is_sign_negative())
+                    };
+                    if better {
+                        r = x;
                     }
                 }
-                let v = if method == "max" {
-                    nums.iter().copied().max()?
-                } else {
-                    nums.iter().copied().min()?
-                };
-                Some(Abs::Num(v))
+                num(r)
+            }
+            ("Math", "imul") => {
+                let v = nums(2)?;
+                num(JsNum(v[0]).to_int32().wrapping_mul(JsNum(v[1]).to_int32()) as f64)
+            }
+            ("Math", "clz32") => num(JsNum(nums(1)?[0]).to_uint32().leading_zeros() as f64),
+            ("Math", "pow") => {
+                let v = nums(2)?;
+                Some(Abs::Num(js_pow(JsNum(v[0]), JsNum(v[1]))?))
             }
             _ => None,
         }
     }
 
-    /// Fold a deterministic `String.prototype` method called on a *static* ASCII
-    /// string with static arguments. Returns the folded value, or `None` to
-    /// residualize (dynamic args, non-ASCII, or a result this model can't hold).
-    ///
-    /// Restricting to ASCII makes the fold provably match the JS runtime: char
-    /// indices then equal UTF-16 code-unit indices, ASCII case mapping equals
-    /// JS's, and the ASCII whitespace set is exactly JS's minus characters the
-    /// guard already excludes. `split` (which builds an array) is handled by the
-    /// caller, which has `&mut State` to allocate. Validated by the Node oracle.
+    /// Fold a deterministic `String.prototype` method called on a static
+    /// string with static arguments. Strings are handled as JS sees them, as
+    /// UTF-16 code units: indices, lengths and searches are in units. A result
+    /// that would hold a lone surrogate (which a Rust `String` cannot) is left
+    /// to the runtime, as are locale- or Unicode-version-dependent methods
+    /// (case mapping outside ASCII, `localeCompare`, `normalize`). Returns
+    /// `None` to residualize. `split` (which allocates) is `try_string_split`.
     fn try_string_method(&self, recv: &str, method: &str, args: &[Abs], s: &State) -> Option<Abs> {
-        if !recv.is_ascii() {
-            return None;
-        }
-        let chars: Vec<char> = recv.chars().collect();
-        let n = chars.len() as i64;
-        // JS `ToInteger` of argument `i`, or `default` if absent.
-        let int_arg = |i: usize, default: i64| -> Option<i64> {
+        let u: Vec<u16> = recv.encode_utf16().collect();
+        let n = u.len() as f64;
+        // `ToIntegerOrInfinity` of argument `i`, or `default` when absent.
+        let int_arg = |i: usize, default: f64| -> Option<f64> {
             match args.get(i) {
-                None => Some(default),
-                Some(a) => self.to_number_static(s, a),
+                None | Some(Abs::Undef) => Some(default),
+                Some(a) => Some(to_integer_or_inf(self.to_number_static(s, a)?.f())),
             }
         };
-        // A static ASCII string argument `i`.
-        let str_arg = |i: usize| -> Option<String> {
-            let st = self.to_string_static(s, args.get(i)?)?;
-            st.is_ascii().then_some(st)
+        let str_arg = |i: usize| -> Option<Vec<u16>> {
+            Some(self.to_string_static(s, args.get(i).unwrap_or(&Abs::Undef))?.encode_utf16().collect())
         };
-        // JS `slice` clamp: negative counts from the end, then bound to [0, n].
-        let slice_idx = |x: i64| -> usize {
-            if x < 0 { (n + x).max(0) as usize } else { x.min(n) as usize }
+        let clamp = |x: f64| -> usize { x.max(0.0).min(n) as usize };
+        let rel = |x: f64| -> usize { if x < 0.0 { clamp(n + x) } else { clamp(x) } };
+        let text = |units: &[u16]| -> Option<Abs> { String::from_utf16(units).ok().map(Abs::Str) };
+        let find = |needle: &[u16], from: usize| -> Option<usize> {
+            (from..=u.len().checked_sub(needle.len())?).find(|&k| &u[k..k + needle.len()] == needle)
         };
-        // JS `substring`/clamp to [0, n].
-        let clamp0 = |x: i64| -> usize { x.max(0).min(n) as usize };
-
         Some(match method {
             "charAt" => {
-                let p = int_arg(0, 0)?;
-                Abs::Str(if p >= 0 && p < n { chars[p as usize].to_string() } else { String::new() })
+                let p = int_arg(0, 0.0)?;
+                if p >= 0.0 && p < n { return text(&u[p as usize..p as usize + 1]) }
+                Abs::Str(String::new())
             }
             "at" => {
-                let mut p = int_arg(0, 0)?;
-                if p < 0 {
+                let mut p = int_arg(0, 0.0)?;
+                if p < 0.0 {
                     p += n;
                 }
-                if p >= 0 && p < n {
-                    Abs::Str(chars[p as usize].to_string())
-                } else {
-                    Abs::Undef
-                }
+                if p >= 0.0 && p < n { return text(&u[p as usize..p as usize + 1]) }
+                Abs::Undef
             }
-            "charCodeAt" | "codePointAt" => {
-                let p = int_arg(0, 0)?;
-                if p >= 0 && p < n {
-                    Abs::Num(chars[p as usize] as i64)
-                } else {
-                    return None; // out of range -> NaN / undefined: residualize
+            "charCodeAt" => {
+                let p = int_arg(0, 0.0)?;
+                Abs::Num(JsNum(if p >= 0.0 && p < n { u[p as usize] as f64 } else { f64::NAN }))
+            }
+            "codePointAt" => {
+                let p = int_arg(0, 0.0)?;
+                if !(p >= 0.0 && p < n) {
+                    return Some(Abs::Undef);
                 }
+                let i = p as usize;
+                let c = match char::decode_utf16(u[i..].iter().copied()).next()? {
+                    Ok(c) => c as u32,
+                    Err(e) => e.unpaired_surrogate() as u32,
+                };
+                Abs::Num(JsNum(c as f64))
             }
             "slice" => {
-                let from = slice_idx(int_arg(0, 0)?);
-                let to = slice_idx(int_arg(1, n)?);
-                Abs::Str(if to > from { chars[from..to].iter().collect() } else { String::new() })
+                let (from, to) = (rel(int_arg(0, 0.0)?), rel(int_arg(1, n)?));
+                return text(if to > from { &u[from..to] } else { &[] });
             }
             "substring" => {
-                let a = clamp0(int_arg(0, 0)?);
-                let b = clamp0(int_arg(1, n)?);
-                let (from, to) = (a.min(b), a.max(b));
-                Abs::Str(chars[from..to].iter().collect())
+                let (a, b) = (clamp(int_arg(0, 0.0)?), clamp(int_arg(1, n)?));
+                return text(&u[a.min(b)..a.max(b)]);
             }
-            "toUpperCase" | "toLocaleUpperCase" => Abs::Str(recv.to_ascii_uppercase()),
-            "toLowerCase" | "toLocaleLowerCase" => Abs::Str(recv.to_ascii_lowercase()),
-            "trim" => Abs::Str(recv.trim_matches(is_js_ascii_ws).to_string()),
-            "trimStart" => Abs::Str(recv.trim_start_matches(is_js_ascii_ws).to_string()),
-            "trimEnd" => Abs::Str(recv.trim_end_matches(is_js_ascii_ws).to_string()),
+            "substr" => {
+                let start = rel(int_arg(0, 0.0)?);
+                let len = int_arg(1, f64::INFINITY)?.max(0.0).min(n - start as f64) as usize;
+                return text(&u[start..start + len]);
+            }
+            "toUpperCase" | "toLowerCase" if recv.is_ascii() => Abs::Str(if method == "toUpperCase" {
+                recv.to_ascii_uppercase()
+            } else {
+                recv.to_ascii_lowercase()
+            }),
+            "trim" => Abs::Str(recv.trim_matches(crate::jsnum::is_js_whitespace).to_string()),
+            "trimStart" => Abs::Str(recv.trim_start_matches(crate::jsnum::is_js_whitespace).to_string()),
+            "trimEnd" => Abs::Str(recv.trim_end_matches(crate::jsnum::is_js_whitespace).to_string()),
             "indexOf" => {
                 let needle = str_arg(0)?;
-                let from = int_arg(1, 0)?.max(0).min(n) as usize;
-                let hay: String = chars[from..].iter().collect();
-                Abs::Num(match hay.find(&needle) {
-                    // `find` is a byte offset; ASCII byte offset == char offset.
-                    Some(b) => (from + b) as i64,
-                    None => -1,
-                })
+                let from = clamp(int_arg(1, 0.0)?);
+                Abs::Num(JsNum(find(&needle, from).map_or(-1.0, |k| k as f64)))
             }
             "lastIndexOf" => {
                 let needle = str_arg(0)?;
-                Abs::Num(recv.rfind(&needle).map(|b| b as i64).unwrap_or(-1))
+                let pos = match args.get(1) {
+                    None => f64::INFINITY,
+                    Some(a) => {
+                        let x = self.to_number_static(s, a)?.f();
+                        if x.is_nan() { f64::INFINITY } else { to_integer_or_inf(x) }
+                    }
+                };
+                let start = clamp(pos);
+                let last = u.len().checked_sub(needle.len());
+                let k = last.and_then(|last| (0..=start.min(last)).rev().find(|&k| u[k..k + needle.len()] == needle[..]));
+                Abs::Num(JsNum(k.map_or(-1.0, |k| k as f64)))
             }
-            "includes" => Abs::Bool(recv.contains(&str_arg(0)?)),
-            "startsWith" => Abs::Bool(recv.starts_with(&str_arg(0)?)),
-            "endsWith" => Abs::Bool(recv.ends_with(&str_arg(0)?)),
+            "includes" => {
+                let needle = str_arg(0)?;
+                Abs::Bool(find(&needle, clamp(int_arg(1, 0.0)?)).is_some())
+            }
+            "startsWith" => {
+                let needle = str_arg(0)?;
+                let p = clamp(int_arg(1, 0.0)?);
+                Abs::Bool(u[p..].starts_with(&needle))
+            }
+            "endsWith" => {
+                let needle = str_arg(0)?;
+                let e = clamp(int_arg(1, n)?);
+                Abs::Bool(u[..e].ends_with(&needle))
+            }
             "repeat" => {
-                let c = int_arg(0, 0)?;
-                if c < 0 {
-                    return None; // RangeError at runtime: residualize so it throws
+                let c = int_arg(0, 0.0)?;
+                // A negative or infinite count throws a RangeError at runtime;
+                // a huge result is not worth materializing at specialization.
+                if c < 0.0 || c.is_infinite() || c * n > (1 << 20) as f64 {
+                    return None;
                 }
                 Abs::Str(recv.repeat(c as usize))
+            }
+            "padStart" | "padEnd" => {
+                let max = int_arg(0, 0.0)?;
+                let fill = match args.get(1) {
+                    None | Some(Abs::Undef) => vec![b' ' as u16],
+                    Some(_) => str_arg(1)?,
+                };
+                if max <= n || fill.is_empty() {
+                    return Some(Abs::Str(recv.to_string()));
+                }
+                if max > (1 << 20) as f64 {
+                    return None;
+                }
+                let pad: Vec<u16> = fill.iter().copied().cycle().take(max as usize - u.len()).collect();
+                let all: Vec<u16> = if method == "padStart" {
+                    pad.iter().chain(u.iter()).copied().collect()
+                } else {
+                    u.iter().chain(pad.iter()).copied().collect()
+                };
+                return text(&all);
             }
             "concat" => {
                 let mut out = recv.to_string();
@@ -4291,34 +4435,70 @@ impl Js {
                 }
                 Abs::Str(out)
             }
+            // A string pattern and a replacement without `$` substitutions
+            // (and not a function): plain substring replacement.
+            "replace" | "replaceAll" => {
+                let pat = match args.first()? {
+                    Abs::Ref(_) | Abs::Dyn(_) => return None,
+                    a => self.to_string_static(s, a)?,
+                };
+                let rep = match args.get(1)? {
+                    Abs::Ref(_) | Abs::Dyn(_) => return None,
+                    a => self.to_string_static(s, a)?,
+                };
+                if rep.contains('$') {
+                    return None;
+                }
+                Abs::Str(if method == "replace" { recv.replacen(&pat, &rep, 1) } else if pat.is_empty() {
+                    // `"ab".replaceAll("", "-")` is "-a-b-" (between units).
+                    let mut out = rep.clone();
+                    for c in recv.chars() {
+                        if c.len_utf16() != 1 {
+                            return None;
+                        }
+                        out.push(c);
+                        out.push_str(&rep);
+                    }
+                    out
+                } else {
+                    recv.replace(&pat, &rep)
+                })
+            }
+            "toString" | "valueOf" => Abs::Str(recv.to_string()),
             _ => return None,
         })
     }
 
-    /// Fold `"...".split(sep)` on a static ASCII string into a freshly allocated
-    /// static array of substrings. `None` for dynamic/non-ASCII args (residualize).
-    /// Matches JS: a string separator splits; `""` splits into characters; an
-    /// absent separator yields a one-element array of the whole string.
+    /// Fold `"...".split(sep, limit?)` on a static string into a freshly
+    /// allocated static array of substrings. `None` for a non-string
+    /// separator (a regex, an object with `Symbol.split`) or dynamic arguments.
+    /// Matches JS: `""` splits into UTF-16 units; an absent separator yields a
+    /// one-element array of the whole string.
     fn try_string_split(&self, recv: &str, args: &[Abs], s: &mut State) -> Option<Abs> {
-        if !recv.is_ascii() {
-            return None;
-        }
+        let limit = match args.get(1) {
+            None | Some(Abs::Undef) => u32::MAX,
+            Some(a) => prim_to_number(a)?.to_uint32(),
+        } as usize;
         let parts: Vec<String> = match args.first() {
-            // `"x".split()` -> ["x"] (separator undefined)
             None | Some(Abs::Undef) => vec![recv.to_string()],
+            Some(Abs::Ref(_)) | Some(Abs::Dyn(_)) => return None,
             Some(a) => {
                 let sep = self.to_string_static(s, a)?;
-                if !sep.is_ascii() {
-                    return None;
-                }
                 if sep.is_empty() {
-                    recv.chars().map(|c| c.to_string()).collect()
+                    let mut out = Vec::new();
+                    for c in recv.chars() {
+                        if c.len_utf16() != 1 {
+                            return None; // would split a surrogate pair
+                        }
+                        out.push(c.to_string());
+                    }
+                    out
                 } else {
                     recv.split(&sep).map(|p| p.to_string()).collect()
                 }
             }
         };
-        let elems: Vec<Abs> = parts.into_iter().map(Abs::Str).collect();
+        let elems: Vec<Abs> = parts.into_iter().take(limit).map(Abs::Str).collect();
         let addr = s.alloc(HeapObj::Array(elems));
         Some(Abs::Ref(addr))
     }
@@ -4332,7 +4512,7 @@ impl Js {
                     let mut out = Vec::with_capacity(elems.len());
                     for e in elems {
                         match e {
-                            Abs::Num(n) => out.push((n & 0xff) as u8),
+                            Abs::Num(n) => out.push((n.to_uint32() & 0xff) as u8),
                             _ => return None,
                         }
                     }
@@ -4845,7 +5025,7 @@ impl Js {
                     let rv = self.mat_value(&e, heap, shells, fills, seen);
                     fills.push(Op::SetIndex {
                         arr: RExpr::Var(dst),
-                        index: RExpr::Num(i as i64),
+                        index: RExpr::Num(JsNum::int(i as i64)),
                         val: rv,
                     });
                 }
@@ -5880,7 +6060,7 @@ impl Js {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsVal {
-    Num(i64),
+    Num(JsNum),
     Str(String),
     Bool(bool),
     Undef,
@@ -5897,22 +6077,9 @@ enum CHeap {
 impl Js {
     fn cbin(op: Bop, a: &JsVal, b: &JsVal) -> JsVal {
         match (a, b) {
-            (JsVal::Num(x), JsVal::Num(y)) => match op {
-                Bop::Add => JsVal::Num(x + y),
-                Bop::Sub => JsVal::Num(x - y),
-                Bop::Mul => JsVal::Num(x * y),
-                Bop::Lt => JsVal::Bool(x < y),
-                Bop::Le => JsVal::Bool(x <= y),
-                Bop::Gt => JsVal::Bool(x > y),
-                Bop::Ge => JsVal::Bool(x >= y),
-                Bop::Eq => JsVal::Bool(x == y),
-                Bop::Ne => JsVal::Bool(x != y),
-                Bop::BitAnd => JsVal::Num(((*x as i32) & (*y as i32)) as i64),
-                Bop::BitOr => JsVal::Num(((*x as i32) | (*y as i32)) as i64),
-                Bop::BitXor => JsVal::Num(((*x as i32) ^ (*y as i32)) as i64),
-                Bop::Shl => JsVal::Num(((*x as i32) << ((*y as u32) & 31)) as i64),
-                Bop::Shr => JsVal::Num(((*x as i32) >> ((*y as u32) & 31)) as i64),
-                Bop::UShr => JsVal::Num(((*x as u32) >> ((*y as u32) & 31)) as i64),
+            (JsVal::Num(x), JsVal::Num(y)) => match num_bin(op, *x, *y) {
+                NumRes::Num(n) => JsVal::Num(n),
+                NumRes::Bool(b) => JsVal::Bool(b),
             },
             (JsVal::Str(x), JsVal::Str(y)) => match op {
                 Bop::Add => JsVal::Str(format!("{x}{y}")),
@@ -5928,7 +6095,7 @@ impl Js {
             (_, _) if matches!(op, Bop::Eq | Bop::Ne) => {
                 let eq = match (a, b) {
                     (JsVal::Null, JsVal::Null) | (JsVal::Undef, JsVal::Undef) => true,
-                    (JsVal::Num(x), JsVal::Num(y)) => x == y,
+                    (JsVal::Num(x), JsVal::Num(y)) => x.js_eq(*y),
                     (JsVal::Str(x), JsVal::Str(y)) => x == y,
                     (JsVal::Bool(x), JsVal::Bool(y)) => x == y,
                     (JsVal::Ref(x), JsVal::Ref(y)) => x == y,
@@ -5942,7 +6109,7 @@ impl Js {
 
     fn ctruthy(v: &JsVal) -> bool {
         match v {
-            JsVal::Num(n) => *n != 0,
+            JsVal::Num(n) => n.truthy(),
             JsVal::Str(s) => !s.is_empty(),
             JsVal::Bool(b) => *b,
             JsVal::Undef => false,
@@ -5956,7 +6123,7 @@ impl Js {
         let mut heap: Vec<CHeap> = Vec::new();
         let mut locals = vec![JsVal::Undef; self.nslots[self.main]];
         if self.nparams[self.main] >= 1 {
-            locals[self.ncaptured[self.main]] = JsVal::Num(input);
+            locals[self.ncaptured[self.main]] = JsVal::Num(JsNum::int(input));
         }
         let v = self.run_ref_fn(self.main, locals, &mut heap, 0);
         deep(&v, &heap)
@@ -6019,7 +6186,7 @@ impl Js {
                                 .find(|(fk, _)| fk == k)
                                 .map(|(_, v)| v.clone())
                                 .unwrap_or(JsVal::Undef),
-                            CHeap::Array(e) if k == "length" => JsVal::Num(e.len() as i64),
+                            CHeap::Array(e) if k == "length" => JsVal::Num(JsNum::int(e.len() as i64)),
                             _ => panic!("bad prop"),
                         },
                         _ => panic!("prop on non-ref"),
@@ -6046,7 +6213,7 @@ impl Js {
                     match (a, i) {
                         (JsVal::Ref(ad), JsVal::Num(n)) => {
                             if let CHeap::Array(e) = &mut heap[ad] {
-                                let n = n as usize;
+                                let n = n.as_index().expect("reference interpreter: non-index array subscript");
                                 if n >= e.len() {
                                     e.resize(n + 1, JsVal::Undef);
                                 }
@@ -6080,7 +6247,7 @@ impl Js {
                     match (a, i) {
                         (JsVal::Ref(ad), JsVal::Num(n)) => match &mut heap[ad] {
                             CHeap::Array(e) => {
-                                let n = n as usize;
+                                let n = n.as_index().expect("reference interpreter: non-index array subscript");
                                 if n < e.len() {
                                     e[n] = JsVal::Undef;
                                 }
@@ -6122,7 +6289,7 @@ impl Js {
                     };
                     let v = match (&heap[ad], &i) {
                         (CHeap::Array(e), JsVal::Num(ix)) => {
-                            e.get(*ix as usize).cloned().unwrap_or(JsVal::Undef)
+                            ix.as_index().and_then(|i| e.get(i)).cloned().unwrap_or(JsVal::Undef)
                         }
                         (CHeap::Object(f), JsVal::Str(k)) => f
                             .iter()
@@ -6151,10 +6318,17 @@ impl Js {
                     });
                     ostack.push(JsVal::Ref(addr));
                 }
-                Instr::OpaqueOp { op, .. } => panic!(
-                    "the Rust reference interpreter cannot evaluate the unmodeled \
-                     operator `{op}`; validate pass-through programs with the Node oracle"
-                ),
+                Instr::OpaqueOp { op, arity } => {
+                    let base = ostack.len() - arity;
+                    let xs = ostack.split_off(base);
+                    let v = opaque_on_prims(op, &xs).unwrap_or_else(|| {
+                        panic!(
+                            "the Rust reference interpreter cannot evaluate the unmodeled \
+                             operator `{op}` here; validate pass-through programs with the Node oracle"
+                        )
+                    });
+                    ostack.push(v);
+                }
                 Instr::PushGlobal(name) => panic!(
                     "the Rust reference interpreter cannot resolve the runtime global \
                      `{name}`; validate pass-through programs with the Node oracle"
@@ -6210,7 +6384,7 @@ impl Js {
     pub fn run_residual(&self, prog: &Program<Op, Cond>, input: i64) -> DeepVal {
         let mut store: HashMap<usize, JsVal> = HashMap::new();
         let mut heap: Vec<CHeap> = Vec::new();
-        store.insert(self.input_var(), JsVal::Num(input));
+        store.insert(self.input_var(), JsVal::Num(JsNum::int(input)));
         let mut ret = JsVal::Undef;
         let mut bid = prog.entry;
         let mut budget = 100_000_000u64;
@@ -6252,7 +6426,7 @@ impl Js {
                         let i = eval_rexpr(index, &store, &heap);
                         let v = eval_rexpr(val, &store, &heap);
                         let n = match i {
-                            JsVal::Num(n) => n as usize,
+                            JsVal::Num(n) => n.as_index().expect("reference interpreter: non-index array subscript"),
                             _ => panic!("indexed write needs a numeric index"),
                         };
                         match eval_rexpr(arr, &store, &heap) {
@@ -6306,7 +6480,7 @@ impl Js {
                         match (eval_rexpr(arr, &store, &heap), i) {
                             (JsVal::Ref(addr), JsVal::Num(n)) => match &mut heap[addr] {
                                 CHeap::Array(e) => {
-                                    let n = n as usize;
+                                    let n = n.as_index().expect("reference interpreter: non-index array subscript");
                                     if n < e.len() {
                                         e[n] = JsVal::Undef;
                                     }
@@ -6537,6 +6711,30 @@ fn invalidate_abs(v: &mut Abs, escaped: &std::collections::HashSet<usize>) {
     }
 }
 
+/// A pass-through operator on primitive values, for the Rust interpreters: the
+/// same folding rules the specializer uses on static operands (`fold_opaque`).
+fn opaque_on_prims(op: &str, xs: &[JsVal]) -> Option<JsVal> {
+    let to_abs = |v: &JsVal| -> Option<Abs> {
+        Some(match v {
+            JsVal::Num(n) => Abs::Num(*n),
+            JsVal::Str(s) => Abs::Str(s.clone()),
+            JsVal::Bool(b) => Abs::Bool(*b),
+            JsVal::Undef => Abs::Undef,
+            JsVal::Null => Abs::Null,
+            JsVal::Ref(_) => return None,
+        })
+    };
+    let abs: Option<Vec<Abs>> = xs.iter().map(to_abs).collect();
+    Some(match fold_opaque(op, &abs?)? {
+        Abs::Num(n) => JsVal::Num(n),
+        Abs::Str(s) => JsVal::Str(s),
+        Abs::Bool(b) => JsVal::Bool(b),
+        Abs::Undef => JsVal::Undef,
+        Abs::Null => JsVal::Null,
+        Abs::Dyn(_) | Abs::Ref(_) => return None,
+    })
+}
+
 fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &[CHeap]) -> JsVal {
     match e {
         RExpr::Num(n) => JsVal::Num(*n),
@@ -6556,16 +6754,21 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &[CHeap]) -> JsVal
             let idx = eval_rexpr(i, store, heap);
             match (arr, idx) {
                 (JsVal::Ref(addr), JsVal::Num(n)) => match &heap[addr] {
-                    CHeap::Array(e) => e.get(n as usize).cloned().unwrap_or(JsVal::Undef),
+                    CHeap::Array(e) => n.as_index().and_then(|i| e.get(i)).cloned().unwrap_or(JsVal::Undef),
                     _ => panic!("indexed read on non-array"),
                 },
                 _ => panic!("indexed read needs a ref array and numeric index"),
             }
         }
-        RExpr::Opaque(op, _) => panic!(
-            "the Rust residual interpreter cannot evaluate the unmodeled operator \
-             `{op}`; validate pass-through programs with the Node oracle"
-        ),
+        RExpr::Opaque(op, args) => {
+            let xs: Vec<JsVal> = args.iter().map(|a| eval_rexpr(a, store, heap)).collect();
+            opaque_on_prims(op, &xs).unwrap_or_else(|| {
+                panic!(
+                    "the Rust residual interpreter cannot evaluate the unmodeled operator \
+                     `{op}` here; validate pass-through programs with the Node oracle"
+                )
+            })
+        }
         RExpr::Global(name) => panic!(
             "the Rust residual interpreter cannot resolve the runtime global `{name}`; \
              validate pass-through programs with the Node oracle"
@@ -6630,7 +6833,7 @@ pub fn render_new(callee: &RExpr, callee_str: String, args: &[String]) -> String
 
 fn fmt_rexpr(e: &RExpr) -> String {
     match e {
-        RExpr::Num(n) => n.to_string(),
+        RExpr::Num(n) => n.to_js_string(),
         RExpr::Str(s) => format!("{s:?}"),
         RExpr::Bool(b) => b.to_string(),
         RExpr::Undef => "undefined".to_string(),
@@ -6693,7 +6896,7 @@ pub const ARGUMENTS_VAR_ID: usize = usize::MAX;
 /// by the reference interpreter and the residual (whose heap addresses differ).
 #[derive(Clone, Debug, PartialEq)]
 pub enum DeepVal {
-    Num(i64),
+    Num(JsNum),
     Str(String),
     Bool(bool),
     Undef,
@@ -6701,6 +6904,12 @@ pub enum DeepVal {
     Object(Vec<(String, DeepVal)>),
     Array(Vec<DeepVal>),
     Closure(usize),
+}
+
+impl DeepVal {
+    pub fn num(i: i64) -> Self {
+        DeepVal::Num(JsNum::int(i))
+    }
 }
 
 fn deep(v: &JsVal, heap: &[CHeap]) -> DeepVal {
@@ -6962,10 +7171,10 @@ mod tests {
             );
         }
         // Spot-check the actual JS semantics we expect.
-        assert_eq!(vm.run_residual(&prog, 0), DeepVal::Num(10));
-        assert_eq!(vm.run_residual(&prog, 1), DeepVal::Num(20)); // fell through
-        assert_eq!(vm.run_residual(&prog, 2), DeepVal::Num(20));
-        assert_eq!(vm.run_residual(&prog, 7), DeepVal::Num(99)); // default
+        assert_eq!(vm.run_residual(&prog, 0), DeepVal::num(10));
+        assert_eq!(vm.run_residual(&prog, 1), DeepVal::num(20)); // fell through
+        assert_eq!(vm.run_residual(&prog, 2), DeepVal::num(20));
+        assert_eq!(vm.run_residual(&prog, 7), DeepVal::num(99)); // default
     }
 
     /// Partial escape analysis: an object that becomes the program's result is
@@ -7064,9 +7273,9 @@ mod tests {
             assert_eq!(
                 got,
                 DeepVal::Array(vec![
-                    DeepVal::Num(a * 2),
-                    DeepVal::Num((a + 1) * 2),
-                    DeepVal::Num(14)
+                    DeepVal::num(a * 2),
+                    DeepVal::num((a + 1) * 2),
+                    DeepVal::num(14)
                 ])
             );
         }
@@ -7115,7 +7324,7 @@ mod tests {
         for n in [0, 1, 6, 20] {
             let got = vm.run_residual(&prog, n);
             assert_eq!(vm.run_reference(n), got, "diverged at n={n}");
-            let expected: Vec<DeepVal> = (0..n).map(|i| DeepVal::Num(i * i)).collect();
+            let expected: Vec<DeepVal> = (0..n).map(|i| DeepVal::num(i * i)).collect();
             assert_eq!(got, DeepVal::Array(expected));
         }
     }
@@ -7196,7 +7405,7 @@ mod tests {
             let expected: Vec<DeepVal> = [a, a - 1, a + 2, a - 3]
                 .into_iter()
                 .filter(|&v| v > 0)
-                .map(DeepVal::Num)
+                .map(DeepVal::num)
                 .collect();
             assert_eq!(got, DeepVal::Array(expected));
         }
@@ -7421,7 +7630,7 @@ mod tests {
         for input in [0, 1, 5, 65, 200] {
             let got = vm.run_residual(&prog, input);
             assert_eq!(vm.run_reference(input), got, "BF residual diverged at input={input}");
-            assert_eq!(got, DeepVal::Array(vec![DeepVal::Num(input + 6), DeepVal::Num(65)]));
+            assert_eq!(got, DeepVal::Array(vec![DeepVal::num(input + 6), DeepVal::num(65)]));
         }
     }
 
@@ -7442,7 +7651,7 @@ mod tests {
         for input in [0, 9, 100] {
             let got = vm.run_residual(&prog, input);
             assert_eq!(vm.run_reference(input), got, "diverged at input={input}");
-            assert_eq!(got, DeepVal::Array(vec![DeepVal::Num(42)]));
+            assert_eq!(got, DeepVal::Array(vec![DeepVal::num(42)]));
         }
     }
 }

@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use partial::js::{Bop, Clause, Expr, FuncDef, Stmt};
+use partial::jsnum::JsNum;
 use swc_ecma_ast as ast;
 
 type R<T> = Result<T, String>;
@@ -748,13 +749,13 @@ impl Compiler {
                     ast::UpdateOp::PlusPlus => Bop::Add,
                     ast::UpdateOp::MinusMinus => Bop::Sub,
                 };
-                let one = Box::new(Expr::Num(1));
+                let one = Box::new(Expr::Num(JsNum::int(1)));
                 // `t++` is `t = ToNumber(t) + 1`, not `t = t + 1` (which would
                 // *concatenate* for a string/object `t`: `"3"++` is 4, not "31";
                 // `obj++` is NaN, not "[object Object]1"). `x - 0` is ToNumber(x)
                 // and folds to nothing when `x` is already numeric. (The `--`/Sub
                 // form already coerces, but applying it uniformly is harmless.)
-                let to_num = |e: Expr| Expr::Bin(Bop::Sub, Box::new(e), Box::new(Expr::Num(0)));
+                let to_num = |e: Expr| Expr::Bin(Bop::Sub, Box::new(e), Box::new(Expr::Num(JsNum::int(0))));
                 match &*u.arg {
                     ast::Expr::Ident(id) => {
                         let name = id.sym.as_str();
@@ -984,8 +985,10 @@ impl Compiler {
             }
             ast::Expr::Unary(u) => match u.op {
                 ast::UnaryOp::Minus => {
+                    // Unary minus is its own (foldable) operator: `0 - x` would
+                    // give `+0` for `x = 0`, where JS gives `-0`.
                     let arg = self.lower_expr(&u.arg, ctx)?;
-                    Ok(Expr::Bin(Bop::Sub, Box::new(Expr::Num(0)), Box::new(arg)))
+                    Ok(Expr::Opaque("-".to_string(), vec![arg]))
                 }
                 // Unary `+x` is `ToNumber(x)`, exactly `x - 0` (unary `-` is
                 // `0 - x`). Lowering it this way means the coercion is real (the
@@ -993,7 +996,7 @@ impl Compiler {
                 // same numeric-coercion path as subtraction.
                 ast::UnaryOp::Plus => {
                     let arg = self.lower_expr(&u.arg, ctx)?;
-                    Ok(Expr::Bin(Bop::Sub, Box::new(arg), Box::new(Expr::Num(0))))
+                    Ok(Expr::Bin(Bop::Sub, Box::new(arg), Box::new(Expr::Num(JsNum::int(0)))))
                 }
                 // Pure unary operators pass through. (`void e` evaluates `e` and
                 // yields undefined; emitting `(void e)` preserves both.)
@@ -1991,13 +1994,7 @@ fn collect_vars(s: &ast::Stmt, out: &mut Vec<String>) {
 fn lower_lit(lit: &ast::Lit) -> R<Expr> {
     match lit {
         ast::Lit::Num(n) => {
-            if !n.value.is_finite() || n.value.fract() != 0.0 {
-                return Err(format!(
-                    "only integer number literals are supported (got {})",
-                    n.value
-                ));
-            }
-            Ok(Expr::Num(n.value as i64))
+            Ok(Expr::Num(JsNum(n.value)))
         }
         ast::Lit::Str(s) => Ok(Expr::Str(s.value.to_string_lossy().into_owned())),
         ast::Lit::Bool(b) => Ok(Expr::Bool(b.value)),
