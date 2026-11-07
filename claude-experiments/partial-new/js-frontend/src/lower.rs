@@ -2210,6 +2210,11 @@ impl Compiler {
             Ok(Expr::Func(fid))
         } else if name == "undefined" {
             Ok(Expr::Undefined)
+        // (Non-writable, non-configurable properties of the global object.)
+        } else if name == "NaN" {
+            Ok(Expr::Num(JsNum(f64::NAN)))
+        } else if name == "Infinity" {
+            Ok(Expr::Num(JsNum(f64::INFINITY)))
         } else if name == "arguments" {
             // `arguments` reads from a per-function slot the engine fills with
             // the actual call args (see `FuncDef::arguments_slot`). Reserved

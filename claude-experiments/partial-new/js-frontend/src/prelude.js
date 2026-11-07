@@ -332,3 +332,15 @@ function __pe_Array_toReversed() {
   for (var k = this.length - 1; k >= 0; k--) out.push(this[k]);
   return out;
 }
+
+function __pe_Map_forEach(callback, thisArg) {
+  __pe_callable(callback);
+  for (const [k, v] of this) callback.call(thisArg, v, k, this);
+  return undefined;
+}
+
+function __pe_Set_forEach(callback, thisArg) {
+  __pe_callable(callback);
+  for (const v of this) callback.call(thisArg, v, v, this);
+  return undefined;
+}

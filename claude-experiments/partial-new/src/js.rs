@@ -2168,6 +2168,8 @@ pub struct Js {
     pushed_fns: Vec<usize>,
     /// Self-hosted array methods (`__pe_Array_<m>` in the prelude), by name.
     array_prelude: HashMap<String, usize>,
+    /// Self-hosted `Map`/`Set` methods (`__pe_Map_<m>`), by `"Map.<m>"`.
+    collection_prelude: HashMap<String, usize>,
     /// Per function, the top-level functions its code can name, directly or
     /// through the functions it names (transitively). Code that runs at
     /// runtime can change exactly these functions' objects.
@@ -2565,6 +2567,15 @@ impl Js {
                 .iter()
                 .enumerate()
                 .filter_map(|(fid, f)| f.name.strip_prefix("__pe_Array_").map(|m| (m.to_string(), fid)))
+                .collect(),
+            collection_prelude: program
+                .iter()
+                .enumerate()
+                .filter_map(|(fid, f)| {
+                    let rest = f.name.strip_prefix("__pe_")?;
+                    let (kind, m) = rest.split_once('_')?;
+                    matches!(kind, "Map" | "Set").then(|| (format!("{kind}.{m}"), fid))
+                })
                 .collect(),
             fn_reach,
             materialized_fids: std::cell::RefCell::new(std::collections::BTreeSet::new()),
@@ -3256,7 +3267,47 @@ fn set_data_prop(o: &mut HeapObj, k: &str, v: Abs) {
 /// `[array, nextIndex]` (`-1` once exhausted), `StringIterator` holds
 /// `[string, nextUtf16Index, codePointsConsumed]`.
 fn is_iterator_kind(kind: &str) -> bool {
-    matches!(kind, "ArrayIterator" | "StringIterator")
+    matches!(kind, "ArrayIterator" | "StringIterator" | "MapIterator" | "SetIterator")
+}
+
+/// A modeled `Map` holds `[key, value, alive, ...]` and a `Set` holds
+/// `[value, alive, ...]`, in insertion order. A deleted entry stays, dead
+/// (`alive` false), so a live iterator's position is unaffected, as in the
+/// spec's entry list.
+fn collection_stride(kind: &str) -> usize {
+    if kind == "Map" { 3 } else { 2 }
+}
+
+/// `SameValueZero` of two static values; `None` when one is dynamic.
+fn same_value_zero(a: &Abs, b: &Abs) -> Option<bool> {
+    match (a, b) {
+        (Abs::Dyn(_), _) | (_, Abs::Dyn(_)) => None,
+        (Abs::Num(x), Abs::Num(y)) => Some(x.js_eq(*y) || (x.f().is_nan() && y.f().is_nan())),
+        _ => Some(static_strict_eq(a, b)),
+    }
+}
+
+/// The entry index holding key `k` in a modeled `Map`/`Set`'s data:
+/// `Some(Some(i))` found, `Some(None)` absent, `None` when undecidable (a
+/// dynamic key on either side).
+fn collection_find(kind: &str, data: &[Abs], k: &Abs) -> Option<Option<usize>> {
+    let stride = collection_stride(kind);
+    let mut i = 0;
+    while i < data.len() {
+        if data[i + stride - 1] == Abs::Bool(true) && same_value_zero(&data[i], k)? {
+            return Some(Some(i));
+        }
+        i += stride;
+    }
+    Some(None)
+}
+
+/// A `Map` key or `Set` value as stored: `-0` becomes `+0`.
+fn collection_key(k: Abs) -> Abs {
+    match k {
+        Abs::Num(n) if n.f() == 0.0 => Abs::Num(JsNum(0.0)),
+        k => k,
+    }
 }
 
 /// The intrinsic prototype methods modeled as built-in values (read from a
@@ -3269,7 +3320,7 @@ const MODELED_FUNCTION_PROTO_METHODS: &[&str] = &["call", "apply"];
 /// (`Object.prototype.hasOwnProperty`, ...), if `kind` names one.
 fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
     let (base, method) = kind.split_once(".prototype.")?;
-    if !matches!(base, "Object" | "Function" | "Array" | "String") {
+    if !matches!(base, "Object" | "Function" | "Array" | "String" | "Map" | "Set") {
         return None;
     }
     Some(RExpr::Get(
@@ -3503,6 +3554,9 @@ fn pure_growth(old: &HeapObj, new: &HeapObj) -> bool {
         (HeapObj::Array(a), HeapObj::Array(b)) => b.len() > a.len() && b[..a.len()] == a[..],
         (HeapObj::Object { props: a, proto: pa }, HeapObj::Object { props: b, proto: pb }) => {
             pa == pb && b.len() > a.len() && a.iter().all(|p| b.contains(p))
+        }
+        (HeapObj::Builtin { kind: k1, data: a }, HeapObj::Builtin { kind: k2, data: b }) => {
+            k1 == k2 && b.len() > a.len() && b[..a.len()] == a[..]
         }
         _ => false,
     }
@@ -4096,6 +4150,24 @@ impl Client for Js {
                             }
                             k != "length"
                         }
+                        // A modeled Map/Set: `size`, and its methods.
+                        HeapObj::Builtin { kind, data } if kind == "Map" || kind == "Set" => {
+                            let stride = collection_stride(kind);
+                            if k == "size" {
+                                let n = data.chunks(stride).filter(|c| c[stride - 1] == Abs::Bool(true)).count();
+                                return self.push(s, Abs::Num(JsNum::int(n as i64)));
+                            }
+                            let methods: &[&str] = if kind == "Map" {
+                                &["get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries"]
+                            } else {
+                                &["add", "has", "delete", "clear", "forEach", "keys", "values", "entries"]
+                            };
+                            if methods.contains(&k.as_str()) {
+                                let b = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.{k}"), data: vec![] });
+                                return self.push(s, Abs::Ref(b));
+                            }
+                            true
+                        }
                         // A modeled iterator's `next` (called with the iterator
                         // as `this`). Any other member is read at runtime.
                         HeapObj::Builtin { kind, .. } if is_iterator_kind(kind) => {
@@ -4634,6 +4706,17 @@ impl Client for Js {
                         kind: "StringIterator".into(),
                         data: vec![v.clone(), Abs::Num(JsNum::int(0)), Abs::Num(JsNum::int(0))],
                     }),
+                    // A Map iterates its entries; a Set its values.
+                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Builtin { kind, .. } if kind == "Map" || kind == "Set") => {
+                        let (ik, mode) = match &s.heap[a] {
+                            HeapObj::Builtin { kind, .. } if kind == "Map" => ("MapIterator", "entries"),
+                            _ => ("SetIterator", "values"),
+                        };
+                        Some(HeapObj::Builtin {
+                            kind: ik.into(),
+                            data: vec![v.clone(), Abs::Num(JsNum::int(0)), Abs::Str(mode.into()), Abs::Num(JsNum::int(0))],
+                        })
+                    }
                     // An iterator is its own iterable.
                     Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Builtin { kind, .. } if is_iterator_kind(kind)) => {
                         return self.push(s, v);
@@ -5219,7 +5302,7 @@ impl Js {
                 (HeapObj::Object { .. }, HeapObj::Object { .. }) | (HeapObj::Closure { .. }, HeapObj::Closure { .. }) => {
                     obj_cell_labels(s) != obj_cell_labels(c)
                 }
-                (HeapObj::Builtin { .. }, HeapObj::Builtin { .. }) => false,
+                (HeapObj::Builtin { kind: k1, data: d1 }, HeapObj::Builtin { kind: k2, data: d2 }) => k1 != k2 || d1.len() != d2.len(),
                 _ => true,
             };
             if differs {
@@ -5701,6 +5784,8 @@ impl Js {
         match raw {
             "TextDecoder" => Some("TextDecoder"),
             "Uint8Array" => Some("Uint8Array"),
+            "Map" if matches!(callee, Abs::Dyn(_)) => Some("Map"),
+            "Set" if matches!(callee, Abs::Dyn(_)) => Some("Set"),
             _ => None,
         }
     }
@@ -5718,6 +5803,45 @@ impl Js {
             "Uint8Array" => {
                 let bytes = self.uint8_init(args.first(), s)?;
                 let addr = s.alloc(HeapObj::Array(bytes));
+                Some(Abs::Ref(addr))
+            }
+            // `new Map(entries)` / `new Set(values)` from nothing or a static
+            // array (of static `[key, value]` arrays for a Map).
+            "Map" | "Set" => {
+                let items: Vec<Abs> = match args.first() {
+                    None | Some(Abs::Undef) | Some(Abs::Null) => vec![],
+                    Some(Abs::Ref(a)) => match &s.heap[a] {
+                        HeapObj::Array(xs) => xs.clone(),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let mut data: Vec<Abs> = Vec::new();
+                for it in items {
+                    let (k, v) = if name == "Map" {
+                        let Abs::Ref(e) = &it else { return None };
+                        let HeapObj::Array(kv) = &s.heap[e] else { return None };
+                        (kv.first().cloned().unwrap_or(Abs::Undef), kv.get(1).cloned().unwrap_or(Abs::Undef))
+                    } else {
+                        (it, Abs::Undef)
+                    };
+                    let k = collection_key(k);
+                    match collection_find(name, &data, &k)? {
+                        Some(i) => {
+                            if name == "Map" {
+                                data[i + 1] = v;
+                            }
+                        }
+                        None => {
+                            data.push(k);
+                            if name == "Map" {
+                                data.push(v);
+                            }
+                            data.push(Abs::Bool(true));
+                        }
+                    }
+                }
+                let addr = s.alloc(HeapObj::Builtin { kind: name.to_string(), data });
                 Some(Abs::Ref(addr))
             }
             _ => None,
@@ -6141,6 +6265,27 @@ impl Js {
                 }
             }
         }
+        // A method of a modeled Map/Set.
+        if let (Abs::Ref(addr), Abs::Ref(recv)) = (&callee, &this) {
+            if let (HeapObj::Builtin { kind: mk, .. }, HeapObj::Builtin { kind: ck, .. }) = (&s.heap[addr], &s.heap[recv]) {
+                if (ck == "Map" || ck == "Set") && mk.starts_with(&format!("{ck}.prototype.")) {
+                    let (ck, m, recv) = (ck.clone(), mk[ck.len() + ".prototype.".len()..].to_string(), *recv);
+                    if m == "forEach" {
+                        if let Some(&fid) = self.collection_prelude.get(&format!("{ck}.forEach")) {
+                            let f = s.alloc(HeapObj::closure(fid, vec![]));
+                            let n = args.len();
+                            s.top_mut().ostack.push(Abs::Ref(f));
+                            s.top_mut().ostack.extend(args);
+                            return self.do_call(s, n, pc, out, this, ret, Abs::Undef);
+                        }
+                    } else if let Some(v) = self.try_collection_method(s, &ck, &m, recv, &args, pc) {
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                        return Step::Continue;
+                    }
+                }
+            }
+        }
         // A modeled iterator's `next()`: advance it and return `{value, done}`.
         if let Abs::Ref(addr) = &callee {
             if let HeapObj::Builtin { kind, .. } = &s.heap[addr] {
@@ -6408,11 +6553,25 @@ impl Js {
                     self.forbid_residual_in_try(s, "an unmodeled call");
                 }
                 self.freeze_before_opaque_call(s, pc, out);
-                let callee_r = self.escape_if_ref(s, callee, out).to_rexpr();
+                // An intrinsic method (`Map.prototype.get`, ...) called on a
+                // receiver is that receiver's method call: `recv.get(k)`.
+                let intrinsic_name = match &callee {
+                    Abs::Ref(a) => match &s.heap[a] {
+                        HeapObj::Builtin { kind, .. } if intrinsic_method_expr(kind).is_some() && this != Abs::Undef => {
+                            kind.split_once(".prototype.").map(|(_, m)| m.to_string())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
                 let mut escaped = std::collections::HashSet::new();
                 let this_r = match &this {
                     Abs::Undef => None,
                     t => Some(self.operand_rexpr(s, t, &mut escaped, out)),
+                };
+                let callee_r = match (&intrinsic_name, &this_r) {
+                    (Some(m), Some(t)) => RExpr::Get(Box::new(t.clone()), m.clone()),
+                    _ => self.escape_if_ref(s, callee, out).to_rexpr(),
                 };
                 // (An escaped receiver is the runtime value from here on.)
                 let this = this_r.clone().map_or(this, Abs::Dyn);
@@ -7051,6 +7210,75 @@ impl Js {
         }
     }
 
+    /// A `Map`/`Set` method on the modeled collection at `recv`: the result,
+    /// or `None` when a key is dynamic (then the call happens at runtime).
+    fn try_collection_method(&self, s: &mut State, kind: &str, m: &str, recv: usize, args: &[Abs], pc: usize) -> Option<Abs> {
+        let HeapObj::Builtin { data, .. } = s.heap[&recv].clone() else { return None };
+        let stride = collection_stride(kind);
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Abs::Undef);
+        let set_data = |s: &mut State, d: Vec<Abs>| {
+            if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&recv) {
+                *data = d;
+            }
+        };
+        match m {
+            "get" => Some(match collection_find(kind, &data, &arg(0))? {
+                Some(i) => data[i + 1].clone(),
+                None => Abs::Undef,
+            }),
+            "has" => Some(Abs::Bool(collection_find(kind, &data, &arg(0))?.is_some())),
+            "set" | "add" => {
+                let k = collection_key(arg(0));
+                let mut d = data.clone();
+                match collection_find(kind, &d, &k)? {
+                    Some(i) => {
+                        if kind == "Map" {
+                            d[i + 1] = arg(1);
+                        }
+                    }
+                    None => {
+                        d.push(k);
+                        if kind == "Map" {
+                            d.push(arg(1));
+                        }
+                        d.push(Abs::Bool(true));
+                    }
+                }
+                set_data(s, d);
+                Some(Abs::Ref(recv))
+            }
+            "delete" => {
+                let mut d = data.clone();
+                match collection_find(kind, &d, &arg(0))? {
+                    Some(i) => {
+                        d[i + stride - 1] = Abs::Bool(false);
+                        set_data(s, d);
+                        Some(Abs::Bool(true))
+                    }
+                    None => Some(Abs::Bool(false)),
+                }
+            }
+            "clear" => {
+                let mut d = data.clone();
+                for c in d.chunks_mut(stride) {
+                    c[stride - 1] = Abs::Bool(false);
+                }
+                set_data(s, d);
+                Some(Abs::Undef)
+            }
+            "keys" | "values" | "entries" => {
+                let ik = if kind == "Map" { "MapIterator" } else { "SetIterator" };
+                let it = s.alloc(HeapObj::Builtin {
+                    kind: ik.into(),
+                    data: vec![Abs::Ref(recv), Abs::Num(JsNum::int(0)), Abs::Str(m.into()), Abs::Num(JsNum::int(0))],
+                });
+                self.creation_pc.borrow_mut().insert(it, pc);
+                Some(Abs::Ref(it))
+            }
+            _ => None,
+        }
+    }
+
     /// The keys `for..in` visits for a static value: enumerable string keys of
     /// the object and its prototypes, each once (a shadowing property hides
     /// an inherited one even when not enumerable), integer keys first per
@@ -7496,6 +7724,41 @@ impl Js {
                     None => (Abs::Undef, true),
                 }
             }
+            "MapIterator" | "SetIterator" => {
+                let (Abs::Ref(c), Abs::Num(i), Abs::Str(mode), Abs::Num(n)) = (&data[0], &data[1], &data[2], &data[3]) else {
+                    return None;
+                };
+                let HeapObj::Builtin { kind: ck, data: cd } = &s.heap[c] else { return None };
+                let stride = collection_stride(ck);
+                let mut i = i.as_index()?;
+                // Skip deleted entries.
+                while i < cd.len() && cd[i + stride - 1] != Abs::Bool(true) {
+                    i += stride;
+                }
+                if i >= cd.len() {
+                    if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&it) {
+                        data[1] = Abs::Num(JsNum::int(i as i64));
+                    }
+                    (Abs::Undef, true)
+                } else {
+                    let (k, v) = if ck == "Map" { (cd[i].clone(), cd[i + 1].clone()) } else { (cd[i].clone(), cd[i].clone()) };
+                    let n = n.as_i64()?;
+                    let value = match mode.as_str() {
+                        "keys" => k,
+                        "values" => v,
+                        _ => {
+                            let pair = s.alloc(HeapObj::Array(vec![k, v]));
+                            self.creation_pc.borrow_mut().insert(pair, pc);
+                            Abs::Ref(pair)
+                        }
+                    };
+                    if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&it) {
+                        data[1] = Abs::Num(JsNum::int((i + stride) as i64));
+                        data[3] = Abs::Num(JsNum::int(n + 1));
+                    }
+                    (value, false)
+                }
+            }
             _ => return None,
         };
         let r = s.alloc(HeapObj::object(vec![
@@ -7519,6 +7782,23 @@ impl Js {
                 _ => (data_r[0].clone(), 0),
             },
             "StringIterator" => (data_r[0].clone(), match data[2] { Abs::Num(n) => n.as_i64().unwrap_or(0), _ => 0 }),
+            "MapIterator" | "SetIterator" => {
+                // `collection.entries()` / `.keys()` / `.values()`, advanced.
+                let Abs::Str(mode) = &data[2] else { panic!("malformed collection iterator") };
+                let steps = match data[3] { Abs::Num(n) => n.as_i64().unwrap_or(0), _ => 0 };
+                let mut ops = Vec::new();
+                ops.push(Op::Eval {
+                    dst,
+                    expr: RExpr::Call(Box::new(RExpr::Get(Box::new(data_r[0].clone()), mode.clone())), vec![]),
+                });
+                for k in 0..steps {
+                    ops.push(Op::Eval {
+                        dst: self.aux_var(13, addr, k as usize),
+                        expr: RExpr::Call(Box::new(RExpr::Get(Box::new(RExpr::Var(dst)), "next".into())), vec![]),
+                    });
+                }
+                return ops;
+            }
             _ => panic!("not an iterator kind: {kind}"),
         };
         let mut ops = Vec::new();
@@ -7827,6 +8107,29 @@ impl Js {
                 let data_r: Vec<RExpr> = data.iter().map(|d| self.mat_inline(d, heap, out, seen)).collect();
                 out.extend(self.iterator_rebuild(dst, addr, &kind, &data, &data_r));
             }
+            // `new Map([[k, v], ...])` / `new Set([v, ...])` of the live entries.
+            HeapObj::Builtin { kind, data } if kind == "Map" || kind == "Set" => {
+                let (kind, data) = (kind.clone(), data.clone());
+                let stride = collection_stride(&kind);
+                let mut items = Vec::new();
+                for (j, c) in data.chunks(stride).enumerate() {
+                    if c[stride - 1] != Abs::Bool(true) {
+                        continue;
+                    }
+                    let k = self.mat_inline(&c[0], heap, out, seen);
+                    if kind == "Map" {
+                        let v = self.mat_inline(&c[1], heap, out, seen);
+                        let pair = self.aux_var(17, addr, j);
+                        out.push(Op::NewArray { dst: pair, elems: vec![k, v] });
+                        items.push(RExpr::Var(pair));
+                    } else {
+                        items.push(k);
+                    }
+                }
+                let arr = self.aux_var(18, addr, 0);
+                out.push(Op::NewArray { dst: arr, elems: items });
+                out.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(kind)), vec![RExpr::Var(arr)]) });
+            }
             HeapObj::Builtin { kind, .. } if kind.ends_with("Iterator.prototype.next") => {
                 // `Object.getPrototypeOf([][Symbol.iterator]()).next` (or `""`).
                 let src = if kind.starts_with("Array") { RExpr::Var(self.aux_var(16, addr, 0)) } else { RExpr::Str(String::new()) };
@@ -7951,6 +8254,27 @@ impl Js {
                 let (kind, data) = (kind.clone(), data.clone());
                 let data_r: Vec<RExpr> = data.iter().map(|d| self.mat_value(d, heap, shells, fills, seen)).collect();
                 fills.extend(self.iterator_rebuild(dst, addr, &kind, &data, &data_r));
+            }
+            // An empty `new Map()` / `new Set()` shell, filled entry by entry.
+            HeapObj::Builtin { kind, data } if kind == "Map" || kind == "Set" => {
+                let (kind, data) = (kind.clone(), data.clone());
+                let stride = collection_stride(&kind);
+                shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(kind.clone())), vec![]) });
+                for (j, c) in data.chunks(stride).enumerate() {
+                    if c[stride - 1] != Abs::Bool(true) {
+                        continue;
+                    }
+                    let k = self.mat_value(&c[0], heap, shells, fills, seen);
+                    let (m, args) = if kind == "Map" {
+                        ("set", vec![k, self.mat_value(&c[1], heap, shells, fills, seen)])
+                    } else {
+                        ("add", vec![k])
+                    };
+                    fills.push(Op::Eval {
+                        dst: self.aux_var(19, addr, j),
+                        expr: RExpr::Call(Box::new(RExpr::Get(Box::new(RExpr::Var(dst)), m.into())), args),
+                    });
+                }
             }
             HeapObj::Builtin { kind, data } => {
                 let expr = if let Some(e) = intrinsic_method_expr(kind) {
