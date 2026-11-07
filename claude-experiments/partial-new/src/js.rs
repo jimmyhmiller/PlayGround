@@ -7490,6 +7490,23 @@ impl Js {
         };
         let has_caps = matches!(obj, HeapObj::Closure { captured, .. } if !captured.is_empty());
         let mut k = skip;
+        // Consecutive definitions go out as one `Object.defineProperties`
+        // (in key order; a plain assignment between them flushes the batch).
+        let mut batch: Vec<(String, RExpr)> = Vec::new();
+        let flush = |batch: &mut Vec<(String, RExpr)>, out: &mut Vec<Op>, i: usize| {
+            if batch.is_empty() {
+                return;
+            }
+            let (expr, tag) = if batch.len() == 1 {
+                let (key, desc) = batch.pop().unwrap();
+                let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
+                (RExpr::Call(Box::new(define), vec![RExpr::Var(dst), RExpr::Str(key), desc]), 2)
+            } else {
+                let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperties".to_string());
+                (RExpr::Call(Box::new(define), vec![RExpr::Var(dst), RExpr::ObjectLit(std::mem::take(batch))]), 2)
+            };
+            out.push(Op::Eval { dst: self.aux_var(tag, addr, i), expr });
+        };
         for (i, p) in props.iter().enumerate() {
             // A capture-free function's own `prototype` (writable, not
             // enumerable or configurable) already exists on the residual
@@ -7508,6 +7525,7 @@ impl Js {
             match p.val {
                 PVal::Data(_) => {
                     if simple {
+                        flush(&mut batch, out, i);
                         out.push(Op::SetProp { obj: RExpr::Var(dst), key: p.key.clone(), val: kids[k].clone() });
                         k += 1;
                         continue;
@@ -7532,14 +7550,13 @@ impl Js {
             if matches!(obj, HeapObj::Object { .. }) {
                 fields.retain(|(_, v)| !matches!(v, RExpr::Bool(false) | RExpr::Undef));
             }
-            let desc = self.aux_var(1, addr, i);
-            out.push(Op::NewObject { dst: desc, fields });
-            let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
-            out.push(Op::Eval {
-                dst: self.aux_var(2, addr, i),
-                expr: RExpr::Call(Box::new(define), vec![RExpr::Var(dst), RExpr::Str(p.key.clone()), RExpr::Var(desc)]),
-            });
+            // (A repeated key in one batch would be one definition: flush.)
+            if batch.iter().any(|(bk, _)| *bk == p.key) {
+                flush(&mut batch, out, i);
+            }
+            batch.push((p.key.clone(), RExpr::ObjectLit(fields)));
         }
+        flush(&mut batch, out, props.len());
         // A function's non-default prototype (`class B extends A`). An
         // object's prototype is set when its shell is created.
         if let HeapObj::Closure { proto, .. } = obj {
