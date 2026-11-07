@@ -34,11 +34,30 @@ fn base_js(e: &RExpr) -> String {
 /// names free in it (see `ShortNames`); otherwise variables print as `v<id>`.
 pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, short_names: bool) -> String {
     let mut s = String::new();
+    // Residual functions some code calls directly (`__rf<id>(captures...,
+    // args...)`), as opposed to only through closure values.
+    let mut flat_refs: HashSet<usize> = HashSet::new();
+    program_flat_refs(main_prog, &mut flat_refs);
+    for rf in vm.residual_fns().iter() {
+        program_flat_refs(&rf.body, &mut flat_refs);
+    }
     for (rfid, rf) in vm.residual_fns().iter().enumerate() {
         let mut params: Vec<usize> = (0..rf.ncaptured).map(|i| residual_cap_var_id(rfid, i)).collect();
         params.extend((0..rf.nparams).map(|j| residual_param_var_id(rfid, j)));
         let star = if rf.generator { "*" } else { "" };
         let flat = format!("function{star} __rf{rfid}");
+        // A closure used only as a value, whose body does not read
+        // `arguments` (which would include the captures in the flat form):
+        // the factory holds the body itself.
+        let nested = rf.used_as_value
+            && rf.ncaptured > 0
+            && !flat_refs.contains(&rfid)
+            && !program_reads_var(&rf.body, partial::js::ARGUMENTS_VAR_ID)
+            && matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator);
+        if nested {
+            let _ = writeln!(s, "{}", nested_factory(rfid, rf, short_names));
+            continue;
+        }
         if !rf.used_as_value || rf.ncaptured > 0 {
             let _ = writeln!(s, "{}", render_function(&flat, &params, usize::MAX, &rf.body, short_names));
             if rf.used_as_value {
@@ -88,6 +107,148 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
         );
     }
     s
+}
+
+/// `__mk<rfid>(captures...)` holding the closure's body: it returns a
+/// function of the original's kind, `name` and `length` whose body is the
+/// residual body, the captures being the factory's parameters.
+fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
+    let caps: Vec<usize> = (0..rf.ncaptured).map(|i| residual_cap_var_id(rfid, i)).collect();
+    let params: Vec<usize> = (0..rf.nparams).map(|j| residual_param_var_id(rfid, j)).collect();
+    let globals = program_globals(&rf.body);
+    let name = rf.js_name.as_str();
+    let star = if rf.generator { "*" } else { "" };
+    let is_method = matches!(rf.kind, FnKind::Arrow | FnKind::Method);
+    // A function expression's own name is a binding around its body: it must
+    // not hide a global the body reads or one of its variables.
+    let own_name = !name.is_empty()
+        && binding_name_ok(name)
+        && !globals.contains(name)
+        && !(name.starts_with('v') && name[1..].chars().all(|c| c.is_ascii_digit()));
+    let mut all: Vec<usize> = caps.clone();
+    all.extend(params.iter().copied());
+    let mut decls: BTreeSet<usize> = BTreeSet::new();
+    collect_decls(&rf.body, &mut decls);
+    for p in &all {
+        decls.remove(p);
+    }
+    if short_names {
+        let reserved: Vec<&str> = if own_name { vec![name] } else { vec![] };
+        SHORT.with(|n| *n.borrow_mut() = Some(ShortNames::for_function(&all, &rf.body, &reserved)));
+    }
+    let cap_list: Vec<String> = caps.iter().map(|v| var_js(*v)).collect();
+    let param_list: Vec<String> = params
+        .iter()
+        .enumerate()
+        .map(|(i, v)| if i >= rf.js_length { format!("{} = void 0", var_js(*v)) } else { var_js(*v) })
+        .collect();
+    let mut body = String::new();
+    if !decls.is_empty() {
+        let names: Vec<String> = decls.iter().map(|v| var_js(*v)).collect();
+        let _ = writeln!(body, "    let {};", names.join(", "));
+    }
+    body.push_str(&render_blocks(&rf.body, "    ", false));
+    SHORT.with(|n| *n.borrow_mut() = None);
+    let ps = param_list.join(", ");
+    let mut out = format!("function __mk{rfid}({}) {{\n", cap_list.join(", "));
+    if is_method {
+        let (key, access) = method_key(name);
+        let _ = write!(out, "  return {{{star}{key}({ps}) {{\n{body}  }}}}{access};\n");
+    } else if own_name || name.is_empty() {
+        let sp = if name.is_empty() { String::new() } else { format!(" {name}") };
+        let _ = write!(out, "  return function{star}{sp}({ps}) {{\n{body}  }};\n");
+    } else {
+        let _ = write!(
+            out,
+            "  const f = function{star} ({ps}) {{\n{body}  }};\n  Object.defineProperty(f, \"name\", {{ value: {} }});\n  return f;\n",
+            js_string(name)
+        );
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// Record every residual function `prog` refers to directly (a `FnRef`
+/// without captures: a direct call, or an uncaptured function's value).
+fn program_flat_refs(prog: &Program<Op, Cond>, out: &mut HashSet<usize>) {
+    fn expr(e: &RExpr, out: &mut HashSet<usize>) {
+        if let RExpr::FnRef { rfid, caps } = e {
+            if caps.is_empty() {
+                out.insert(*rfid);
+            }
+        }
+        for_each_child(e, &mut |c| expr(c, out));
+    }
+    for_each_program_expr(prog, &mut |e| expr(e, out));
+}
+
+/// Does `prog` read the variable `v`?
+fn program_reads_var(prog: &Program<Op, Cond>, v: usize) -> bool {
+    let mut counts = HashMap::new();
+    let mut globals = HashSet::new();
+    count_program(prog, &mut counts, &mut globals);
+    counts.contains_key(&v)
+}
+
+fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
+    match e {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) => {}
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
+            f(a);
+            f(b);
+        }
+        RExpr::Get(o, _) | RExpr::Yield(o) => f(o),
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().for_each(|x| f(x)),
+        RExpr::Call(c, xs) | RExpr::New(c, xs) => {
+            f(c);
+            xs.iter().for_each(|x| f(x));
+        }
+        RExpr::BoundMethod { func, recv } => {
+            f(func);
+            f(recv);
+        }
+        RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| f(x)),
+    }
+}
+
+/// Visit every top-level expression of every op and condition in `prog`
+/// (and its `try` sub-programs).
+fn for_each_program_expr(prog: &Program<Op, Cond>, f: &mut dyn FnMut(&RExpr)) {
+    for b in &prog.blocks {
+        for op in &b.ops {
+            match op {
+                Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::AssignGlobal { expr, .. } => f(expr),
+                Op::Return(e) | Op::Throw(e) => f(e),
+                Op::NewObject { fields, .. } => fields.iter().for_each(|(_, e)| f(e)),
+                Op::NewArray { elems, .. } => elems.iter().for_each(|e| f(e)),
+                Op::PushOp { arr, val } => {
+                    f(arr);
+                    f(val);
+                }
+                Op::SetIndex { arr, index, val } => {
+                    f(arr);
+                    f(index);
+                    f(val);
+                }
+                Op::SetProp { obj, val, .. } => {
+                    f(obj);
+                    f(val);
+                }
+                Op::DeleteProp { obj, .. } => f(obj),
+                Op::DeleteIndex { arr, index } => {
+                    f(arr);
+                    f(index);
+                }
+                Op::Try { body, catch_body, .. } => {
+                    for_each_program_expr(body, f);
+                    for_each_program_expr(catch_body, f);
+                }
+            }
+        }
+        if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &b.term {
+            f(e);
+        }
+    }
 }
 
 /// `__mk<rfid>(captures...)`: the runtime value of a closure whose residual
@@ -299,7 +460,7 @@ fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Pr
         decls.remove(p); // parameters are not `let`-declared locals
     }
     if short_names {
-        SHORT.with(|n| *n.borrow_mut() = Some(ShortNames::for_function(params, prog)));
+        SHORT.with(|n| *n.borrow_mut() = Some(ShortNames::for_function(params, prog, &[])));
     }
     let mut s = String::new();
     let param_list: Vec<String> = params
@@ -370,7 +531,7 @@ fn nth_ident(mut k: usize) -> String {
 }
 
 impl ShortNames {
-    fn for_function(params: &[usize], prog: &Program<Op, Cond>) -> ShortNames {
+    fn for_function(params: &[usize], prog: &Program<Op, Cond>, also_reserved: &[&str]) -> ShortNames {
         let mut counts: HashMap<usize, usize> = HashMap::new();
         let mut globals: HashSet<String> = HashSet::new();
         for p in params {
@@ -387,7 +548,7 @@ impl ShortNames {
             let name = loop {
                 let n = nth_ident(k);
                 k += 1;
-                if !RESERVED.contains(&n.as_str()) && !globals.contains(&n) {
+                if !RESERVED.contains(&n.as_str()) && !globals.contains(&n) && !also_reserved.contains(&n.as_str()) {
                     break n;
                 }
             };

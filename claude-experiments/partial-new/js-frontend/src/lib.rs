@@ -999,7 +999,7 @@ mod tests {
     #[test]
     fn closure_into_call_residualizes() {
         let js = to_js("function main(x) { let f = () => x; return frob(f); }").unwrap();
-        assert!(js.contains("function __rf"), "should emit a residual function:\n{js}");
+        assert!(js.contains("function __rf") || js.contains("function __mk"), "should emit a residual function:\n{js}");
         assert!(js.contains("frob("), "the call should pass through:\n{js}");
     }
 
@@ -1024,7 +1024,7 @@ mod tests {
             function main(x) { return adder(x); }   // closure escapes (returned)
         ";
         let js = to_js(src).unwrap();
-        assert!(js.contains("function __rf0("), "expected a residual function:\n{js}");
+        assert!(js.contains("function __rf0(") || js.contains("function __mk0("), "expected a residual function:\n{js}");
         assert!(js.contains("__mk0(v0)"), "captures should be bound by the factory:\n{js}");
         for (x, arg) in [(5, 3), (0, 10), (-2, 7)] {
             match (
@@ -1064,7 +1064,7 @@ mod tests {
             function main(x) { return makeCounter(x); }
         ";
         let js = to_js(src).unwrap();
-        assert!(js.contains("function __rf"), "counter should be a residual fn:\n{js}");
+        assert!(js.contains("function __rf") || js.contains("function __mk"), "counter should be a residual fn:\n{js}");
         // call the returned closure several times; the captured cell is shared.
         for x in [0, 5, -2] {
             match (
@@ -1172,7 +1172,7 @@ mod tests {
     fn closure_in_escaped_object() {
         let src = "function main(x) { return { get: function () { return x * 2; } }; }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("function __rf0("), "expected a residual function:\n{js}");
+        assert!(js.contains("function __rf0(") || js.contains("function __mk0("), "expected a residual function:\n{js}");
         for x in [5, 0, -3] {
             match (
                 node_eval_expr(src, &format!("main({x}).get()")),
