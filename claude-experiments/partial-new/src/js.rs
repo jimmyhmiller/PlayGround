@@ -783,16 +783,19 @@ struct PendingJoin {
 /// `Js::loop_diverges`).
 const LOOP_GROWTH_LIMIT: usize = 64;
 
-/// The elements and properties objects present in both heaps gained from
-/// `seen` to `cand`.
+/// The data built from `seen` to `cand`: the elements and properties the
+/// objects in both heaps gained, and those of the objects made since.
 fn heap_growth(seen: &Heap, cand: &Heap) -> usize {
     let mut n = 0;
     for (addr, c) in cand.iter() {
-        let Some(s) = seen.get(addr) else { continue };
-        n += match (s, c) {
-            (HeapObj::Array(a), HeapObj::Array(b)) => b.len().saturating_sub(a.len()),
-            (HeapObj::Object { props: a, .. }, HeapObj::Object { props: b, .. }) => b.len().saturating_sub(a.len()),
+        let size = |o: &HeapObj| match o {
+            HeapObj::Array(a) => a.len(),
+            HeapObj::Object { props, .. } => props.len(),
             _ => 0,
+        };
+        n += match seen.get(addr) {
+            Some(s) => size(c).saturating_sub(size(s)),
+            None => size(c),
         };
     }
     n
