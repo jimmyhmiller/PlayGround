@@ -3301,6 +3301,21 @@ impl Js {
         rfid
     }
 
+    /// The well-known symbol `v` is (`Symbol.iterator` read from the
+    /// unmodified `Symbol`), by name.
+    fn well_known_symbol<'v>(&self, v: &'v Abs) -> Option<&'v str> {
+        const WELL_KNOWN: &[&str] = &[
+            "asyncIterator", "hasInstance", "isConcatSpreadable", "iterator", "match", "matchAll", "replace", "search",
+            "species", "split", "toPrimitive", "toStringTag", "unscopables",
+        ];
+        match v {
+            Abs::Dyn(RExpr::Get(b, k)) if matches!(&**b, RExpr::Global(g) if g == "Symbol") && WELL_KNOWN.contains(&k.as_str()) && self.pristine("Symbol") => {
+                Some(k.as_str())
+            }
+            _ => None,
+        }
+    }
+
     /// Is `v` an unmodified built-in object: a standard global function or
     /// namespace, or a standard constructor's `prototype`?
     fn builtin_object(&self, v: &Abs) -> bool {
@@ -3330,6 +3345,10 @@ impl Js {
                 if builtin_prototype_typeof(g).is_some() && self.pristine(g) {
                     return false;
                 }
+            }
+            // (A well-known symbol: a data property of `Symbol`.)
+            if self.well_known_symbol(&Abs::Dyn(e.clone())).is_some() {
+                return false;
             }
         }
         may_throw(e)
@@ -5421,6 +5440,11 @@ impl Client for Js {
             }
             Instr::GetProp(k) => {
                 let o = s.top_mut().ostack.pop().unwrap();
+                // A well-known symbol's `description` (`Symbol.iterator`).
+                if k == "description" && self.well_known_symbol(&o).is_some() {
+                    let name = self.well_known_symbol(&o).unwrap();
+                    return self.push(s, Abs::Str(format!("Symbol.{name}")));
+                }
                 // `globalThis.x` for a tracked global `x`.
                 if is_global_object(&o) {
                     if let Some((v, _)) = s.globals.get(k) {
@@ -6424,6 +6448,12 @@ impl Client for Js {
                     if let [Abs::Dyn(e)] = operands.as_slice() {
                         if let Some(t) = rexpr_typeof(e) {
                             return self.push(s, Abs::Str(t.to_string()));
+                        }
+                    }
+                    // A well-known symbol.
+                    if let [v] = operands.as_slice() {
+                        if self.well_known_symbol(v).is_some() {
+                            return self.push(s, Abs::Str("symbol".into()));
                         }
                     }
                     // A built-in constructor's `prototype`.

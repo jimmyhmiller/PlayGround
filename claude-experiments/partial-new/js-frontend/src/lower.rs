@@ -1455,11 +1455,63 @@ impl Compiler {
 
     /// A property key: static (identifier, string, number) or computed.
     fn lower_prop_key(&mut self, k: &ast::PropName, ctx: &mut FnCtx) -> R<PropKey> {
+        Ok(self.lower_prop_key_named(k, ctx)?.0)
+    }
+
+    /// A property key, and for a computed one known only at runtime the slot
+    /// holding it, converted once (ToPropertyKey), for SetFunctionName. (A
+    /// computed literal key is a static key.)
+    fn lower_prop_key_named(&mut self, k: &ast::PropName, ctx: &mut FnCtx) -> R<(PropKey, Option<usize>)> {
         Ok(match k {
-            ast::PropName::Computed(c) => PropKey::Computed(self.lower_expr(&c.expr, ctx)?),
-            ast::PropName::Num(n) => PropKey::Static(JsNum(n.value).to_js_string()),
-            other => PropKey::Static(prop_name(other)?),
+            ast::PropName::Computed(c) => match self.lower_expr(&c.expr, ctx)? {
+                Expr::Str(st) => (PropKey::Static(st), None),
+                Expr::Num(n) => (PropKey::Static(n.to_js_string()), None),
+                e => {
+                    let slot = ctx.fresh_slot();
+                    let is_symbol = Expr::Bin(Bop::Eq, Box::new(Expr::Opaque("typeof".into(), vec![Expr::Var(slot)])), Box::new(Expr::Str("symbol".into())));
+                    let to_string = Expr::Call(Box::new(Expr::Global("String".into())), vec![Expr::Var(slot)]);
+                    let stmts = vec![Stmt::Let(slot, e), Stmt::If(is_symbol, vec![], vec![Stmt::Set(slot, to_string)])];
+                    (PropKey::Computed(Expr::Seq(stmts, Box::new(Expr::Var(slot)))), Some(slot))
+                }
+            },
+            ast::PropName::Num(n) => (PropKey::Static(JsNum(n.value).to_js_string()), None),
+            other => (PropKey::Static(prop_name(other)?), None),
         })
+    }
+
+    /// SetFunctionName(f, key, prefix) for the property key in slot `key`:
+    /// the function `f` with its `name` defined (`[description]` for a
+    /// symbol). The value is the function.
+    fn named_after_key(&mut self, f: Expr, key: usize, prefix: &str, ctx: &mut FnCtx) -> Expr {
+        let fs = ctx.fresh_slot();
+        let desc = || Expr::Get(Box::new(Expr::Var(key)), "description".into());
+        let is_symbol = Expr::Bin(Bop::Eq, Box::new(Expr::Opaque("typeof".into(), vec![Expr::Var(key)])), Box::new(Expr::Str("symbol".into())));
+        let symbol_name = Expr::Opaque(
+            "?:".into(),
+            vec![
+                Expr::Bin(Bop::Eq, Box::new(desc()), Box::new(Expr::Undefined)),
+                Expr::Str(prefix.into()),
+                Expr::Bin(
+                    Bop::Add,
+                    Box::new(Expr::Str(format!("{prefix}["))),
+                    Box::new(Expr::Bin(Bop::Add, Box::new(desc()), Box::new(Expr::Str("]".into())))),
+                ),
+            ],
+        );
+        let name = Expr::Opaque(
+            "?:".into(),
+            vec![is_symbol, symbol_name, Expr::Bin(Bop::Add, Box::new(Expr::Str(prefix.into())), Box::new(Expr::Var(key)))],
+        );
+        Expr::Seq(
+            vec![
+                Stmt::Let(fs, f),
+                Stmt::ExprStmt(Expr::DefineProps(
+                    Box::new(Expr::Var(fs)),
+                    vec![PropDef::Data { key: PropKey::Static("name".into()), value: name, attrs: CONFIGURABLE_ATTR }],
+                )),
+            ],
+            Box::new(Expr::Var(fs)),
+        )
     }
 
     /// Lower a class to an expression whose value is its constructor:
@@ -1723,7 +1775,7 @@ impl Compiler {
                     let home = if m.is_static { class_slot } else { proto_slot };
                     ctx.push();
                     ctx.scopes.last_mut().unwrap().insert("%home".into(), Binding { slot: home, boxed: false, mapped: None });
-                    let key = self.lower_prop_key(&m.key, ctx)?;
+                    let (key, key_slot) = self.lower_prop_key_named(&m.key, ctx)?;
                     let params: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
                     let body = m.function.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
                     let fname = method_name(&key, match m.kind {
@@ -1734,7 +1786,15 @@ impl Compiler {
                     let mkind = if m.function.is_generator { FnKind::Generator } else { FnKind::Method };
                     let (fid, caps) =
                         self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(mkind).strict(true).named(fname).asynchronous(m.function.is_async))?;
-                    let func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                    let mut func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                    if let Some(sl) = key_slot {
+                        let prefix = match m.kind {
+                            ast::MethodKind::Method => "",
+                            ast::MethodKind::Getter => "get ",
+                            ast::MethodKind::Setter => "set ",
+                        };
+                        func = self.named_after_key(func, sl, prefix, ctx);
+                    }
                     ctx.pop();
                     let def = match m.kind {
                         ast::MethodKind::Method => PropDef::Data { key, value: func, attrs: WRITABLE_ATTRS | CONFIGURABLE_ATTR },
@@ -2935,12 +2995,21 @@ impl Compiler {
                             ast::Prop::KeyValue(kv) => {
                                 let is_proto = matches!(&kv.key, ast::PropName::Ident(i) if i.sym == *"__proto__")
                                     || matches!(&kv.key, ast::PropName::Str(st) if st.value == *"__proto__");
-                                let value = self.lower_expr(&kv.value, ctx)?;
                                 if is_proto {
+                                    let value = self.lower_expr(&kv.value, ctx)?;
                                     defs.push(PropDef::Proto(value));
                                     continue;
                                 }
-                                let key = self.lower_prop_key(&kv.key, ctx)?;
+                                let (key, slot) = self.lower_prop_key_named(&kv.key, ctx)?;
+                                // (An anonymous function is named after its key.)
+                                let value = match (&key, slot) {
+                                    (PropKey::Static(k), _) => self.lower_named(&kv.value, &k.clone(), ctx)?,
+                                    (_, Some(sl)) if is_anonymous_fn(&kv.value) => {
+                                        let v = self.lower_expr(&kv.value, ctx)?;
+                                        self.named_after_key(v, sl, "", ctx)
+                                    }
+                                    _ => self.lower_expr(&kv.value, ctx)?,
+                                };
                                 match key {
                                     PropKey::Static(k) if defs.is_empty() => fields.push((k, value)),
                                     key => defs.push(PropDef::Data { key, value, attrs: DEFAULT_ATTRS }),
@@ -2956,7 +3025,7 @@ impl Compiler {
                                 }
                             }
                             ast::Prop::Method(m) => {
-                                let key = self.lower_prop_key(&m.key, ctx)?;
+                                let (key, slot) = self.lower_prop_key_named(&m.key, ctx)?;
                                 let params: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
                                 let body = m.function.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
                                 let mkind = if m.function.is_generator { FnKind::Generator } else { FnKind::Method };
@@ -2965,22 +3034,31 @@ impl Compiler {
                                     .asynchronous(m.function.is_async)
                                     .source(FnNode::Method(m.clone()));
                                 let (fid, caps) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, opts)?;
-                                let value = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                                let mut value = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                                if let Some(sl) = slot {
+                                    value = self.named_after_key(value, sl, "", ctx);
+                                }
                                 defs.push(PropDef::Data { key, value, attrs: DEFAULT_ATTRS });
                             }
                             ast::Prop::Getter(g) => {
-                                let key = self.lower_prop_key(&g.key, ctx)?;
+                                let (key, slot) = self.lower_prop_key_named(&g.key, ctx)?;
                                 let body = g.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
                                 let (fid, caps) = self.lift_arrow(&[], ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Method).named(method_name(&key, "get ")))?;
-                                let func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                                let mut func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                                if let Some(sl) = slot {
+                                    func = self.named_after_key(func, sl, "get ", ctx);
+                                }
                                 defs.push(PropDef::Accessor { key, getter: true, func, attrs: ATTR_ENUMERABLE | ATTR_CONFIGURABLE });
                             }
                             ast::Prop::Setter(st) => {
-                                let key = self.lower_prop_key(&st.key, ctx)?;
+                                let (key, slot) = self.lower_prop_key_named(&st.key, ctx)?;
                                 let body = st.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
                                 let params = vec![(*st.param).clone()];
                                 let (fid, caps) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Method).named(method_name(&key, "set ")))?;
-                                let func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                                let mut func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                                if let Some(sl) = slot {
+                                    func = self.named_after_key(func, sl, "set ", ctx);
+                                }
                                 defs.push(PropDef::Accessor { key, getter: false, func, attrs: ATTR_ENUMERABLE | ATTR_CONFIGURABLE });
                             }
                             ast::Prop::Assign(_) => return Err("invalid object literal property `a = b`".into()),
@@ -3221,11 +3299,20 @@ impl Compiler {
 
     fn lower_call(&mut self, c: &ast::CallExpr, ctx: &mut FnCtx) -> R<Expr> {
         // A direct `eval(...)` runs its code in this function's scope, which
-        // specialization renames and removes.
+        // specialization renames and removes: only code that cannot tell
+        // (see `eval_code_is_scope_free`) runs, as an indirect eval.
         if let ast::Callee::Expr(e) = &c.callee {
             if let ast::Expr::Ident(id) = &**e {
                 if &*id.sym == "eval" && ctx.resolve_binding("eval").is_none() && !self.name_to_fid.contains_key("eval") {
-                    return Err("direct `eval(...)` (code run in the caller's scope) is not supported; an indirect `(0, eval)(...)` is".into());
+                    let code = c.args.first().filter(|a| a.spread.is_none()).and_then(|a| match unparen(&a.expr) {
+                        ast::Expr::Lit(ast::Lit::Str(st)) => Some(st.value.to_string_lossy().into_owned()),
+                        ast::Expr::Tpl(t) if t.exprs.is_empty() => t.quasis.first().and_then(|q| q.cooked.as_ref()).map(|c| c.to_string_lossy().into_owned()),
+                        _ => None,
+                    });
+                    let scope_free = !ctx.strict && code.as_deref().is_some_and(|code| self.eval_code_is_scope_free(code, ctx));
+                    if !scope_free {
+                        return Err("direct `eval(...)` of code that may use the caller's scope is not supported; an indirect `(0, eval)(...)` is".into());
+                    }
                 }
             }
         }
@@ -3356,10 +3443,19 @@ impl Compiler {
             }
             FieldKey::Computed(cell) => {
                 let key = ctx.resolve_binding(cell).ok_or("internal: computed field key not captured")?.read();
-                vec![Stmt::ExprStmt(Expr::DefineProps(
-                    Box::new(target),
-                    vec![PropDef::Data { key: PropKey::Computed(key), value, attrs: DEFAULT_ATTRS }],
-                ))]
+                // (An anonymous function is named after the key.)
+                let ks = ctx.fresh_slot();
+                let value = match f.value {
+                    Some(v) if is_anonymous_fn(v) => self.named_after_key(value, ks, "", ctx),
+                    _ => value,
+                };
+                vec![
+                    Stmt::Let(ks, key),
+                    Stmt::ExprStmt(Expr::DefineProps(
+                        Box::new(target),
+                        vec![PropDef::Data { key: PropKey::Computed(Expr::Var(ks)), value, attrs: DEFAULT_ATTRS }],
+                    )),
+                ]
             }
             // PrivateFieldAdd.
             FieldKey::Private(n) => {
@@ -3377,6 +3473,49 @@ impl Compiler {
                 ]
             }
         })
+    }
+
+    /// Does this direct-eval code (sloppy caller) behave the same evaluated
+    /// globally: it names no local binding or program function, declares no
+    /// `var` or function at its top level (which would land in the caller's
+    /// scope), and uses no `this`, `arguments`, `super` or `new.target`?
+    fn eval_code_is_scope_free(&self, code: &str, ctx: &FnCtx) -> bool {
+        use swc_ecma_visit::{Visit, VisitWith};
+        let Ok(module) = crate::parse(code) else { return false };
+        let mut stmts = Vec::new();
+        for item in module.body {
+            match item {
+                ast::ModuleItem::Stmt(s) => stmts.push(s),
+                ast::ModuleItem::ModuleDecl(_) => return false,
+            }
+        }
+        let info = scope::analyze(&[], scope::Body::Stmts(&stmts), false);
+        if !info.vars.is_empty() || stmts.iter().any(|s| matches!(s, ast::Stmt::Decl(ast::Decl::Fn(_)))) {
+            return false;
+        }
+        if info.uses_arguments
+            || info.free.iter().any(|n| ctx.resolve_binding(n).is_some() || ctx.outer_names.contains(n) || self.name_to_fid.contains_key(n))
+        {
+            return false;
+        }
+        struct Uses(bool);
+        impl Visit for Uses {
+            fn visit_function(&mut self, _: &ast::Function) {}
+            fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+                self.0 = true;
+            }
+            fn visit_super(&mut self, _: &ast::Super) {
+                self.0 = true;
+            }
+            fn visit_meta_prop_expr(&mut self, _: &ast::MetaPropExpr) {
+                self.0 = true;
+            }
+        }
+        let mut u = Uses(false);
+        for st in &stmts {
+            st.visit_with(&mut u);
+        }
+        !u.0
     }
 
     /// `place++` / `--place` ...: the place's base and key evaluated once, its
@@ -3740,6 +3879,17 @@ enum FieldKey<'a> {
 enum StaticElem<'a> {
     Field(FieldInit<'a>),
     Block(&'a [ast::Stmt]),
+}
+
+/// An anonymous function definition (NamedEvaluation gives it a name):
+/// a function or class expression without its own name, or an arrow.
+fn is_anonymous_fn(e: &ast::Expr) -> bool {
+    match unparen(e) {
+        ast::Expr::Fn(f) => f.ident.is_none(),
+        ast::Expr::Class(c) => c.ident.is_none(),
+        ast::Expr::Arrow(_) => true,
+        _ => false,
+    }
 }
 
 /// The runtime helper getting an async iterator (`runtime.js`).
