@@ -542,7 +542,7 @@ fn program_reads_var(prog: &Program<Op, Cond>, v: usize) -> bool {
 
 fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
@@ -1041,7 +1041,7 @@ fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, g
 fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut HashSet<String>) {
     match e {
         RExpr::Var(v) => *counts.entry(*v).or_insert(0) += 1,
-        RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::Hole => {}
+        RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::Hole | RExpr::Verbatim(_) => {}
         RExpr::NewFn { rfid } => INLINE.with(|m| {
             if let Some((_, gs)) = m.borrow().get(rfid) {
                 globals.extend(gs.iter().cloned());
@@ -1366,6 +1366,7 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::Delete(x) => format!("(delete {})", js(x, P_UNARY)),
         RExpr::ArrayLit(xs) => array_literal(xs),
         RExpr::Hole => unreachable!("a hole is only an element of an array literal"),
+        RExpr::Verbatim(t) => wrap(P_ASSIGN, t.clone()),
         RExpr::ObjectLit(fs) => {
             let parts: Vec<String> = fs.iter().map(|(k, x)| format!("{}: {}", literal_key(k), js_assign(x))).collect();
             format!("{{{}}}", parts.join(", "))

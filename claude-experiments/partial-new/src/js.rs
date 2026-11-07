@@ -92,6 +92,10 @@ pub enum Expr {
     /// A BigInt literal (its decimal digits): a runtime value here, as no
     /// BigInt arithmetic is modeled.
     BigInt(String),
+    /// A function the specializer runs as is (its source text, an
+    /// expression): each evaluation a new function object, called at
+    /// runtime (a function with a direct `eval` of code it cannot see).
+    Verbatim(String),
     Bool(bool),
     Undefined,
     Null,
@@ -356,6 +360,7 @@ enum Instr {
     PushStr(String),
     /// Push the BigInt literal with these decimal digits (a runtime value).
     PushBigInt(String),
+    PushVerbatim(String),
     PushBool(bool),
     PushUndef,
     PushNull,
@@ -519,6 +524,8 @@ pub enum RExpr {
     /// An elision in an array literal (`[1, , 3]`): only an element of
     /// `ArrayLit` / `Op::NewArray`.
     Hole,
+    /// A function expression's source text, run as is (see `Expr::Verbatim`).
+    Verbatim(String),
     /// A fresh function object of a capture-free residual function (its
     /// factory of no captures, called): each evaluation a new object.
     NewFn { rfid: usize },
@@ -1318,7 +1325,7 @@ fn analyze_loop_mutations(
         }
         match &code[pc] {
             Instr::Load(s) => stack.push(Some(*s)),
-            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushBool(_) | Instr::PushUndef
+            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushVerbatim(_) | Instr::PushBool(_) | Instr::PushUndef
             | Instr::PushNull | Instr::PushThis | Instr::PushGlobal(_) | Instr::PushFunc(_) => {
                 stack.push(None)
             }
@@ -1471,7 +1478,7 @@ fn analyze_dispatch_drivers(
         }
         match &code[pc] {
             Instr::Load(s) => stack.push(Ent { slot: Some(*s), ff: BTreeSet::new() }),
-            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushBool(_) | Instr::PushUndef
+            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushVerbatim(_) | Instr::PushBool(_) | Instr::PushUndef
             | Instr::PushNull | Instr::PushThis | Instr::PushGlobal(_) | Instr::PushFunc(_) => {
                 stack.push(Ent::default())
             }
@@ -2061,6 +2068,7 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
         Expr::Num(n) => code.push(Instr::PushNum(*n)),
         Expr::Str(s) => code.push(Instr::PushStr(s.clone())),
         Expr::BigInt(d) => code.push(Instr::PushBigInt(d.clone())),
+        Expr::Verbatim(t) => code.push(Instr::PushVerbatim(t.clone())),
         Expr::Bool(b) => code.push(Instr::PushBool(*b)),
         Expr::Undefined => code.push(Instr::PushUndef),
         Expr::Null => code.push(Instr::PushNull),
@@ -3308,6 +3316,7 @@ impl Js {
         crate::inline::strip_bound_methods(main);
         crate::inline::drop_number_coercions(main, &keep);
         crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
+        crate::inline::hoist_common_prefix(main);
         crate::inline::inline_temps(main, &keep);
         crate::coalesce::coalesce_vars(main, &keep);
         for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
@@ -3319,6 +3328,7 @@ impl Js {
             crate::inline::strip_bound_methods(&mut rf.body);
             crate::inline::drop_number_coercions(&mut rf.body, &keep);
             crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
+            crate::inline::hoist_common_prefix(&mut rf.body);
             crate::inline::inline_temps(&mut rf.body, &keep);
             crate::coalesce::coalesce_vars(&mut rf.body, &keep);
         }
@@ -4582,7 +4592,7 @@ fn bigint_mix(op: Bop, a: &RExpr, b: &RExpr) -> bool {
 /// regular expression, `Object.create`)?
 pub fn makes_object(e: &RExpr) -> bool {
     match e {
-        RExpr::New(..) | RExpr::ObjectLit(_) | RExpr::ArrayLit(_) | RExpr::FnRef { .. } | RExpr::NewFn { .. } | RExpr::RegexLit(..) => true,
+        RExpr::New(..) | RExpr::ObjectLit(_) | RExpr::ArrayLit(_) | RExpr::FnRef { .. } | RExpr::NewFn { .. } | RExpr::RegexLit(..) | RExpr::Verbatim(_) => true,
         RExpr::Call(c, _) => matches!(&**c, RExpr::Get(o, m) if m == "create" && matches!(&**o, RExpr::Global(g) if g == "Object")),
         _ => false,
     }
@@ -5399,6 +5409,12 @@ impl Client for Js {
             Instr::PushNum(n) => self.push(s, Abs::Num(*n)),
             Instr::PushStr(st) => self.push(s, Abs::Str(st.clone())),
             Instr::PushBigInt(d) => self.push(s, Abs::Dyn(RExpr::BigInt(d.clone()))),
+            // A function run as is: made here, at runtime.
+            Instr::PushVerbatim(t) => {
+                let dst = self.aux_var(47, pc, 0);
+                self.emit_temp(s, dst, RExpr::Verbatim(t.clone()), pc, out);
+                self.push(s, Abs::Dyn(RExpr::Var(dst)))
+            }
             Instr::PushBool(b) => self.push(s, Abs::Bool(*b)),
             Instr::PushUndef => self.push(s, Abs::Undef),
             Instr::PushNull => self.push(s, Abs::Null),
@@ -13174,6 +13190,9 @@ impl Js {
                 Instr::PushBigInt(_) => panic!(
                     "the Rust reference interpreter does not model BigInt; validate with the Node oracle"
                 ),
+                Instr::PushVerbatim(_) => panic!(
+                    "the Rust reference interpreter cannot run a function kept as source; validate with the Node oracle"
+                ),
                 Instr::PushBool(b) => ostack.push(JsVal::Bool(*b)),
                 Instr::PushUndef => ostack.push(JsVal::Undef),
                 Instr::PushNull => ostack.push(JsVal::Null),
@@ -13832,7 +13851,7 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -
             heap.push(CHeap::Object(vs));
             JsVal::Ref(heap.len() - 1)
         }
-        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {
+        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
                  read / call / new / residual function / bound method; validate with the Node oracle"
@@ -13945,6 +13964,7 @@ fn fmt_rexpr(e: &RExpr) -> String {
         RExpr::RegexLit(p, f) => format!("/{}/{f}", regex_literal_source(p)),
         RExpr::BigInt(d) => format!("{d}n"),
         RExpr::Hole => String::new(),
+        RExpr::Verbatim(t) => format!("({t})"),
         RExpr::NewFn { rfid } => format!("__mk{rfid}()"),
         RExpr::Await(e) => format!("(await {})", fmt_rexpr(e)),
         RExpr::Delete(e) => format!("(delete {})", fmt_rexpr(e)),

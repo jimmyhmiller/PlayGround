@@ -79,7 +79,7 @@ fn visit(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
 /// The direct subexpressions of `e`, in evaluation order.
 fn children(e: &RExpr) -> Vec<&RExpr> {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {
             vec![]
         }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![a, b],
@@ -237,7 +237,7 @@ fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
         return;
     }
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             substitute(a, t, value);
             substitute(b, t, value);
@@ -467,7 +467,7 @@ fn rewrite(e: &mut RExpr, num: &HashSet<usize>) {
 
 fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(_) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
@@ -567,6 +567,77 @@ fn has_effect(e: &RExpr, pure_call: &dyn Fn(&RExpr) -> bool) -> bool {
         RExpr::ArrayLit(xs) | RExpr::FnRef { caps: xs, .. } => xs.iter().any(|x| has_effect(x, pure_call)),
         RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| has_effect(x, pure_call)),
         other => crate::js::may_throw(other),
+    }
+}
+
+/// Hoist an operation both arms of a branch begin with (each arm entered
+/// only from the branch) to just before the branch: a definition whose
+/// value reads only variables and builds values (a function, a literal),
+/// which the condition does not read. It then runs once on every path, as
+/// it did, and is written once.
+pub fn hoist_common_prefix(prog: &mut Program<Op, Cond>) {
+    use crate::coalesce::{rexpr_vars, succs};
+    fn state_free(e: &RExpr) -> bool {
+        match e {
+            RExpr::Var(_) | RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::BigInt(_) | RExpr::This => true,
+            RExpr::NewFn { .. } | RExpr::Verbatim(_) | RExpr::Hole | RExpr::RegexLit(..) => true,
+            RExpr::FnRef { caps, .. } => caps.iter().all(state_free),
+            RExpr::ArrayLit(xs) => xs.iter().all(state_free),
+            RExpr::ObjectLit(fs) => fs.iter().all(|(_, x)| state_free(x)),
+            _ => false,
+        }
+    }
+    fn same_def(a: &Op, b: &Op) -> Option<usize> {
+        match (a, b) {
+            (Op::Assign { var: v1, expr: e1 }, Op::Assign { var: v2, expr: e2 }) | (Op::Eval { dst: v1, expr: e1 }, Op::Eval { dst: v2, expr: e2 })
+                if v1 == v2 && e1 == e2 && state_free(e1) =>
+            {
+                Some(*v1)
+            }
+            (Op::NewObject { dst: v1, fields: f1 }, Op::NewObject { dst: v2, fields: f2 }) if v1 == v2 && f1 == f2 && f1.iter().all(|(_, x)| state_free(x)) => {
+                Some(*v1)
+            }
+            (Op::NewArray { dst: v1, elems: e1 }, Op::NewArray { dst: v2, elems: e2 }) if v1 == v2 && e1 == e2 && e1.iter().all(state_free) => Some(*v1),
+            _ => None,
+        }
+    }
+    loop {
+        let mut preds = vec![0usize; prog.blocks.len()];
+        for b in &prog.blocks {
+            for s in succs(&b.term) {
+                preds[s] += 1;
+            }
+        }
+        preds[prog.entry.0] += 1;
+        let mut changed = false;
+        for bi in 0..prog.blocks.len() {
+            let (t, f, cond_vars) = match &prog.blocks[bi].term {
+                Terminator::Cond { cond: Cond::Falsy(e), t, f } if t != f => {
+                    let mut vs = Vec::new();
+                    rexpr_vars(e, &mut vs);
+                    (t.0, f.0, vs)
+                }
+                _ => continue,
+            };
+            if preds[t] != 1 || preds[f] != 1 || t == bi || f == bi {
+                continue;
+            }
+            let def = match (prog.blocks[t].ops.first(), prog.blocks[f].ops.first()) {
+                (Some(a), Some(b)) => same_def(a, b),
+                _ => None,
+            };
+            let Some(def) = def else { continue };
+            if cond_vars.contains(&def) {
+                continue;
+            }
+            let op = prog.blocks[t].ops.remove(0);
+            prog.blocks[f].ops.remove(0);
+            prog.blocks[bi].ops.push(op);
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
     }
 }
 

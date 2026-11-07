@@ -87,8 +87,33 @@ fn needs_directive(src: &FnSource) -> bool {
     })
 }
 
+/// A name the residual itself defines (`__rf<n>`, `__mk<n>`, its `__pe_`
+/// helpers, a factory's `__this`, a wrapper's `__f`): a global of the same
+/// name would be shadowed.
+fn residual_name(g: &str) -> bool {
+    let numbered = |p: &str| g.strip_prefix(p).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+    numbered("__rf") || numbered("__mk") || g.starts_with("__pe_") || g == "__this" || g == "__f"
+}
+
 /// The factory's parameters and the expression it returns.
 fn closure_expr(js_name: &str, src: &FnSource) -> Option<(Vec<String>, String)> {
+    closure_expr_with(js_name, src, false)
+}
+
+/// The source of a function the specializer runs as is (it has a direct
+/// `eval` of code it cannot see): capture-free, so the `eval` sees the same
+/// scope it does in the original (its own, then the globals). `None` if it
+/// cannot be emitted exactly.
+pub fn verbatim(js_name: &str, src: &FnSource) -> Option<String> {
+    if !src.captures.is_empty() {
+        return None;
+    }
+    let (_, expr) = closure_expr_with(js_name, src, true)?;
+    Some(if needs_directive(src) { format!("(function () {{\n  \"use strict\";\n  return {expr};\n}})()") } else { expr })
+}
+
+/// `closure_expr`; `allow_eval`: a direct `eval` is kept (no captures).
+fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<(Vec<String>, String)> {
     // Captures: identifiers, or the lexical `this` of an arrow.
     let mut params = Vec::new();
     let mut boxed: BTreeSet<String> = BTreeSet::new();
@@ -110,12 +135,12 @@ fn closure_expr(js_name: &str, src: &FnSource) -> Option<(Vec<String>, String)> 
     // (A global the residual itself defines would be shadowed by the
     // residual's. `main` is the residual's entry, which a specialized body
     // naming the global `main` reaches just the same.)
-    if src.globals.iter().any(|g| g.starts_with("__") || g == "eval") {
+    if src.globals.iter().any(|g| residual_name(g) || (g == "eval" && !allow_eval)) {
         return None;
     }
     let mut node = src.node.clone();
     // Refuse what the rewrite cannot express.
-    let mut check = Check { boxed: &boxed, refuse: false };
+    let mut check = Check { boxed: &boxed, refuse: false, allow_eval };
     match &node {
         FnNode::Function { func, own_name } => {
             if own_name.as_ref().is_some_and(|n| boxed.contains(&n.sym.to_string())) {
@@ -190,6 +215,7 @@ fn closure_expr(js_name: &str, src: &FnSource) -> Option<(Vec<String>, String)> 
 struct Check<'a> {
     boxed: &'a BTreeSet<String>,
     refuse: bool,
+    allow_eval: bool,
 }
 
 impl Visit for Check<'_> {
@@ -239,7 +265,7 @@ impl Visit for Check<'_> {
     // A direct `eval` sees (and could rebind) the local scope.
     fn visit_call_expr(&mut self, c: &ast::CallExpr) {
         if let ast::Callee::Expr(e) = &c.callee {
-            if matches!(&**e, ast::Expr::Ident(i) if i.sym == *"eval") {
+            if matches!(&**e, ast::Expr::Ident(i) if i.sym == *"eval") && !self.allow_eval {
                 self.refuse = true;
             }
         }

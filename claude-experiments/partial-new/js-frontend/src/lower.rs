@@ -550,21 +550,20 @@ impl Compiler {
             match item {
                 ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) => {
                     let name = f.ident.sym.to_string();
-                    if self.name_to_fid.contains_key(&name) {
-                        return Err(format!("duplicate function `{name}`"));
-                    }
                     if name == entry {
                         explicit_main = true;
                     }
-                    let fid = self.decls.len();
-                    self.name_to_fid.insert(name.clone(), fid);
                     let strict = script_strict || f.function.body.as_ref().is_some_and(|b| has_use_strict(&b.stmts));
-                    self.decls.push(DeclFn {
-                        name,
-                        strict,
-                        function: Some((*f.function).clone()),
-                        module_body: None,
-                    });
+                    let decl = DeclFn { name: name.clone(), strict, function: Some((*f.function).clone()), module_body: None };
+                    // (A script's later declaration of a name replaces an
+                    // earlier one.)
+                    match self.name_to_fid.get(&name) {
+                        Some(&fid) => self.decls[fid] = decl,
+                        None => {
+                            self.name_to_fid.insert(name, self.decls.len());
+                            self.decls.push(decl);
+                        }
+                    }
                 }
                 ast::ModuleItem::Stmt(ast::Stmt::Empty(_)) => {}
                 ast::ModuleItem::Stmt(s) => module_body.push(s.clone()),
@@ -2000,8 +1999,45 @@ impl Compiler {
     }
 
     /// The closure a `function` declaration creates.
+    /// A function holding a direct `eval` of code not known here runs as
+    /// is (`Expr::Verbatim`): the specializer cannot see what the code does
+    /// with the function's scope. Its source is emitted unchanged, so it
+    /// must refer to nothing of the enclosing functions (only its own scope
+    /// and globals); `Ok(None)` for a function without such an `eval`.
+    fn verbatim_fn(&self, func: &ast::Function, own_name: Option<ast::Ident>, js_name: &str, ctx: &FnCtx) -> R<Option<Expr>> {
+        if !has_dynamic_direct_eval(func) {
+            return Ok(None);
+        }
+        let params: Vec<ast::Pat> = func.params.iter().map(|p| p.pat.clone()).collect();
+        let param_refs: Vec<&ast::Pat> = params.iter().collect();
+        let body = func.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
+        let info = scope::analyze(&param_refs, scope::Body::Stmts(&body), false);
+        let own = own_name.as_ref().map(|i| i.sym.to_string());
+        let mut globals = BTreeSet::new();
+        for n in &info.free {
+            if Some(n) == own.as_ref() || n == "arguments" {
+                continue;
+            }
+            if ctx.resolve_binding(n).is_some() || ctx.outer_names.contains(n) || self.name_to_fid.contains_key(n) {
+                return Err(format!(
+                    "a function with a direct `eval(...)` of code not known here that refers to `{n}` of an enclosing function is not supported"
+                ));
+            }
+            globals.insert(n.clone());
+        }
+        let strict = ctx.strict || has_use_strict(&body);
+        let src = FnSource { node: FnNode::Function { func: func.clone(), own_name }, captures: vec![], globals, strict };
+        match crate::source_mode::verbatim(js_name, &src) {
+            Some(text) => Ok(Some(Expr::Verbatim(text))),
+            None => Err("a function with a direct `eval(...)` of code not known here cannot be emitted as is (it uses `super` or a name the residual reserves)".into()),
+        }
+    }
+
     fn fn_decl_closure(&mut self, f: &ast::FnDecl, ctx: &mut FnCtx) -> R<Expr> {
         let name = f.ident.sym.to_string();
+        if let Some(v) = self.verbatim_fn(&f.function, None, &name, ctx)? {
+            return Ok(v);
+        }
         let params: Vec<ast::Pat> = f.function.params.iter().map(|p| p.pat.clone()).collect();
         let body = match &f.function.body {
             Some(b) => b.stmts.clone(),
@@ -3184,6 +3220,11 @@ impl Compiler {
                 Ok(Expr::Closure(fid, caps))
             }
             ast::Expr::Fn(f) => {
+                let js_name = f.ident.as_ref().map(|i| i.sym.to_string()).or_else(|| ctx.name_hint.clone()).unwrap_or_default();
+                if let Some(v) = self.verbatim_fn(&f.function, f.ident.clone(), &js_name, ctx)? {
+                    ctx.name_hint = None;
+                    return Ok(v);
+                }
                 let params: Vec<ast::Pat> =
                     f.function.params.iter().map(|p| p.pat.clone()).collect();
                 let body_stmts = match &f.function.body {
@@ -4794,4 +4835,33 @@ impl swc_ecma_visit::Visit for MentionsIdent {
             self.found = true;
         }
     }
+}
+
+/// Does `func` (or a function inside it) call `eval(...)` directly with code
+/// that is not a literal?
+fn has_dynamic_direct_eval(func: &ast::Function) -> bool {
+    struct Find(bool);
+    impl swc_ecma_visit::Visit for Find {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let ast::Callee::Expr(e) = &c.callee {
+                if matches!(&**e, ast::Expr::Ident(i) if &*i.sym == "eval") {
+                    let literal = c.args.first().is_some_and(|a| {
+                        a.spread.is_none()
+                            && match unparen(&a.expr) {
+                                ast::Expr::Lit(ast::Lit::Str(_)) => true,
+                                ast::Expr::Tpl(t) => t.exprs.is_empty(),
+                                _ => false,
+                            }
+                    });
+                    if !literal {
+                        self.0 = true;
+                    }
+                }
+            }
+            swc_ecma_visit::VisitWith::visit_children_with(c, self);
+        }
+    }
+    let mut f = Find(false);
+    swc_ecma_visit::VisitWith::visit_with(func, &mut f);
+    f.0
 }
