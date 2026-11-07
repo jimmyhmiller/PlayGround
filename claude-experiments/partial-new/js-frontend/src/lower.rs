@@ -231,6 +231,7 @@ impl Compiler {
                 slot_names: vec![],
                 arguments_slot,
                 kind: FnKind::Normal,
+                strict: false,
                 body,
             });
         }
@@ -447,6 +448,7 @@ impl Compiler {
             slot_names: vec![],
             arguments_slot: ctx.arguments_slot,
             kind,
+            strict: false,
             body: stmts,
         });
         Ok((fid, captures))

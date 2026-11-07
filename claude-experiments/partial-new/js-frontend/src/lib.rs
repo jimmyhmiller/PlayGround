@@ -2223,7 +2223,8 @@ mod tests {
         let src = "
             function make() {
                 var cap = 7;
-                return function () { return cap + arguments.length; };
+                // (the `try` keeps it a residual function)
+                return function () { try { return cap + arguments.length; } catch (e) { return -1; } };
             }
             function main(input) {
                 var f = make();
@@ -2307,10 +2308,14 @@ mod tests {
     /// `this`). Found by the fuzzer (seeds 661/1374/1763/2737/5563).
     #[test]
     fn frozen_method_callee_keeps_receiver() {
-        let src = "function f(p) { return p + 1; }
-                   function main(input) { return f.call(null, input.toString()); }";
+        // (A modeled `f.call(...)` now inlines `f`; a runtime callee keeps
+        // the uncurried call.)
+        let src = "function main(input) { return Math.max.call(null, input.toString(), 1); }";
         let js = to_js(src).unwrap();
         assert!(js.contains(".call("), "expected an uncurried method call:\n{js}");
+        assert_node_equiv(src, &[5, 0, -3]);
+        let src = "function f(p) { return p + 1; }
+                   function main(input) { return f.call(null, input.toString()); }";
         assert_node_equiv(src, &[5, 0, -3]); // "51", "01", "-31"
     }
 
