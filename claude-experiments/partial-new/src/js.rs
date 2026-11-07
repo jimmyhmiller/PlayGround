@@ -5497,6 +5497,16 @@ impl Client for Js {
                         return self.push(s, Abs::Bool(*op == Bop::Ne));
                     }
                 }
+                // Converting an object whose `valueOf`/`toString` is the
+                // program's own runs that code: the operator is a runtime call,
+                // in program order (strict equality converts nothing).
+                if !matches!(op, Bop::Eq | Bop::Ne) && (self.user_conversion(s, &a) || self.user_conversion(s, &b)) {
+                    let mut escaped = std::collections::HashSet::new();
+                    let ar = self.operand_rexpr(s, &a, &mut escaped, out);
+                    let br = self.operand_rexpr(s, &b, &mut escaped, out);
+                    let r = self.runtime_eval(s, RExpr::Bin(*op, Box::new(ar), Box::new(br)), pc, out);
+                    return self.push(s, r);
+                }
                 // Otherwise a heap object reaching a primitive context escapes to
                 // a residual reference and the operator residualizes.
                 let a = self.escape_if_ref(s, a, out);
@@ -6642,6 +6652,23 @@ impl Client for Js {
                 // residualizes and unrolls forever.
                 if let Some(folded) = fold_opaque(op, &operands) {
                     return self.push(s, folded);
+                }
+                // An operator converting an object whose `valueOf`/`toString`
+                // is the program's own runs that code (`in` converts only its
+                // key): a runtime call, in program order.
+                let converted: &[Abs] = match op.as_str() {
+                    "typeof" | "!" | "&&" | "||" | "??" | "?:" | "void" | "instanceof" => &[],
+                    "in" => &operands[..1],
+                    _ => &operands,
+                };
+                if converted.iter().any(|v| self.user_conversion(s, v)) {
+                    let mut escaped = std::collections::HashSet::new();
+                    let mut args = Vec::with_capacity(operands.len());
+                    for a in operands {
+                        args.push(self.operand_rexpr(s, &a, &mut escaped, out));
+                    }
+                    let r = self.runtime_eval(s, RExpr::Opaque(op.clone(), args), pc, out);
+                    return self.push(s, r);
                 }
                 // Otherwise the operation is unmodeled, so the result is dynamic.
                 // A heap object operand escapes (it could be mutated by the op).
@@ -10687,6 +10714,44 @@ impl Js {
         ops
     }
 
+    /// Does converting `v` to a primitive run the program's own code (an
+    /// object whose `valueOf` or `toString`, own or inherited from a modeled
+    /// prototype, is a modeled function; an array with such an element), or
+    /// may it (a runtime value certainly an object: an escaped one)?
+    fn user_conversion(&self, s: &State, v: &Abs) -> bool {
+        fn rec(s: &State, addr: usize, seen: &mut std::collections::HashSet<usize>) -> bool {
+            if !seen.insert(addr) {
+                return false;
+            }
+            match &s.heap[&addr] {
+                HeapObj::Array(elems) => elems.iter().any(|e| matches!(e, Abs::Ref(a) if rec(s, *a, seen))),
+                HeapObj::Object { .. } | HeapObj::Closure { .. } => ["valueOf", "toString"]
+                    .iter()
+                    .any(|k| matches!(lookup_prop(&s.heap, addr, k), Found::Data(_) | Found::Accessor { .. })),
+                _ => false,
+            }
+        }
+        match v {
+            Abs::Ref(addr) => rec(s, *addr, &mut std::collections::HashSet::new()),
+            Abs::Dyn(e) => self.known_object(e),
+            _ => false,
+        }
+    }
+
+    /// Evaluate `expr`, which runs runtime code (a conversion calling the
+    /// program's own method), in program order as a runtime call does; its
+    /// value is a fresh temp.
+    fn runtime_eval(&self, s: &mut State, expr: RExpr, pc: usize, out: &mut Vec<Op>) -> Abs {
+        self.sync_globals(s, true, out);
+        self.forbid_residual_in_try(s, "a conversion running the program's code");
+        self.freeze_before_opaque_call(s, pc, out);
+        let fids = self.runtime_reachable_fns(false);
+        self.forget_fns(s, &fids, out);
+        let dst = Js::opaque_call_var(pc);
+        self.emit_temp(s, dst, expr, pc, out);
+        Abs::Dyn(RExpr::Var(dst))
+    }
+
     /// Emit a call of a runtime callee in program order (freezing what it may
     /// change first); its value is a fresh temp.
     fn runtime_call(&self, s: &mut State, callee: RExpr, args: Vec<RExpr>, pc: usize, out: &mut Vec<Op>) -> Abs {
@@ -12568,6 +12633,10 @@ impl Js {
         self.residual_try_stack.borrow_mut().push(catch_pc);
 
         self.materialize_all(s, out);
+        // The body writes globals in place (and may throw after some), and
+        // the catch and the code after the `try` cannot know which: tracked
+        // globals are written out and forgotten first.
+        self.sync_globals(s, true, out);
         // Body/catch run with eager top-frame stores so their effects residualize
         // in source order (sound under may-throw ops).
         let prev_eager = self.eager_stores.replace(true);
@@ -12600,6 +12669,8 @@ impl Js {
     /// (to `body_end`) and the finally (to `end`) are nested programs.
     fn residualize_try_finally(&self, s: &mut State, body_end: usize, end: usize, out: &mut Vec<Op>) -> Step<Js> {
         self.materialize_all(s, out);
+        // (Tracked globals, as for `residualize_try`.)
+        self.sync_globals(s, true, out);
         let prev_eager = self.eager_stores.replace(true);
         let body_pc = s.top().pc + 1;
         let body_state = self.sole_frame_state(s, body_pc);

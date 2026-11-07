@@ -150,10 +150,13 @@ function abstractSources(reduced, runtime) {
 
 // `__pe_abstract(type, src)` in `ctx`: an abstract value is its source
 // evaluated (in the global scope, when first asked for), one value per
-// source.
+// source. With a template in place of the type (`__abstract({}, "obj")`, an
+// abstract object shaped like it) whose source names nothing yet (the binding
+// being defined), the value is the template itself, as the test's fallback is.
 function abstractValues(ctx, onNew) {
   const values = new Map();
   return (type, src) => {
+    if (typeof type !== 'string' && evalSource(src, ctx) === undefined) return type;
     if (!values.has(src)) {
       if (onNew) onNew(src);
       values.set(src, evalSource(src, ctx));
