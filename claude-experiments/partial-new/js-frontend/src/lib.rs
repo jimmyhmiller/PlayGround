@@ -686,8 +686,11 @@ mod tests {
         // no main and no top-level code
         assert!(compile("function f(){}").err().unwrap().contains("main"));
         // still unsupported statements / control flow:
-        assert!(err("function main(x){ for (const y of [x]) { return y; } }").contains("for.."));
-        assert!(err("function main(x){ do { x = x + 1; } while (x < 3); return x; }").contains("do"));
+        assert_node_equiv("function main(x){ a: for (;;) { for (;;) { break a; } } return x; }", &[0, 5]);
+        assert!(err("function* g(){ yield 1; } function main(x){ return g(); }").contains("Yield"));
+        // (`for..of` and `do..while` are supported now.)
+        assert_node_equiv("function main(x){ for (const y of [x, 2]) { return y; } }", &[0, 5]);
+        assert_node_equiv("function main(x){ do { x = x + 1; } while (x < 3); return x; }", &[0, 5]);
     }
 
     /// Closures that capture outer variables now work (capture by value): a

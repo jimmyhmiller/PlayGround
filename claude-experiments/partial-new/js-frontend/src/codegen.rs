@@ -67,6 +67,12 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize) -
         }
     }
     let _ = write!(s, "{}", render_function("main", &[input_var], main_prog));
+    // Runtime helpers the residual uses.
+    if s.contains("__pe_forInKeys(") {
+        s = format!(
+            "function __pe_forInKeys(o) {{\n  const keys = [];\n  for (const k in o) keys.push(k);\n  return keys;\n}}\n\n{s}"
+        );
+    }
     s
 }
 

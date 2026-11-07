@@ -140,6 +140,13 @@ struct FnCtx {
     /// The binding name an anonymous function or class being lowered right
     /// now is assigned to (`var f = function () {}` names it "f").
     name_hint: Option<String>,
+    /// One entry per enclosing loop or switch (innermost last): the slot of
+    /// a `for..of` loop's iterator, closed when `break` or `return` leaves
+    /// the loop early.
+    iter_stack: Vec<Option<usize>>,
+    /// Enclosing labels: name, the index its statement's break target has
+    /// in the break stack, and for a loop its index among the loops.
+    labels: Vec<(String, usize, Option<usize>)>,
 }
 
 /// What lowering a class constructor needs to know.
@@ -196,6 +203,8 @@ impl FnCtx {
             arguments_slot: None,
             ctor: None,
             name_hint: None,
+            iter_stack: Vec::new(),
+            labels: Vec::new(),
         }
     }
     /// The slot for this function's `arguments`, reserving one on first use.
@@ -211,6 +220,28 @@ impl FnCtx {
     }
     fn push(&mut self) {
         self.scopes.push(HashMap::new());
+    }
+    /// A fresh unnamed local (a lowering temporary).
+    fn fresh_slot(&mut self) -> usize {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        self.max_slot = self.max_slot.max(self.next_slot);
+        slot
+    }
+    /// Enter / leave a loop or switch (a `break` target).
+    fn enter_breakable(&mut self, is_loop: bool, iter: Option<usize>) {
+        self.break_depth += 1;
+        if is_loop {
+            self.loop_depth += 1;
+        }
+        self.iter_stack.push(iter);
+    }
+    fn leave_breakable(&mut self, is_loop: bool) {
+        self.break_depth -= 1;
+        if is_loop {
+            self.loop_depth -= 1;
+        }
+        self.iter_stack.pop();
     }
     fn pop(&mut self) {
         self.scopes.pop();
@@ -339,13 +370,39 @@ impl Compiler {
         is_arrow: bool,
     ) -> R<Vec<Stmt>> {
         let info = scope::analyze(params, scope::Body::Stmts(stmts), is_arrow);
-        let param_names: Vec<&str> = params.iter().map(|p| pat_ident(p)).collect::<R<Vec<_>>>()?;
+        // Simple parameters bind their argument slot directly; a pattern,
+        // default or rest parameter gets an unnamed slot and is bound at
+        // entry (its names are then initialized like `var`s).
+        let param_names: Vec<&str> = params
+            .iter()
+            .filter_map(|p| match p {
+                ast::Pat::Ident(b) => Some(&*b.id.sym),
+                _ => None,
+            })
+            .collect();
         ctx.boxed_set = boxed_locals(&info, &param_names, &fn_decl_names(stmts));
-        for name in &param_names {
-            if ctx.boxed_set.contains(*name) {
-                ctx.boxed_params.insert(name.to_string());
+        let mut complex_params: Vec<(usize, usize, &ast::Pat)> = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            match p {
+                ast::Pat::Ident(b) => {
+                    let name = &*b.id.sym;
+                    if ctx.boxed_set.contains(name) {
+                        ctx.boxed_params.insert(name.to_string());
+                    }
+                    ctx.declare(name);
+                }
+                ast::Pat::Rest(_) => {
+                    // Collected from `arguments`; its argument slot (which
+                    // keeps later slots aligned with argument positions) is
+                    // unused.
+                    let slot = ctx.fresh_slot();
+                    complex_params.push((i, slot, p));
+                }
+                _ => {
+                    let slot = ctx.fresh_slot();
+                    complex_params.push((i, slot, p));
+                }
             }
-            ctx.declare(name);
         }
         hoist_vars(stmts, ctx);
         // A boxed body-level `let`/`const`/`class` gets its cell at entry (a
@@ -364,6 +421,29 @@ impl Compiler {
             body.push(Stmt::Let(slot, Expr::This));
         }
         body.extend(self.boxed_cell_stmts(ctx));
+        for (i, slot, p) in complex_params {
+            match p {
+                ast::Pat::Rest(r) => {
+                    // `...rest`: the arguments from position `i` on.
+                    let args = ctx.arguments_slot_or_reserve();
+                    let acc = ctx.fresh_slot();
+                    let k = ctx.fresh_slot();
+                    body.push(Stmt::Let(acc, Expr::Array(vec![])));
+                    body.push(Stmt::Let(k, Expr::Num(JsNum::int(i as i64))));
+                    body.push(Stmt::For {
+                        cond: Expr::Bin(
+                            Bop::Lt,
+                            Box::new(Expr::Var(k)),
+                            Box::new(Expr::Get(Box::new(Expr::Var(args)), "length".into())),
+                        ),
+                        body: vec![Stmt::Push(Expr::Var(acc), Expr::Index(Box::new(Expr::Var(args)), Box::new(Expr::Var(k))))],
+                        update: vec![Stmt::Set(k, Expr::Bin(Bop::Add, Box::new(Expr::Var(k)), Box::new(Expr::Num(JsNum::int(1)))))],
+                    });
+                    self.bind_pat(&r.arg, Expr::Var(acc), BindKind::Var, ctx, &mut body)?;
+                }
+                p => self.bind_pat(p, Expr::Var(slot), BindKind::Var, ctx, &mut body)?,
+            }
+        }
         body.extend(self.lower_fn_decls(stmts, ctx)?);
         if let Some(ci) = ctx.ctor {
             if ci.default_derived {
@@ -415,6 +495,370 @@ impl Compiler {
         let r = self.lower_expr(e, ctx);
         ctx.name_hint = None;
         r
+    }
+
+    /// Assign `value` to the name `name` (a local, a boxed cell, or an
+    /// implicit global).
+    fn assign_name(&mut self, name: &str, value: Expr, ctx: &mut FnCtx, out: &mut Vec<Stmt>) {
+        match ctx.resolve_binding(name) {
+            Some(b) if b.boxed => out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value)),
+            Some(b) => out.push(Stmt::Set(b.slot, value)),
+            None => out.push(Stmt::SetGlobal(name.to_string(), value)),
+        }
+    }
+
+    /// Bind a pattern to `value`, emitting the statements: declare (`var` /
+    /// lexical) or assign the names it holds. Array patterns use the iterator
+    /// protocol (so any iterable destructures; arrays and strings fold),
+    /// object patterns read properties (`null`/`undefined` throw), defaults
+    /// apply to `undefined`, and rest elements collect what remains.
+    fn bind_pat(&mut self, pat: &ast::Pat, value: Expr, kind: BindKind, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
+        match pat {
+            ast::Pat::Ident(b) => {
+                let name = b.id.sym.to_string();
+                match kind {
+                    BindKind::Var => {
+                        let slot = ctx.declare_var(&name);
+                        if ctx.boxed_set.contains(&name) {
+                            out.push(Stmt::SetProp(Expr::Var(slot), "value".to_string(), value));
+                        } else {
+                            out.push(Stmt::Set(slot, value));
+                        }
+                    }
+                    BindKind::Lexical => self.bind_lexical(&name, value, ctx, out)?,
+                    BindKind::Assign => self.assign_name(&name, value, ctx, out),
+                }
+            }
+            ast::Pat::Assign(a) => {
+                let t = ctx.fresh_slot();
+                out.push(Stmt::Let(t, value));
+                let default = match &*a.left {
+                    ast::Pat::Ident(b) => self.lower_named(&a.right, &b.id.sym.to_string(), ctx)?,
+                    _ => self.lower_expr(&a.right, ctx)?,
+                };
+                out.push(Stmt::If(
+                    Expr::Bin(Bop::Eq, Box::new(Expr::Var(t)), Box::new(Expr::Undefined)),
+                    vec![Stmt::Set(t, default)],
+                    vec![],
+                ));
+                self.bind_pat(&a.left, Expr::Var(t), kind, ctx, out)?;
+            }
+            ast::Pat::Array(arr) => {
+                let it = ctx.fresh_slot();
+                out.push(Stmt::Let(it, Expr::GetIter(Box::new(value))));
+                let done = ctx.fresh_slot();
+                out.push(Stmt::Let(done, Expr::Bool(false)));
+                let next = |it: usize| {
+                    Expr::Call(Box::new(Expr::Get(Box::new(Expr::Var(it)), "next".to_string())), vec![])
+                };
+                for el in &arr.elems {
+                    let r = ctx.fresh_slot();
+                    match el {
+                        None => {
+                            // An elision consumes one value.
+                            out.push(Stmt::If(
+                                Expr::Opaque("!".into(), vec![Expr::Var(done)]),
+                                vec![
+                                    Stmt::Let(r, next(it)),
+                                    Stmt::If(
+                                        Expr::Get(Box::new(Expr::Var(r)), "done".into()),
+                                        vec![Stmt::Set(done, Expr::Bool(true))],
+                                        vec![],
+                                    ),
+                                ],
+                                vec![],
+                            ));
+                        }
+                        Some(ast::Pat::Rest(rest)) => {
+                            let acc = ctx.fresh_slot();
+                            out.push(Stmt::Let(acc, Expr::Array(vec![])));
+                            out.push(Stmt::While(
+                                Expr::Opaque("!".into(), vec![Expr::Var(done)]),
+                                vec![
+                                    Stmt::Let(r, next(it)),
+                                    Stmt::If(
+                                        Expr::Get(Box::new(Expr::Var(r)), "done".into()),
+                                        vec![Stmt::Set(done, Expr::Bool(true))],
+                                        vec![Stmt::Push(Expr::Var(acc), Expr::Get(Box::new(Expr::Var(r)), "value".into()))],
+                                    ),
+                                ],
+                            ));
+                            self.bind_pat(&rest.arg, Expr::Var(acc), kind, ctx, out)?;
+                        }
+                        Some(p) => {
+                            let v = ctx.fresh_slot();
+                            out.push(Stmt::Let(v, Expr::Undefined));
+                            out.push(Stmt::If(
+                                Expr::Opaque("!".into(), vec![Expr::Var(done)]),
+                                vec![
+                                    Stmt::Let(r, next(it)),
+                                    Stmt::If(
+                                        Expr::Get(Box::new(Expr::Var(r)), "done".into()),
+                                        vec![Stmt::Set(done, Expr::Bool(true))],
+                                        vec![Stmt::Set(v, Expr::Get(Box::new(Expr::Var(r)), "value".into()))],
+                                    ),
+                                ],
+                                vec![],
+                            ));
+                            self.bind_pat(p, Expr::Var(v), kind, ctx, out)?;
+                        }
+                    }
+                }
+                // Stopped before the end: close the iterator.
+                out.push(Stmt::If(
+                    Expr::Opaque("!".into(), vec![Expr::Var(done)]),
+                    vec![Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(it))))],
+                    vec![],
+                ));
+            }
+            ast::Pat::Object(obj) => {
+                let o = ctx.fresh_slot();
+                out.push(Stmt::Let(o, value));
+                // RequireObjectCoercible
+                out.push(Stmt::If(
+                    Expr::Opaque("==".into(), vec![Expr::Var(o), Expr::Null]),
+                    vec![Stmt::Throw(Expr::New(
+                        Box::new(Expr::Global("TypeError".into())),
+                        vec![Expr::Str("Cannot destructure a null or undefined value".into())],
+                    ))],
+                    vec![],
+                ));
+                let mut used: Vec<Expr> = Vec::new();
+                for prop in &obj.props {
+                    match prop {
+                        ast::ObjectPatProp::KeyValue(kv) => {
+                            let key = self.lower_prop_key(&kv.key, ctx)?;
+                            let (read, kexpr) = match key {
+                                PropKey::Static(k) => {
+                                    (Expr::Get(Box::new(Expr::Var(o)), k.clone()), Expr::Str(k))
+                                }
+                                PropKey::Computed(e) => {
+                                    let kslot = ctx.fresh_slot();
+                                    out.push(Stmt::Let(kslot, e));
+                                    (Expr::Index(Box::new(Expr::Var(o)), Box::new(Expr::Var(kslot))), Expr::Var(kslot))
+                                }
+                            };
+                            used.push(kexpr);
+                            self.bind_pat(&kv.value, read, kind, ctx, out)?;
+                        }
+                        ast::ObjectPatProp::Assign(a) => {
+                            let name = a.key.id.sym.to_string();
+                            used.push(Expr::Str(name.clone()));
+                            let read = Expr::Get(Box::new(Expr::Var(o)), name.clone());
+                            let target = ast::Pat::Ident(a.key.clone());
+                            match &a.value {
+                                Some(d) => {
+                                    let t = ctx.fresh_slot();
+                                    out.push(Stmt::Let(t, read));
+                                    let default = self.lower_named(d, &name, ctx)?;
+                                    out.push(Stmt::If(
+                                        Expr::Bin(Bop::Eq, Box::new(Expr::Var(t)), Box::new(Expr::Undefined)),
+                                        vec![Stmt::Set(t, default)],
+                                        vec![],
+                                    ));
+                                    self.bind_pat(&target, Expr::Var(t), kind, ctx, out)?;
+                                }
+                                None => self.bind_pat(&target, read, kind, ctx, out)?,
+                            }
+                        }
+                        ast::ObjectPatProp::Rest(r) => {
+                            // CopyDataProperties excluding the keys named
+                            // before: own enumerable keys (strings and
+                            // symbols), read with [[Get]].
+                            let rest = ctx.fresh_slot();
+                            out.push(Stmt::Let(rest, Expr::Object(vec![])));
+                            let keys = ctx.fresh_slot();
+                            out.push(Stmt::Let(
+                                keys,
+                                Expr::Call(
+                                    Box::new(Expr::Get(Box::new(Expr::Global("Reflect".into())), "ownKeys".into())),
+                                    vec![Expr::Var(o)],
+                                ),
+                            ));
+                            let i = ctx.fresh_slot();
+                            out.push(Stmt::Let(i, Expr::Num(JsNum::int(0))));
+                            let k = ctx.fresh_slot();
+                            let mut cond = Expr::Call(
+                                Box::new(Expr::Get(
+                                    Box::new(Expr::Get(
+                                        Box::new(Expr::Get(Box::new(Expr::Global("Object".into())), "prototype".into())),
+                                        "propertyIsEnumerable".into(),
+                                    )),
+                                    "call".into(),
+                                )),
+                                vec![Expr::Var(o), Expr::Var(k)],
+                            );
+                            for u in &used {
+                                cond = Expr::Opaque(
+                                    "&&".into(),
+                                    vec![Expr::Bin(Bop::Ne, Box::new(Expr::Var(k)), Box::new(u.clone())), cond],
+                                );
+                            }
+                            out.push(Stmt::For {
+                                cond: Expr::Bin(
+                                    Bop::Lt,
+                                    Box::new(Expr::Var(i)),
+                                    Box::new(Expr::Get(Box::new(Expr::Var(keys)), "length".into())),
+                                ),
+                                body: vec![
+                                    Stmt::Let(k, Expr::Index(Box::new(Expr::Var(keys)), Box::new(Expr::Var(i)))),
+                                    Stmt::If(
+                                        cond,
+                                        vec![Stmt::ExprStmt(Expr::DefineProps(
+                                            Box::new(Expr::Var(rest)),
+                                            vec![PropDef::Data {
+                                                key: PropKey::Computed(Expr::Var(k)),
+                                                value: Expr::Index(Box::new(Expr::Var(o)), Box::new(Expr::Var(k))),
+                                                attrs: DEFAULT_ATTRS,
+                                            }],
+                                        ))],
+                                        vec![],
+                                    ),
+                                ],
+                                update: vec![Stmt::Set(
+                                    i,
+                                    Expr::Bin(Bop::Add, Box::new(Expr::Var(i)), Box::new(Expr::Num(JsNum::int(1)))),
+                                )],
+                            });
+                            self.bind_pat(&r.arg, Expr::Var(rest), kind, ctx, out)?;
+                        }
+                    }
+                }
+            }
+            ast::Pat::Expr(e) if kind == BindKind::Assign => {
+                // A member target in a destructuring assignment.
+                match unparen(e) {
+                    ast::Expr::Member(m) => {
+                        let obj = self.lower_expr(&m.obj, ctx)?;
+                        match &m.prop {
+                            ast::MemberProp::Ident(id) => out.push(Stmt::SetProp(obj, id.sym.to_string(), value)),
+                            ast::MemberProp::Computed(c) => {
+                                let k = self.lower_expr(&c.expr, ctx)?;
+                                out.push(Stmt::SetIndex(obj, k, value));
+                            }
+                            ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+                        }
+                    }
+                    ast::Expr::Ident(id) => {
+                        let name = id.sym.to_string();
+                        self.assign_name(&name, value, ctx, out);
+                    }
+                    _ => return Err("unsupported destructuring assignment target".into()),
+                }
+            }
+            ast::Pat::Rest(_) => return Err("a rest element outside an array or object pattern".into()),
+            _ => return Err("unsupported binding pattern".into()),
+        }
+        Ok(())
+    }
+
+    /// `for (head of iterable) body`: get the iterator, then each step binds
+    /// `head` to the next value (a fresh binding per iteration for
+    /// `let`/`const`); `break`/`return` close the iterator.
+    fn lower_for_of(&mut self, f: &ast::ForOfStmt, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
+        if f.is_await {
+            return Err("`for await` is not supported".into());
+        }
+        let iterable = self.lower_expr(&f.right, ctx)?;
+        let it = ctx.fresh_slot();
+        out.push(Stmt::Let(it, Expr::GetIter(Box::new(iterable))));
+        let r = ctx.fresh_slot();
+        ctx.push();
+        let mut body = vec![
+            Stmt::Let(r, Expr::Call(Box::new(Expr::Get(Box::new(Expr::Var(it)), "next".to_string())), vec![])),
+            Stmt::If(Expr::Get(Box::new(Expr::Var(r)), "done".into()), vec![Stmt::Break], vec![]),
+        ];
+        let value = Expr::Get(Box::new(Expr::Var(r)), "value".into());
+        self.bind_for_head(&f.left, value, ctx, &mut body)?;
+        ctx.enter_breakable(true, Some(it));
+        body.extend(self.lower_body(&f.body, ctx)?);
+        ctx.leave_breakable(true);
+        ctx.pop();
+        out.push(Stmt::While(Expr::Bool(true), body));
+        Ok(())
+    }
+
+    /// `for (head in obj) body`: the enumerable string keys of `obj` and its
+    /// prototypes, snapshotted at entry; a key deleted before its turn is
+    /// skipped.
+    fn lower_for_in(&mut self, f: &ast::ForInStmt, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
+        let obj = self.lower_expr(&f.right, ctx)?;
+        let o = ctx.fresh_slot();
+        out.push(Stmt::Let(o, obj));
+        let keys = ctx.fresh_slot();
+        out.push(Stmt::Let(
+            keys,
+            Expr::CallPlain(Box::new(Expr::Global(FOR_IN_KEYS.into())), vec![Expr::Var(o)]),
+        ));
+        let i = ctx.fresh_slot();
+        out.push(Stmt::Let(i, Expr::Num(JsNum::int(0))));
+        let k = ctx.fresh_slot();
+        ctx.push();
+        let mut body = vec![
+            Stmt::Let(k, Expr::Index(Box::new(Expr::Var(keys)), Box::new(Expr::Var(i)))),
+            Stmt::Set(i, Expr::Bin(Bop::Add, Box::new(Expr::Var(i)), Box::new(Expr::Num(JsNum::int(1))))),
+            // `o` may be null/undefined (no keys); `in` would throw on it.
+            Stmt::If(
+                Expr::Opaque(
+                    "&&".into(),
+                    vec![
+                        Expr::Opaque("!=".into(), vec![Expr::Var(o), Expr::Null]),
+                        Expr::Opaque("!".into(), vec![Expr::Opaque("in".into(), vec![Expr::Var(k), Expr::Var(o)])]),
+                    ],
+                ),
+                vec![Stmt::Continue],
+                vec![],
+            ),
+        ];
+        self.bind_for_head(&f.left, Expr::Var(k), ctx, &mut body)?;
+        ctx.enter_breakable(true, None);
+        body.extend(self.lower_body(&f.body, ctx)?);
+        ctx.leave_breakable(true);
+        ctx.pop();
+        out.push(Stmt::While(
+            Expr::Bin(Bop::Lt, Box::new(Expr::Var(i)), Box::new(Expr::Get(Box::new(Expr::Var(keys)), "length".into()))),
+            body,
+        ));
+        Ok(())
+    }
+
+    /// Bind a `for..of` / `for..in` head to the current value.
+    fn bind_for_head(&mut self, head: &ast::ForHead, value: Expr, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
+        match head {
+            ast::ForHead::VarDecl(v) => {
+                let d = v.decls.first().ok_or("empty declaration in a loop head")?;
+                let kind = if matches!(v.kind, ast::VarDeclKind::Var) { BindKind::Var } else { BindKind::Lexical };
+                self.bind_pat(&d.name, value, kind, ctx, out)
+            }
+            ast::ForHead::Pat(p) => self.bind_pat(p, value, BindKind::Assign, ctx, out),
+            ast::ForHead::UsingDecl(_) => Err("`using` declarations are not supported".into()),
+        }
+    }
+
+    /// An array built from elements and spread iterables, in order:
+    /// `[a, ...b, c]`.
+    fn lower_spread_array(&mut self, elems: &[&ast::ExprOrSpread], ctx: &mut FnCtx) -> R<Expr> {
+        let acc = ctx.fresh_slot();
+        let mut stmts = vec![Stmt::Let(acc, Expr::Array(vec![]))];
+        for el in elems {
+            let v = self.lower_expr(&el.expr, ctx)?;
+            if el.spread.is_some() {
+                let it = ctx.fresh_slot();
+                let r = ctx.fresh_slot();
+                stmts.push(Stmt::Let(it, Expr::GetIter(Box::new(v))));
+                stmts.push(Stmt::While(
+                    Expr::Bool(true),
+                    vec![
+                        Stmt::Let(r, Expr::Call(Box::new(Expr::Get(Box::new(Expr::Var(it)), "next".into())), vec![])),
+                        Stmt::If(Expr::Get(Box::new(Expr::Var(r)), "done".into()), vec![Stmt::Break], vec![]),
+                        Stmt::Push(Expr::Var(acc), Expr::Get(Box::new(Expr::Var(r)), "value".into())),
+                    ],
+                ));
+            } else {
+                stmts.push(Stmt::Push(Expr::Var(acc), v));
+            }
+        }
+        Ok(Expr::Seq(stmts, Box::new(Expr::Var(acc))))
     }
 
     /// `this` in the current function (the captured lexical `this` if any).
@@ -865,7 +1309,19 @@ impl Compiler {
                     Some(e) => self.lower_expr(e, ctx)?,
                     None => Expr::Undefined,
                 };
-                out.push(Stmt::Return(e));
+                // Returning from inside `for..of` loops closes their
+                // iterators, after the value is computed.
+                let iters: Vec<usize> = ctx.iter_stack.iter().rev().flatten().copied().collect();
+                if iters.is_empty() {
+                    out.push(Stmt::Return(e));
+                } else {
+                    let t = ctx.fresh_slot();
+                    out.push(Stmt::Let(t, e));
+                    for it in iters {
+                        out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(it)))));
+                    }
+                    out.push(Stmt::Return(Expr::Var(t)));
+                }
             }
             ast::Stmt::If(i) => {
                 let cond = self.lower_expr(&i.test, ctx)?;
@@ -878,28 +1334,83 @@ impl Compiler {
             }
             ast::Stmt::While(w) => {
                 let cond = self.lower_expr(&w.test, ctx)?;
-                ctx.break_depth += 1;
-                ctx.loop_depth += 1;
+                ctx.enter_breakable(true, None);
                 let body = self.lower_body(&w.body, ctx)?;
-                ctx.loop_depth -= 1;
-                ctx.break_depth -= 1;
+                ctx.leave_breakable(true);
                 out.push(Stmt::While(cond, body));
             }
+            // `do body while (test)`: `for (first = true; first || test; first = false) body`
+            // would re-test after `continue` correctly; here the body runs
+            // once, then the loop re-tests before each further run.
+            ast::Stmt::DoWhile(d) => {
+                let first = ctx.fresh_slot();
+                out.push(Stmt::Let(first, Expr::Bool(true)));
+                let test = self.lower_expr(&d.test, ctx)?;
+                let cond = Expr::Opaque("||".into(), vec![Expr::Var(first), test]);
+                ctx.enter_breakable(true, None);
+                let body = self.lower_body(&d.body, ctx)?;
+                ctx.leave_breakable(true);
+                out.push(Stmt::For { cond, body, update: vec![Stmt::Set(first, Expr::Bool(false))] });
+            }
+            ast::Stmt::ForOf(f) => self.lower_for_of(f, ctx, out)?,
+            ast::Stmt::ForIn(f) => self.lower_for_in(f, ctx, out)?,
             ast::Stmt::For(f) => self.lower_for(f, ctx, out)?,
             ast::Stmt::Switch(sw) => self.lower_switch(sw, ctx, out)?,
-            ast::Stmt::Break(b) => {
-                if b.label.is_some() {
-                    return Err("labeled `break` is not supported".into());
+            ast::Stmt::Break(ast::BreakStmt { label: Some(l), .. }) => {
+                let name = l.sym.to_string();
+                let &(_, target, _) = ctx.labels.iter().rev().find(|(n, _, _)| *n == name).ok_or(format!("undefined label `{name}`"))?;
+                // Close the iterators of the `for..of` loops left (the target too).
+                for it in ctx.iter_stack[target..].iter().rev().flatten() {
+                    out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
                 }
+                out.push(Stmt::BreakOuter(ctx.break_depth - 1 - target));
+            }
+            ast::Stmt::Continue(ast::ContinueStmt { label: Some(l), .. }) => {
+                let name = l.sym.to_string();
+                let &(_, target, loop_index) =
+                    ctx.labels.iter().rev().find(|(n, _, _)| *n == name).ok_or(format!("undefined label `{name}`"))?;
+                let loop_index = loop_index.ok_or(format!("`continue {name}`: the label is not on a loop"))?;
+                for it in ctx.iter_stack[target + 1..].iter().rev().flatten() {
+                    out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
+                }
+                out.push(Stmt::ContinueOuter(ctx.loop_depth - 1 - loop_index));
+            }
+            ast::Stmt::Labeled(l) => {
+                let name = l.label.sym.to_string();
+                let is_loop = matches!(
+                    &*l.body,
+                    ast::Stmt::While(_) | ast::Stmt::DoWhile(_) | ast::Stmt::For(_) | ast::Stmt::ForIn(_) | ast::Stmt::ForOf(_)
+                );
+                if is_loop {
+                    // The label names the loop's own break/continue target,
+                    // which the loop pushes next.
+                    ctx.labels.push((name, ctx.break_depth, Some(ctx.loop_depth)));
+                    let r = self.lower_stmt(&l.body, ctx, out);
+                    ctx.labels.pop();
+                    r?;
+                } else {
+                    let mut body = Vec::new();
+                    ctx.labels.push((name, ctx.break_depth, None));
+                    ctx.enter_breakable(false, None);
+                    let r = self.lower_stmt(&l.body, ctx, &mut body);
+                    ctx.leave_breakable(false);
+                    ctx.labels.pop();
+                    r?;
+                    out.push(Stmt::BreakableBlock(body));
+                }
+            }
+            ast::Stmt::Break(b) => {
+                let _ = b;
                 if ctx.break_depth == 0 {
                     return Err("`break` outside of a switch or loop".into());
                 }
+                // Leaving a `for..of` early closes its iterator.
+                if let Some(Some(it)) = ctx.iter_stack.last() {
+                    out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
+                }
                 out.push(Stmt::Break);
             }
-            ast::Stmt::Continue(c) => {
-                if c.label.is_some() {
-                    return Err("labeled `continue` is not supported".into());
-                }
+            ast::Stmt::Continue(_) => {
                 if ctx.loop_depth == 0 {
                     return Err("`continue` outside of a loop".into());
                 }
@@ -913,10 +1424,7 @@ impl Compiler {
                 ctx.pop();
             }
             ast::Stmt::Empty(_) => {}
-            ast::Stmt::DoWhile(_) => return Err("`do...while` is not supported".into()),
-            ast::Stmt::ForIn(_) | ast::Stmt::ForOf(_) => {
-                return Err("`for..in` / `for..of` are not supported (use an index `for`)".into());
-            }
+
             ast::Stmt::Throw(t) => {
                 let e = self.lower_expr(&t.arg, ctx)?;
                 out.push(Stmt::Throw(e));
@@ -942,15 +1450,13 @@ impl Compiler {
             Some(e) => self.lower_expr(e, ctx)?,
             None => Expr::Bool(true),
         };
-        ctx.break_depth += 1;
-        ctx.loop_depth += 1;
+        ctx.enter_breakable(true, None);
         let body = self.lower_body(&f.body, ctx)?;
         let mut update = Vec::new();
         if let Some(u) = &f.update {
             self.lower_expr_stmt(u, ctx, &mut update)?;
         }
-        ctx.loop_depth -= 1;
-        ctx.break_depth -= 1;
+        ctx.leave_breakable(true);
         out.push(Stmt::For { cond, body, update });
         ctx.pop();
         Ok(())
@@ -958,7 +1464,7 @@ impl Compiler {
 
     fn lower_switch(&mut self, sw: &ast::SwitchStmt, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
         let disc = self.lower_expr(&sw.discriminant, ctx)?;
-        ctx.break_depth += 1;
+        ctx.enter_breakable(false, None);
         let mut clauses = Vec::new();
         for case in &sw.cases {
             let body = {
@@ -978,7 +1484,7 @@ impl Compiler {
                 None => clauses.push(Clause::Default(body)),
             }
         }
-        ctx.break_depth -= 1;
+        ctx.leave_breakable(false);
         out.push(Stmt::Switch(disc, clauses));
         Ok(())
     }
@@ -988,6 +1494,16 @@ impl Compiler {
     fn lower_var_decl(&mut self, v: &ast::VarDecl, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
         let is_var = matches!(v.kind, ast::VarDeclKind::Var);
         for d in &v.decls {
+            if !matches!(d.name, ast::Pat::Ident(_)) {
+                // A destructuring declaration.
+                let init = match &d.init {
+                    Some(e) => self.lower_expr(e, ctx)?,
+                    None => return Err("a destructuring declaration needs an initializer".into()),
+                };
+                let kind = if is_var { BindKind::Var } else { BindKind::Lexical };
+                self.bind_pat(&d.name, init, kind, ctx, out)?;
+                continue;
+            }
             let name = pat_ident(&d.name)?;
             // `var x = c ? a : b` is an `if` (see `lower_cond_assign`).
             if let (true, Some(e)) = (is_var && !ctx.boxed_set.contains(name), &d.init) {
@@ -1088,11 +1604,16 @@ impl Compiler {
         ctx.pop();
         // catch body, with the (optional) exception binding in its own scope
         ctx.push();
+        let mut catch_body = Vec::new();
         let catch_slot = match &handler.param {
-            Some(p) => Some(ctx.declare(pat_ident(p)?)),
+            Some(ast::Pat::Ident(b)) => Some(ctx.declare(&b.id.sym)),
+            Some(p) => {
+                let slot = ctx.fresh_slot();
+                self.bind_pat(p, Expr::Var(slot), BindKind::Lexical, ctx, &mut catch_body)?;
+                Some(slot)
+            }
             None => None,
         };
-        let mut catch_body = Vec::new();
         for st in &handler.body.stmts {
             self.lower_stmt(st, ctx, &mut catch_body)?;
         }
@@ -1249,7 +1770,17 @@ impl Compiler {
                             }
                         }
                     }
-                    _ => return Err("unsupported assignment target (destructuring?)".into()),
+                    ast::AssignTarget::Pat(p) if op_combine.is_none() => {
+                        let pat: ast::Pat = match p {
+                            ast::AssignTargetPat::Array(x) => ast::Pat::Array(x.clone()),
+                            ast::AssignTargetPat::Object(x) => ast::Pat::Object(x.clone()),
+                            ast::AssignTargetPat::Invalid(_) => return Err("invalid assignment target".into()),
+                        };
+                        let t = ctx.fresh_slot();
+                        out.push(Stmt::Let(t, rhs));
+                        self.bind_pat(&pat, Expr::Var(t), BindKind::Assign, ctx, out)?;
+                    }
+                    _ => return Err("unsupported assignment target".into()),
                 }
             }
             ast::Expr::Call(c) => {
@@ -1394,19 +1925,18 @@ impl Compiler {
                 }
             }
             ast::Expr::Array(a) => {
-                let mut elems = Vec::with_capacity(a.elems.len());
-                for el in &a.elems {
-                    match el {
-                        Some(es) => {
-                            if es.spread.is_some() {
-                                return Err("array spread is not supported".into());
-                            }
-                            elems.push(self.lower_expr(&es.expr, ctx)?);
-                        }
-                        None => return Err("array holes are not supported".into()),
-                    }
+                if a.elems.iter().any(|e| e.is_none()) {
+                    return Err("array holes are not supported".into());
                 }
-                Ok(Expr::Array(elems))
+                if a.elems.iter().flatten().any(|e| e.spread.is_some()) {
+                    let elems: Vec<&ast::ExprOrSpread> = a.elems.iter().flatten().collect();
+                    return self.lower_spread_array(&elems, ctx);
+                }
+                let mut out = Vec::with_capacity(a.elems.len());
+                for el in a.elems.iter().flatten() {
+                    out.push(self.lower_expr(&el.expr, ctx)?);
+                }
+                Ok(Expr::Array(out))
             }
             ast::Expr::Object(o) => {
                 // Leading plain `key: value` properties build the object;
@@ -1529,10 +2059,16 @@ impl Compiler {
                 let callee = self.lower_expr(&n.callee, ctx)?;
                 let mut args = Vec::new();
                 if let Some(arg_list) = &n.args {
+                    if arg_list.iter().any(|a| a.spread.is_some()) {
+                        // `new C(...xs)` is `Reflect.construct(C, [...xs])`.
+                        let elems: Vec<&ast::ExprOrSpread> = arg_list.iter().collect();
+                        let arr = self.lower_spread_array(&elems, ctx)?;
+                        return Ok(Expr::Call(
+                            Box::new(Expr::Get(Box::new(Expr::Global("Reflect".into())), "construct".into())),
+                            vec![callee, arr],
+                        ));
+                    }
                     for a in arg_list {
-                        if a.spread.is_some() {
-                            return Err("`new` with spread arguments is not supported".into());
-                        }
                         args.push(self.lower_expr(&a.expr, ctx)?);
                     }
                 }
@@ -1636,11 +2172,41 @@ impl Compiler {
         // (`recv.method`) becomes a `Get`, and an unknown name a `Global`, both
         // of which evaluate to a dynamic callee and pass the call through.
         // (`arr.push(x)` in statement position is special-cased earlier.)
+        if c.args.iter().any(|a| a.spread.is_some()) {
+            // `f(...xs)` is `f.apply(undefined, [...xs])`; `o.m(...xs)` is
+            // `o.m.apply(o, [...xs])` with `o` evaluated once.
+            let callee_ast = match &c.callee {
+                ast::Callee::Expr(e) => unparen(e),
+                ast::Callee::Super(_) => {
+                    let elems: Vec<&ast::ExprOrSpread> = c.args.iter().collect();
+                    let arr = self.lower_spread_array(&elems, ctx)?;
+                    let stmts = self.lower_super_call(ctx, SuperArgs::Spread(arr))?;
+                    return Ok(Expr::Seq(stmts, Box::new(self.lower_this(ctx))));
+                }
+                ast::Callee::Import(_) => return Err("`import(...)` is not supported".into()),
+            };
+            let (pre, func, this) = match callee_ast {
+                ast::Expr::Member(m) => {
+                    let o = self.lower_expr(&m.obj, ctx)?;
+                    let t = ctx.fresh_slot();
+                    let func = match &m.prop {
+                        ast::MemberProp::Ident(id) => Expr::Get(Box::new(Expr::Var(t)), id.sym.to_string()),
+                        ast::MemberProp::Computed(cp) => {
+                            Expr::Index(Box::new(Expr::Var(t)), Box::new(self.lower_expr(&cp.expr, ctx)?))
+                        }
+                        ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+                    };
+                    (vec![Stmt::Let(t, o)], func, Expr::Var(t))
+                }
+                e => (vec![], self.lower_expr(e, ctx)?, Expr::Undefined),
+            };
+            let elems: Vec<&ast::ExprOrSpread> = c.args.iter().collect();
+            let arr = self.lower_spread_array(&elems, ctx)?;
+            let call = Expr::Call(Box::new(Expr::Get(Box::new(func), "apply".into())), vec![this, arr]);
+            return Ok(if pre.is_empty() { call } else { Expr::Seq(pre, Box::new(call)) });
+        }
         let mut args = Vec::with_capacity(c.args.len());
         for a in &c.args {
-            if a.spread.is_some() {
-                return Err("call spread is not supported".into());
-            }
             args.push(self.lower_expr(&a.expr, ctx)?);
         }
         let callee = match &c.callee {
@@ -1719,6 +2285,18 @@ fn method_name(key: &PropKey, prefix: &str) -> String {
         PropKey::Computed(_) => String::new(),
     }
 }
+
+/// How `bind_pat` binds a name.
+#[derive(Clone, Copy, PartialEq)]
+enum BindKind {
+    Var,
+    Lexical,
+    Assign,
+}
+
+/// The runtime helper that lists `for..in` keys (folded by the engine for
+/// modeled objects; the codegen emits its definition when it is used).
+const FOR_IN_KEYS: &str = "__pe_forInKeys";
 
 /// Arguments of a `super(...)` call.
 enum SuperArgs {
@@ -2135,9 +2713,7 @@ fn collect_decl_idents(v: &ast::VarDecl, out: &mut Vec<String>) {
         return; // let/const are block-scoped, not hoisted
     }
     for d in &v.decls {
-        if let ast::Pat::Ident(bi) = &d.name {
-            out.push(bi.id.sym.to_string());
-        }
+        out.extend(scope::pat_names(&d.name));
     }
 }
 
@@ -2157,8 +2733,18 @@ fn collect_vars(s: &ast::Stmt, out: &mut Vec<String>) {
             }
             collect_vars(&f.body, out);
         }
-        ast::Stmt::ForIn(f) => collect_vars(&f.body, out),
-        ast::Stmt::ForOf(f) => collect_vars(&f.body, out),
+        ast::Stmt::ForIn(f) => {
+            if let ast::ForHead::VarDecl(v) = &f.left {
+                collect_decl_idents(v, out);
+            }
+            collect_vars(&f.body, out)
+        }
+        ast::Stmt::ForOf(f) => {
+            if let ast::ForHead::VarDecl(v) = &f.left {
+                collect_decl_idents(v, out);
+            }
+            collect_vars(&f.body, out)
+        }
         ast::Stmt::While(w) => collect_vars(&w.body, out),
         ast::Stmt::DoWhile(d) => collect_vars(&d.body, out),
         ast::Stmt::Switch(sw) => {
