@@ -296,6 +296,11 @@ pub struct FuncDef {
     /// for it. The engine fills it with an array of the actual call arguments on
     /// the inline path (`arguments.length` / `arguments[i]` then read it).
     pub arguments_slot: Option<usize>,
+    /// The parameters alias the elements of `arguments` (a sloppy function
+    /// with simple parameters; the lowerer reads and writes them through the
+    /// arguments object): deleting or redefining a mapped element would
+    /// break that, so it is a hard error.
+    pub mapped_arguments: bool,
     pub kind: FnKind,
     /// An async function (or async arrow or method): calls of it are never
     /// inlined, its body is a residual `async` function.
@@ -687,8 +692,9 @@ const INTRINSIC_PROTO: Abs = Abs::Undef;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum HeapObj {
-    /// An ordinary object: own properties and `[[Prototype]]`.
-    Object { props: Vec<Prop>, proto: Abs },
+    /// An ordinary object: own properties, `[[Prototype]]`, and its class
+    /// (an arguments object is an ordinary object tagged `Arguments`).
+    Object { props: Vec<Prop>, proto: Abs, class: ObjClass },
     /// An array (prototype `%Array.prototype%`): its elements, and any named
     /// own properties (a match result's `index`/`input`/`groups`, `arr.k = v`).
     Array(ArrayObj),
@@ -715,6 +721,20 @@ enum HeapObj {
     Generator { frame: Option<Box<Frame>>, state: u8, func: usize },
 }
 
+/// What kind of ordinary object this is, where that is observable: an
+/// arguments object reports `[object Arguments]`, iterates like an array,
+/// and is rebuilt by a function returning its `arguments`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+enum ObjClass {
+    #[default]
+    Ordinary,
+    /// The arguments object of a call: `strict` (unmapped, `callee` a
+    /// throwing accessor) or sloppy (`callee` the function); `mapped`
+    /// indices alias parameters (see `lower`'s mapped-parameter rewrite),
+    /// which deleting or redefining one would break.
+    Arguments { strict: bool, mapped: usize },
+}
+
 const GEN_START: u8 = 0;
 const GEN_SUSPENDED: u8 = 1;
 const GEN_RUNNING: u8 = 2;
@@ -722,7 +742,7 @@ const GEN_DONE: u8 = 3;
 
 impl HeapObj {
     fn object(props: Vec<Prop>) -> HeapObj {
-        HeapObj::Object { props, proto: INTRINSIC_PROTO }
+        HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }
     }
     fn closure(fid: usize, captured: Vec<Abs>) -> HeapObj {
         HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: true }
@@ -746,7 +766,7 @@ impl HeapObj {
             }
         }
         match self {
-            HeapObj::Object { props: ps, proto } => {
+            HeapObj::Object { props: ps, proto, .. } => {
                 props(ps, &mut out);
                 out.push(proto);
             }
@@ -783,7 +803,7 @@ impl HeapObj {
             }
         }
         match self {
-            HeapObj::Object { props: ps, proto } => {
+            HeapObj::Object { props: ps, proto, .. } => {
                 props(ps, &mut out);
                 out.push(proto);
             }
@@ -845,7 +865,7 @@ impl HeapObj {
     /// A plain data object: intrinsic prototype, only default-attribute data
     /// properties. The common case, materialized as an object literal.
     fn is_plain_object(&self) -> bool {
-        matches!(self, HeapObj::Object { props, proto: Abs::Undef }
+        matches!(self, HeapObj::Object { props, proto: Abs::Undef, class: ObjClass::Ordinary }
             if props.iter().all(|p| p.attrs == DEFAULT_ATTRS && matches!(p.val, PVal::Data(_))))
     }
 }
@@ -2444,6 +2464,8 @@ pub struct Js {
     escaped_accessors: std::cell::Cell<bool>,
     /// Per function, whether it is strict-mode code.
     fn_strict: Vec<bool>,
+    /// Per function: its parameters alias its `arguments` (`FuncDef::mapped_arguments`).
+    mapped_arguments: Vec<bool>,
     is_recursive: Vec<bool>,
     /// Whether each function contains a `try`. Such a function is never inlined:
     /// it is residualized as a function so a `return` in its body is a real
@@ -2614,6 +2636,13 @@ pub struct ResidualFn {
     /// Strict code (its residual must be too: `this`, writes to undeclared or
     /// read-only targets).
     pub strict: bool,
+    /// A function that captures and reads `arguments`: the variable its
+    /// arguments object arrives in. Its flat form takes it as a parameter
+    /// right after the captures (a direct call passes a fresh arguments
+    /// object; the factory's function passes its own `arguments`); its nested
+    /// form binds it to the native `arguments`. (A capture-free function reads
+    /// the native `arguments` itself.)
+    pub args_var: Option<usize>,
 }
 
 impl Js {
@@ -2884,6 +2913,7 @@ impl Js {
             exposed_fns: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             escaped_accessors: std::cell::Cell::new(false),
             fn_strict: program.iter().map(|f| f.strict).collect(),
+            mapped_arguments: program.iter().map(|f| f.mapped_arguments).collect(),
             is_recursive,
             has_try,
             names,
@@ -2972,7 +3002,11 @@ impl Js {
     /// Clean up the residual for output: fold single-use temporaries into
     /// their uses (`inline::inline_temps`), then coalesce variables, in `main`
     /// and every residual function.
+    /// (`PE_NO_CLEANUP` skips it, to debug the raw residual.)
     pub fn coalesce(&self, main: &mut Program<Op, Cond>) {
+        if std::env::var_os("PE_NO_CLEANUP").is_some() {
+            return;
+        }
         let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
         keep.insert(self.input_var());
         keep.insert(ARGUMENTS_VAR_ID);
@@ -2986,6 +3020,7 @@ impl Js {
             let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
             keep.insert(ARGUMENTS_VAR_ID);
             keep.extend(rf.param_vars.iter().copied());
+            keep.extend(rf.args_var);
             crate::inline::strip_bound_methods(&mut rf.body);
             crate::inline::drop_number_coercions(&mut rf.body, &keep);
             crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
@@ -3029,6 +3064,7 @@ impl Js {
             generator: self.fn_kinds[fid] == FnKind::Generator,
             is_async: self.is_async[fid],
             strict: self.fn_strict[fid],
+            args_var: self.args_var(fid, rfid),
         });
 
         let ncap = self.ncaptured[fid];
@@ -3041,28 +3077,13 @@ impl Js {
             locals[ncap + j] = Abs::Dyn(RExpr::Var(Js::residual_param_var(rfid, j)));
         }
         // A residualized function runs as a real JS function, so its `arguments`
-        // reads the native `arguments`. But the residual binds the closure's
-        // captures as *leading* parameters (`__rfN.bind(null, cap0, ...)`), so
-        // native `arguments` also contains those captures. The real call args are
-        // everything after them: `Array.prototype.slice.call(arguments, ncap)`.
-        // (For a capture-free function `ncap == 0`, this is just the args.) The
-        // expression is pure, so reading it per use is sound.
+        // is the native one. (Codegen emits a function reading `arguments` so
+        // that its captures are not parameters: the native object holds exactly
+        // the call's arguments, and is the call's own, mapped or not.)
         if let Some(aslot) = self.arguments_slot[fid] {
             if aslot < locals.len() {
-                let slice_call = RExpr::Get(
-                    Box::new(RExpr::Get(
-                        Box::new(RExpr::Get(
-                            Box::new(RExpr::Global("Array".to_string())),
-                            "prototype".to_string(),
-                        )),
-                        "slice".to_string(),
-                    )),
-                    "call".to_string(),
-                );
-                locals[aslot] = Abs::Dyn(RExpr::Call(
-                    Box::new(slice_call),
-                    vec![RExpr::Var(ARGUMENTS_VAR_ID), RExpr::Num(JsNum::int(ncap as i64))],
-                ));
+                let v = self.args_var(fid, rfid).unwrap_or(ARGUMENTS_VAR_ID);
+                locals[aslot] = Abs::Dyn(RExpr::Var(v));
             }
         }
         let start = State {
@@ -3151,6 +3172,7 @@ impl Js {
             generator: true,
             is_async: false,
             strict: self.fn_strict[fid],
+            args_var: None,
         });
         let locals: Vec<Abs> = param_vars[..nslots].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
         let mut ostack: Vec<Abs> = param_vars[nslots..].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
@@ -3200,6 +3222,38 @@ impl Js {
         body.entry = BlockId(body.blocks.len() - 1);
         self.residual_fns.borrow_mut()[rfid].body = body;
         rfid
+    }
+
+    /// See `ResidualFn::args_var`.
+    fn args_var(&self, fid: usize, rfid: usize) -> Option<usize> {
+        if self.arguments_slot[fid].is_none() || self.ncaptured[fid] == 0 {
+            return None;
+        }
+        assert!(self.ncaptured[fid] < 63, "a function capturing 63 or more variables is not supported");
+        Some(residual_args_var_id(rfid))
+    }
+
+    /// A fresh arguments object for a call of `fid` with `args` (CreateMappedArgumentsObject /
+    /// CreateUnmappedArgumentsObject): the elements, a non-enumerable `length`,
+    /// and `callee` (the function, or in strict code `%ThrowTypeError%` as an
+    /// accessor). Its `@@iterator` (`%Array.prototype.values%`) is implied by
+    /// its class.
+    fn new_arguments(&self, s: &mut State, fid: usize, args: &[Abs], callee: &Abs) -> usize {
+        let strict = self.fn_strict[fid];
+        let mut props: Vec<Prop> = args.iter().enumerate().map(|(i, a)| Prop::data(i.to_string(), a.clone())).collect();
+        props.push(Prop {
+            key: "length".into(),
+            val: PVal::Data(Abs::Num(JsNum::int(args.len() as i64))),
+            attrs: WRITABLE | CONFIGURABLE,
+        });
+        if strict {
+            let t = Abs::Ref(s.alloc(HeapObj::Builtin { kind: "%ThrowTypeError%".into(), data: vec![] }));
+            props.push(Prop { key: "callee".into(), val: PVal::Accessor { get: t.clone(), set: t }, attrs: 0 });
+        } else {
+            props.push(Prop { key: "callee".into(), val: PVal::Data(callee.clone()), attrs: WRITABLE | CONFIGURABLE });
+        }
+        let mapped = if self.mapped_arguments[fid] { args.len().min(self.nparams[fid]) } else { 0 };
+        s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Arguments { strict, mapped } })
     }
 
     /// The ops rebuilding the suspended generator activation `f` as a runtime
@@ -4095,7 +4149,88 @@ fn builtin_typeof(g: &str) -> Option<&'static str> {
     }
 }
 
+/// The elements of an array-like whose list this model knows
+/// (CreateListFromArrayLike): an array's elements (a hole reads `undefined`),
+/// or an arguments object's while its `length` is a static index and every
+/// element below it a data property (or absent: `undefined`).
+fn array_like_elems(heap: &Heap, a: usize) -> Option<Vec<Abs>> {
+    match &heap[&a] {
+        HeapObj::Array(xs) => Some(xs.elems.clone()),
+        o @ HeapObj::Object { class: ObjClass::Arguments { .. }, .. } => {
+            let n = match o.own("length")? {
+                Prop { val: PVal::Data(Abs::Num(n)), .. } => n.as_index()?,
+                _ => return None,
+            };
+            (0..n)
+                .map(|i| match o.own(&i.to_string()) {
+                    None => Some(Abs::Undef),
+                    Some(Prop { val: PVal::Data(v), .. }) => Some(v.clone()),
+                    Some(_) => None,
+                })
+                .collect()
+        }
+        _ => None,
+    }
+}
+
+/// A primitive key of an ordinary object or function, as the property key
+/// it names (ToPropertyKey): `o[0]` is `o["0"]`. Other keys and bases are
+/// returned as they are.
+fn object_key(heap: &Heap, base: &Abs, key: Abs) -> Abs {
+    let Abs::Ref(a) = base else { return key };
+    if !matches!(heap.get(a), Some(HeapObj::Object { .. } | HeapObj::Closure { .. })) {
+        return key;
+    }
+    match key {
+        Abs::Num(n) => Abs::Str(n.to_js_string()),
+        Abs::Bool(b) => Abs::Str(b.to_string()),
+        Abs::Null => Abs::Str("null".into()),
+        Abs::Undef => Abs::Str("undefined".into()),
+        k => k,
+    }
+}
+
+/// Is `v` `%ThrowTypeError%`?
+fn is_thrower(heap: &Heap, v: &Abs) -> bool {
+    matches!(v, Abs::Ref(t) if matches!(heap.get(t), Some(HeapObj::Builtin { kind, .. }) if kind == "%ThrowTypeError%"))
+}
+
+/// Is `a` an arguments object?
+fn is_arguments_obj(heap: &Heap, a: usize) -> bool {
+    matches!(&heap[&a], HeapObj::Object { class: ObjClass::Arguments { .. }, .. })
+}
+
+/// Deleting or redefining a mapped element of an arguments object would
+/// unmap it from its parameter, which the lowerer's model (the parameter
+/// read and written through the object) cannot follow.
+fn assert_unmapped(o: &HeapObj, k: &str) {
+    if let HeapObj::Object { class: ObjClass::Arguments { mapped, .. }, .. } = o {
+        if k.parse::<usize>().is_ok_and(|i| i < *mapped && i.to_string() == k) {
+            panic!(
+                "deleting or redefining element {k} of a mapped arguments object (a sloppy function \
+                 with simple parameters, whose elements alias the parameters) is not supported"
+            );
+        }
+    }
+}
+
+/// `%ThrowTypeError%`, the getter and setter of a strict arguments object's
+/// `callee`: read from a fresh strict arguments object.
+fn throw_type_error_expr() -> RExpr {
+    let gopd = RExpr::Get(Box::new(RExpr::Global("Object".into())), "getOwnPropertyDescriptor".into());
+    let args = RExpr::Call(Box::new(RExpr::Global(STRICT_ARGUMENTS_HELPER.into())), vec![]);
+    RExpr::Get(Box::new(RExpr::Call(Box::new(gopd), vec![args, RExpr::Str("callee".into())])), "get".into())
+}
+
+/// Residual helpers returning a fresh (empty) arguments object: sloppy (its
+/// `callee` the helper) and strict. Codegen defines whichever is used.
+pub const SLOPPY_ARGUMENTS_HELPER: &str = "__pe_args";
+pub const STRICT_ARGUMENTS_HELPER: &str = "__pe_strictArgs";
+
 fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
+    if kind == "%ThrowTypeError%" {
+        return Some(throw_type_error_expr());
+    }
     let (base, method) = kind.split_once(".prototype.")?;
     // %TypedArray%.prototype, which every typed array prototype inherits.
     if base == "TypedArray" {
@@ -4343,8 +4478,8 @@ fn skel_of(heap: &Heap, v: &Abs, depth: usize) -> Skel {
 fn pure_growth(old: &HeapObj, new: &HeapObj) -> bool {
     match (old, new) {
         (HeapObj::Array(a), HeapObj::Array(b)) => b.len() > a.len() && b[..a.len()] == a[..],
-        (HeapObj::Object { props: a, proto: pa }, HeapObj::Object { props: b, proto: pb }) => {
-            pa == pb && b.len() > a.len() && a.iter().all(|p| b.contains(p))
+        (HeapObj::Object { props: a, proto: pa, class: ca }, HeapObj::Object { props: b, proto: pb, class: cb }) => {
+            pa == pb && ca == cb && b.len() > a.len() && a.iter().all(|p| b.contains(p))
         }
         (HeapObj::Builtin { kind: k1, data: a }, HeapObj::Builtin { kind: k2, data: b }) => {
             k1 == k2 && b.len() > a.len() && b[..a.len()] == a[..]
@@ -4369,7 +4504,14 @@ fn obj_cell_labels(o: &HeapObj) -> Vec<String> {
             }
         }
     }
-    out.push("[[Prototype]]".to_string());
+    // (The class rides on the prototype's label, so objects of different
+    // classes never share a shape.)
+    match o {
+        HeapObj::Object { class: ObjClass::Arguments { strict, mapped }, .. } => {
+            out.push(format!("[[Prototype]] Arguments {strict} {mapped}"))
+        }
+        _ => out.push("[[Prototype]]".to_string()),
+    }
     out
 }
 
@@ -5269,6 +5411,7 @@ impl Client for Js {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let i = s.top_mut().ostack.pop().unwrap();
                 let a = s.top_mut().ostack.pop().unwrap();
+                let i = object_key(&s.heap, &a, i);
                 // A modeled typed array with a static index: the value converts
                 // to the element type (always, as `ToNumber`; it is stored
                 // only at a valid index).
@@ -5386,6 +5529,7 @@ impl Client for Js {
             Instr::DeleteIndexOp => {
                 let i = s.top_mut().ostack.pop().unwrap();
                 let a = s.top_mut().ostack.pop().unwrap();
+                let i = object_key(&s.heap, &a, i);
                 let served = matches!(&a, Abs::Ref(_)) && self.index_is_static(s, &a, &i);
                 match a {
                     // Static array/object with a static, type-matched index: a
@@ -5398,6 +5542,7 @@ impl Client for Js {
                                 elems.delete(n);
                             }
                             (o @ HeapObj::Object { .. }, Abs::Str(k)) => {
+                                assert_unmapped(o, k);
                                 if let Some(props) = o.props_mut() {
                                     props.retain(|p| p.key != *k);
                                 }
@@ -5496,6 +5641,7 @@ impl Client for Js {
             Instr::GetIndex => {
                 let i = s.top_mut().ostack.pop().unwrap();
                 let a = s.top_mut().ostack.pop().unwrap();
+                let i = object_key(&s.heap, &a, i);
                 // If the abstract heap can't serve this index statically (a
                 // dynamic index, or a type-mismatched key like `arr["x"]` /
                 // `obj[5]`), the container and the index escape and the read
@@ -5682,7 +5828,8 @@ impl Client for Js {
             Instr::GetIter => {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let it = match &v {
-                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Array(_)) || ta_view(&s.heap, *a).is_some() => {
+                    // (An arguments object's `@@iterator` is `%Array.prototype.values%`.)
+                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Array(_)) || ta_view(&s.heap, *a).is_some() || is_arguments_obj(&s.heap, *a) => {
                         Some(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![v.clone(), Abs::Num(JsNum::int(0))] })
                     }
                     Abs::Str(_) => Some(HeapObj::Builtin {
@@ -5763,9 +5910,9 @@ impl Client for Js {
                 let arr = s.top_mut().ostack.pop().unwrap();
                 let parent = s.top_mut().ostack.pop().unwrap();
                 match &arr {
-                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Array(_)) => {
-                        let HeapObj::Array(args) = s.heap[a].clone() else { unreachable!() };
-                        self.super_call(s, parent, args.elems, pc, out)
+                    Abs::Ref(a) if array_like_elems(&s.heap, *a).is_some() => {
+                        let args = array_like_elems(&s.heap, *a).unwrap();
+                        self.super_call(s, parent, args, pc, out)
                     }
                     _ => {
                         let mut escaped = std::collections::HashSet::new();
@@ -5870,7 +6017,8 @@ impl Client for Js {
                             }
                         }
                     }
-                    if let (Abs::Str(k), Abs::Ref(addr)) = (&operands[0], &operands[1]) {
+                    let key = object_key(&s.heap, &operands[1], operands[0].clone());
+                    if let (Abs::Str(k), Abs::Ref(addr)) = (&key, &operands[1]) {
                         if matches!(&s.heap[addr], HeapObj::Object { .. } | HeapObj::Closure { .. }) {
                             if k == "prototype" {
                                 self.ensure_prototype(s, *addr);
@@ -6205,6 +6353,11 @@ impl Client for Js {
             }
         }
         self.materialize_with_fields(&mut g, &slots, &fields, out);
+        // An escaped object is garbage now (its references became its runtime
+        // variable): left in the heap, a later freeze would still find the
+        // pending reads it held (reading a variable the loop has not assigned
+        // yet on entry).
+        g.gc();
         g
     }
 }
@@ -6594,6 +6747,91 @@ impl Js {
         }
     }
 
+    /// A fresh arguments object of `elems` (sloppy or strict), from a residual
+    /// helper that returns its `arguments`.
+    fn arguments_shell(strict: bool, elems: Vec<RExpr>) -> RExpr {
+        let helper = if strict { STRICT_ARGUMENTS_HELPER } else { SLOPPY_ARGUMENTS_HELPER };
+        RExpr::Call(Box::new(RExpr::Global(helper.into())), elems)
+    }
+
+    /// The ops that make the arguments shell `dst` (holding the first
+    /// `npassed` elements, its `length` `npassed`, its `callee` the helper or
+    /// `%ThrowTypeError%`) into the arguments object `o`: each other own
+    /// property set or defined, `length`/`callee` redefined unless they
+    /// already match, deleted if `o` lacks them; its prototype if changed.
+    /// `kids` are `o`'s materialized children.
+    fn arguments_props(&self, dst: usize, addr: usize, o: &HeapObj, kids: &[RExpr], npassed: usize, heap: &Heap) -> Vec<Op> {
+        let HeapObj::Object { props, proto, class: ObjClass::Arguments { strict, .. } } = o else {
+            unreachable!("not an arguments object")
+        };
+        let thrower = |v: &Abs| is_thrower(heap, v);
+        let mut out = Vec::new();
+        let mut k = 0;
+        let mut define = |out: &mut Vec<Op>, i: usize, key: &str, fields: Vec<(String, RExpr)>| {
+            let desc = self.aux_var(1, addr, i);
+            out.push(Op::NewObject { dst: desc, fields });
+            let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
+            out.push(Op::Eval {
+                dst: self.aux_var(2, addr, i),
+                expr: RExpr::Call(Box::new(define), vec![RExpr::Var(dst), RExpr::Str(key.to_string()), RExpr::Var(desc)]),
+            });
+        };
+        for (i, p) in props.iter().enumerate() {
+            let flags = |attrs: u8| {
+                vec![
+                    ("enumerable".to_string(), RExpr::Bool(attrs & ENUMERABLE != 0)),
+                    ("configurable".to_string(), RExpr::Bool(attrs & CONFIGURABLE != 0)),
+                ]
+            };
+            match &p.val {
+                PVal::Data(v) => {
+                    let val = kids[k].clone();
+                    k += 1;
+                    if i < npassed {
+                        continue;
+                    }
+                    let fresh_length = p.key == "length" && p.attrs == WRITABLE | CONFIGURABLE && *v == Abs::Num(JsNum::int(npassed as i64));
+                    if fresh_length {
+                        continue;
+                    }
+                    let own = matches!(p.key.as_str(), "length" | "callee");
+                    // (The shell's own `length`, and a sloppy one's `callee`,
+                    // are writable, configurable, not enumerable: assigning
+                    // keeps that.)
+                    let shell_attrs = p.key == "length" || (p.key == "callee" && !*strict);
+                    if (p.attrs == DEFAULT_ATTRS && !own) || (shell_attrs && p.attrs == WRITABLE | CONFIGURABLE) {
+                        out.push(Op::SetProp { obj: RExpr::Var(dst), key: p.key.clone(), val });
+                        continue;
+                    }
+                    let mut fields = vec![("value".to_string(), val), ("writable".to_string(), RExpr::Bool(p.attrs & WRITABLE != 0))];
+                    fields.extend(flags(p.attrs));
+                    define(&mut out, i, &p.key, fields);
+                }
+                PVal::Accessor { get, set } => {
+                    let (g, st) = (kids[k].clone(), kids[k + 1].clone());
+                    k += 2;
+                    if p.key == "callee" && *strict && p.attrs == 0 && thrower(get) && thrower(set) {
+                        continue;
+                    }
+                    self.escaped_accessors.set(true);
+                    let mut fields = vec![("get".to_string(), g), ("set".to_string(), st)];
+                    fields.extend(flags(p.attrs));
+                    define(&mut out, i, &p.key, fields);
+                }
+            }
+        }
+        for own in ["length", "callee"] {
+            if !props.iter().any(|p| p.key == own) {
+                out.push(Op::DeleteIndex { arr: RExpr::Var(dst), index: RExpr::Str(own.to_string()) });
+            }
+        }
+        if *proto != INTRINSIC_PROTO {
+            let set = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "setPrototypeOf".to_string());
+            out.push(Op::Eval { dst: self.aux_var(3, addr, 0), expr: RExpr::Call(Box::new(set), vec![RExpr::Var(dst), kids[k].clone()]) });
+        }
+        out
+    }
+
     /// The shell of a non-plain ordinary object: `Object.create(proto)`.
     fn object_shell(&self, dst: usize, proto: &Abs, proto_r: RExpr) -> Op {
         if *proto == INTRINSIC_PROTO {
@@ -6776,7 +7014,10 @@ impl Js {
                         if matches!(lookup_prop(&s.heap, *addr, "toString"), Found::Unknown)
                             && matches!(lookup_prop(&s.heap, *addr, "valueOf"), Found::Unknown) =>
                     {
-                        "[object Object]".to_string()
+                        match &s.heap[addr] {
+                            HeapObj::Object { class: ObjClass::Arguments { .. }, .. } => "[object Arguments]".to_string(),
+                            _ => "[object Object]".to_string(),
+                        }
                     }
                     _ => {
                         on_stack.remove(addr);
@@ -7829,10 +8070,7 @@ impl Js {
                                     "call" => Some(args.iter().skip(1).cloned().collect()),
                                     "apply" => match args.get(1) {
                                         None | Some(Abs::Undef) | Some(Abs::Null) => Some(vec![]),
-                                        Some(Abs::Ref(a)) => match &s.heap[a] {
-                                            HeapObj::Array(xs) => Some(xs.elems.clone()),
-                                            _ => None,
-                                        },
+                                        Some(Abs::Ref(a)) => array_like_elems(&s.heap, *a),
                                         _ => None,
                                     },
                                     _ => None,
@@ -7858,10 +8096,7 @@ impl Js {
                                 "call" => Some(args.iter().skip(1).cloned().collect()),
                                 "apply" => match args.get(1) {
                                     None | Some(Abs::Undef) | Some(Abs::Null) => Some(vec![]),
-                                    Some(Abs::Ref(a)) => match &s.heap[a] {
-                                        HeapObj::Array(xs) => Some(xs.elems.clone()),
-                                        _ => None,
-                                    },
+                                    Some(Abs::Ref(a)) => array_like_elems(&s.heap, *a),
                                     _ => None,
                                 },
                                 _ => None,
@@ -7942,10 +8177,7 @@ impl Js {
             if matches!(&**obj, RExpr::Global(g) if g == "Reflect") && self.pristine("Reflect") {
                 let arr_of = |s: &State, v: Option<&Abs>| -> Option<Vec<Abs>> {
                     match v? {
-                        Abs::Ref(a) => match &s.heap[a] {
-                            HeapObj::Array(xs) => Some(xs.elems.clone()),
-                            _ => None,
-                        },
+                        Abs::Ref(a) => array_like_elems(&s.heap, *a),
                         _ => None,
                     }
                 };
@@ -8290,6 +8522,12 @@ impl Js {
             self.sync_globals(s, true, out);
             let fref = RExpr::FnRef { rfid, caps: vec![] };
             let mut call_args = caps;
+            if self.args_var(fid, rfid).is_some() {
+                // The call's arguments object, explicitly.
+                let a = self.new_arguments(s, fid, &args, &callee);
+                self.creation_pc.borrow_mut().insert(a, pc);
+                call_args.push(self.operand_rexpr(s, &Abs::Ref(a), &mut escaped, out));
+            }
             call_args.extend(arg_rs);
             let expr = match this_r {
                 None => RExpr::Call(Box::new(fref), call_args),
@@ -8331,7 +8569,8 @@ impl Js {
         // (an array-like the body reads via `.length` / `[i]`) before the args
         // are moved into the param slots.
         if let Some(aslot) = self.arguments_slot[fid] {
-            let addr = s.alloc(HeapObj::Array(ArrayObj::from(args.clone())));
+            let addr = self.new_arguments(s, fid, &args, &callee);
+            self.creation_pc.borrow_mut().insert(addr, pc);
             if aslot < locals.len() {
                 locals[aslot] = Abs::Ref(addr);
             }
@@ -8521,7 +8760,7 @@ impl Js {
                             return None;
                         }
                     }
-                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p });
+                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary });
                     self.creation_pc.borrow_mut().insert(o, pc);
                     Some(Abs::Ref(o))
                 }
@@ -8572,6 +8811,7 @@ impl Js {
                     return None;
                 }
                 let k = self.prop_key_static(s, &arg(1))?;
+                assert_unmapped(&s.heap[&o], &k);
                 let Abs::Ref(d) = arg(2) else { return None };
                 let HeapObj::Object { props: dp, .. } = &s.heap[&d] else { return None };
                 // Only a plain descriptor's own data fields.
@@ -8962,7 +9202,7 @@ impl Js {
                 }
             }
             // (A match's `groups` object has no prototype.)
-            let g = s.alloc(HeapObj::Object { props, proto: Abs::Null });
+            let g = s.alloc(HeapObj::Object { props, proto: Abs::Null, class: ObjClass::Ordinary });
             self.creation_pc.borrow_mut().insert(g, pc);
             Abs::Ref(g)
         } else {
@@ -9315,6 +9555,7 @@ impl Js {
                 HeapObj::Array(_) => Some(Abs::Str("[object Array]".into())),
                 HeapObj::Closure { .. } => Some(Abs::Str("[object Function]".into())),
                 // (`Symbol.toStringTag` is not modeled; a modeled object has none.)
+                HeapObj::Object { class: ObjClass::Arguments { .. }, .. } => Some(Abs::Str("[object Arguments]".into())),
                 HeapObj::Object { .. } => Some(Abs::Str("[object Object]".into())),
                 HeapObj::Builtin { .. } => None,
             },
@@ -9502,7 +9743,7 @@ impl Js {
                             }
                             _ => INTRINSIC_PROTO,
                         };
-                        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto });
+                        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary });
                         self.creation_pc.borrow_mut().insert(obj, pc);
                         let nt = s.top().new_target.clone();
                         s.top_mut().ostack.push(parent.clone());
@@ -9560,6 +9801,7 @@ impl Js {
                     // (An array, or a typed array: its elements.)
                     let xs: Vec<Abs> = match &s.heap[arr] {
                         HeapObj::Array(xs) => xs.elems.clone(),
+                        HeapObj::Object { .. } => array_like_elems(&s.heap, *arr)?,
                         HeapObj::Builtin { kind, .. } if kind == "TypedArray" => {
                             let (_, buf, off, len) = ta_view(&s.heap, *arr)?;
                             let HeapObj::Builtin { data: bd, .. } = &s.heap[&buf] else { return None };
@@ -9761,7 +10003,7 @@ impl Js {
                                 }
                                 _ => INTRINSIC_PROTO,
                             };
-                            let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto });
+                            let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary });
                             self.creation_pc.borrow_mut().insert(obj, pc);
                             let callee_v = callee.clone();
                             s.top_mut().ostack.push(callee);
@@ -9988,7 +10230,14 @@ impl Js {
                 let f = (**f).clone();
                 let rfid = self.residual_fn_for(f.func);
                 let n = self.ncaptured[f.func] + self.nparams[f.func];
-                let args: Vec<RExpr> = f.locals[..n].iter().map(|v| self.mat_inline(v, heap, out, seen)).collect();
+                let mut args: Vec<RExpr> = f.locals[..n].iter().map(|v| self.mat_inline(v, heap, out, seen)).collect();
+                // (A generator capturing and reading `arguments` takes the
+                // activation's arguments object after its captures.)
+                if self.args_var(f.func, rfid).is_some() {
+                    let a = self.arguments_slot[f.func].map_or(Abs::Undef, |s| f.locals[s].clone());
+                    let a = self.mat_inline(&a, heap, out, seen);
+                    args.insert(self.ncaptured[f.func], a);
+                }
                 let this = self.mat_inline(&f.this, heap, out, seen);
                 let mut call_args = vec![this];
                 call_args.extend(args);
@@ -10020,6 +10269,24 @@ impl Js {
                     })
                     .collect();
                 out.push(Op::NewObject { dst, fields: rf });
+            }
+            o @ HeapObj::Object { class: ObjClass::Arguments { strict, .. }, .. } => {
+                // A fresh arguments object of the leading elements, then the
+                // rest of what differs from one.
+                let (o, strict) = (o.clone(), *strict);
+                let kids: Vec<RExpr> = o
+                    .children()
+                    .into_iter()
+                    .map(|c| if is_thrower(heap, c) { throw_type_error_expr() } else { self.mat_inline(c, heap, out, seen) })
+                    .collect();
+                let props = o.props().unwrap();
+                let npassed = props
+                    .iter()
+                    .enumerate()
+                    .take_while(|(i, p)| p.key == i.to_string() && p.attrs == DEFAULT_ATTRS && matches!(p.val, PVal::Data(_)))
+                    .count();
+                out.push(Op::Eval { dst, expr: Js::arguments_shell(strict, kids[..npassed].to_vec()) });
+                out.extend(self.arguments_props(dst, addr, &o, &kids, npassed, heap));
             }
             o @ HeapObj::Object { proto, .. } => {
                 let o = o.clone();
@@ -10209,7 +10476,14 @@ impl Js {
                 let f = (**f).clone();
                 let rfid = self.residual_fn_for(f.func);
                 let n = self.ncaptured[f.func] + self.nparams[f.func];
-                let args: Vec<RExpr> = f.locals[..n].iter().map(|v| self.mat_value(v, heap, shells, fills, seen)).collect();
+                let mut args: Vec<RExpr> = f.locals[..n].iter().map(|v| self.mat_value(v, heap, shells, fills, seen)).collect();
+                // (A generator capturing and reading `arguments` takes the
+                // activation's arguments object after its captures.)
+                if self.args_var(f.func, rfid).is_some() {
+                    let a = self.arguments_slot[f.func].map_or(Abs::Undef, |s| f.locals[s].clone());
+                    let a = self.mat_value(&a, heap, shells, fills, seen);
+                    args.insert(self.ncaptured[f.func], a);
+                }
                 let this = self.mat_value(&f.this, heap, shells, fills, seen);
                 let mut call_args = vec![this];
                 call_args.extend(args);
@@ -10231,6 +10505,17 @@ impl Js {
             HeapObj::Generator { .. } => panic!(
                 "a running generator object reaching runtime code (from inside its own activation) is not supported yet"
             ),
+            o @ HeapObj::Object { class: ObjClass::Arguments { strict, .. }, .. } => {
+                // A fresh arguments object, its elements and the rest filled in.
+                let o = o.clone();
+                shells.push(Op::Eval { dst, expr: Js::arguments_shell(*strict, vec![]) });
+                let kids: Vec<RExpr> = o
+                    .children()
+                    .into_iter()
+                    .map(|c| if is_thrower(heap, c) { throw_type_error_expr() } else { self.mat_value(c, heap, shells, fills, seen) })
+                    .collect();
+                fills.extend(self.arguments_props(dst, addr, &o, &kids, 0, heap));
+            }
             o @ HeapObj::Object { proto, .. } => {
                 let o = o.clone();
                 if o.is_plain_object() {
@@ -11119,9 +11404,7 @@ impl Js {
                     "call" => true,
                     "apply" => match args.get(1) {
                         None | Some(Abs::Null) | Some(Abs::Undef) => true,
-                        Some(Abs::Ref(addr)) => {
-                            matches!(s.heap.get(addr), Some(HeapObj::Array(_)))
-                        }
+                        Some(Abs::Ref(addr)) => array_like_elems(&s.heap, *addr).is_some(),
                         _ => false,
                     },
                     _ => false,
@@ -12479,6 +12762,11 @@ pub fn render_fnref(rfid: usize, caps: &[String]) -> String {
 pub fn residual_cap_var_id(rfid: usize, i: usize) -> usize {
     900_000 + rfid * 64 + i
 }
+/// The residual variable for a residual function's explicit `arguments`
+/// parameter (see `ResidualFn::args_var`): the last id of its capture band.
+pub fn residual_args_var_id(rfid: usize) -> usize {
+    residual_cap_var_id(rfid, 63)
+}
 /// The residual variable name for a residual function's j-th real param.
 pub fn residual_param_var_id(rfid: usize, j: usize) -> usize {
     800_000 + rfid * 64 + j
@@ -12553,6 +12841,7 @@ mod tests {
             length: 2,
             slot_names: vec!["node", "env"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12612,6 +12901,7 @@ mod tests {
             length: 1,
             slot_names: vec!["input"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12652,6 +12942,7 @@ mod tests {
             length: 2,
             slot_names: vec!["node", "env"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12717,6 +13008,7 @@ mod tests {
             length: 1,
             slot_names: vec!["input"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12764,6 +13056,7 @@ mod tests {
             length: 1,
             slot_names: vec!["x", "r"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12809,6 +13102,7 @@ mod tests {
             length: 1,
             slot_names: vec!["a"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12851,6 +13145,7 @@ mod tests {
             length: 1,
             slot_names: vec!["x"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12864,6 +13159,7 @@ mod tests {
             length: 2,
             slot_names: vec!["xs", "f", "result", "i"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12888,6 +13184,7 @@ mod tests {
             length: 1,
             slot_names: vec!["a"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12931,6 +13228,7 @@ mod tests {
             length: 1,
             slot_names: vec!["n", "r", "i"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12981,6 +13279,7 @@ mod tests {
             length: 1,
             slot_names: vec!["x"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -12994,6 +13293,7 @@ mod tests {
             length: 2,
             slot_names: vec!["xs", "pred", "result", "i"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13023,6 +13323,7 @@ mod tests {
             length: 1,
             slot_names: vec!["a"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13162,6 +13463,7 @@ mod tests {
             length: 6,
             slot_names: vec!["node", "tape", "ptr", "out", "input", "inptr", "i", "r"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -13238,6 +13540,7 @@ mod tests {
             length: 1,
             slot_names: vec!["input", "tape", "out", "input_arr", "r"],
             arguments_slot: None,
+            mapped_arguments: false,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,

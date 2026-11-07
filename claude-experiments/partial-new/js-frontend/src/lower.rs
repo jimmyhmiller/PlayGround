@@ -193,11 +193,41 @@ struct DeclFn {
 }
 
 /// A bound name's residual slot plus whether it is BOXED (a `{value}` cell, for
-/// capture-by-reference).
+/// capture-by-reference). A MAPPED parameter (`mapped: Some(i)`, of a sloppy
+/// function with simple parameters whose `arguments` aliases them) is boxed
+/// too: its cell is the arguments object itself, at key `i`, when the call
+/// passed that argument (else a `{i: value}` holder).
 #[derive(Clone, Copy)]
 struct Binding {
     slot: usize,
     boxed: bool,
+    mapped: Option<u32>,
+}
+
+impl Binding {
+    /// The property of a boxed binding's cell that holds its value.
+    fn key(&self) -> String {
+        match self.mapped {
+            Some(i) => i.to_string(),
+            None => "value".to_string(),
+        }
+    }
+    /// Read the binding (through its cell if boxed).
+    fn read(&self) -> Expr {
+        if self.boxed {
+            Expr::Get(Box::new(Expr::Var(self.slot)), self.key())
+        } else {
+            Expr::Var(self.slot)
+        }
+    }
+    /// Write `value` to the binding (through its cell if boxed).
+    fn write(&self, value: Expr) -> Stmt {
+        if self.boxed {
+            Stmt::SetProp(Expr::Var(self.slot), self.key(), value)
+        } else {
+            Stmt::Set(self.slot, value)
+        }
+    }
 }
 
 /// Per-function lowering state: a lexical stack of name→binding scopes.
@@ -244,6 +274,8 @@ struct FnCtx {
     /// `arguments` object. The engine fills it with the actual call args on the
     /// inline path.
     arguments_slot: Option<usize>,
+    /// The parameters alias `arguments` (see `Binding::mapped`).
+    mapped_arguments: bool,
     /// Set when lowering a class constructor.
     ctor: Option<CtorInfo>,
     /// The binding name an anonymous function or class being lowered right
@@ -347,6 +379,7 @@ impl FnCtx {
             block_fns: HashSet::new(),
             annex_b: HashSet::new(),
             arguments_slot: None,
+            mapped_arguments: false,
             ctor: None,
             name_hint: None,
             iter_stack: Vec::new(),
@@ -401,7 +434,7 @@ impl FnCtx {
         let slot = self.next_slot;
         self.next_slot += 1;
         self.max_slot = self.max_slot.max(self.next_slot);
-        self.scopes.last_mut().unwrap().insert(name.to_string(), Binding { slot, boxed });
+        self.scopes.last_mut().unwrap().insert(name.to_string(), Binding { slot, boxed, mapped: None });
         slot
     }
     /// Declare (or reuse) a `var` in the *function* scope. `var` is
@@ -415,7 +448,7 @@ impl FnCtx {
         let slot = self.next_slot;
         self.next_slot += 1;
         self.max_slot = self.max_slot.max(self.next_slot);
-        self.scopes[0].insert(name.to_string(), Binding { slot, boxed });
+        self.scopes[0].insert(name.to_string(), Binding { slot, boxed, mapped: None });
         slot
     }
     fn resolve(&self, name: &str) -> Option<usize> {
@@ -504,7 +537,7 @@ impl Compiler {
             let length = self.decls[i].function.as_ref().map_or(0, |f| {
                 expected_argument_count(&f.params.iter().map(|p| p.pat.clone()).collect::<Vec<_>>())
             });
-            let (nslots, nparams, arguments_slot, body) = match self.decls[i].function.clone() {
+            let (nslots, nparams, (arguments_slot, mapped_arguments), body) = match self.decls[i].function.clone() {
                 Some(func) => self.lower_fn(&func)?,
                 None => {
                     let stmts = self.decls[i].module_body.clone().unwrap();
@@ -519,6 +552,7 @@ impl Compiler {
                 length,
                 slot_names: vec![],
                 arguments_slot,
+                mapped_arguments,
                 kind: if self.decls[i].function.as_ref().is_some_and(|f| f.is_generator) {
                     FnKind::Generator
                 } else {
@@ -535,13 +569,13 @@ impl Compiler {
     /// Lower the program's top-level statements as the body of a synthetic
     /// `main(input)` (the engine entry). `input` is the one dynamic value; the
     /// top-level `var`s and code run in order.
-    fn lower_module_main(&mut self, stmts: &[ast::Stmt]) -> R<(usize, usize, Option<usize>, Vec<Stmt>)> {
+    fn lower_module_main(&mut self, stmts: &[ast::Stmt]) -> R<(usize, usize, (Option<usize>, bool), Vec<Stmt>)> {
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.strict = self.strict_now;
         let pname = if self.script_input { SCRIPT_INPUT } else { "input" };
         let input = ast::Pat::Ident(ast::BindingIdent::from(ast::Ident::new_no_ctxt(pname.into(), Default::default())));
         let body = self.lower_function_body(&mut ctx, &[&input], stmts, false)?;
-        Ok((ctx.max_slot.max(1), 1, ctx.arguments_slot, body))
+        Ok((ctx.max_slot.max(1), 1, (ctx.arguments_slot, ctx.mapped_arguments), body))
     }
 
     /// Set up a function's scope and lower its body: parameters (after any
@@ -567,6 +601,38 @@ impl Compiler {
             })
             .collect();
         ctx.boxed_set = boxed_locals(&info, &param_names, &fn_decl_names(stmts));
+        // Sloppy code with simple parameters: `arguments[i]` and parameter
+        // `i` are one variable while the call passed that argument. That is
+        // only observable when a parameter is assigned or `arguments` is
+        // used other than read; then each parameter lives in a cell that is
+        // the arguments object itself (see `Binding::mapped`).
+        let simple_params = params.iter().all(|p| matches!(p, ast::Pat::Ident(_)));
+        if info.uses_arguments && info.assigned.contains("arguments") {
+            return Err("assigning to `arguments` is not supported".into());
+        }
+        let mapped = !is_arrow
+            && !ctx.strict
+            && simple_params
+            && !params.is_empty()
+            && info.uses_arguments
+            && {
+                let usage = scope::arguments_use(stmts);
+                let mapped = usage.escapes || param_names.iter().any(|n| info.assigned.contains(*n));
+                if mapped && usage.deletes {
+                    return Err(
+                        "deleting an element of a mapped arguments object (a sloppy function with simple \
+                         parameters, whose elements alias the parameters) is not supported"
+                            .into(),
+                    );
+                }
+                mapped
+            };
+        if mapped {
+            for n in &param_names {
+                ctx.boxed_set.remove(*n);
+            }
+            ctx.mapped_arguments = true;
+        }
         let mut complex_params: Vec<(usize, usize, &ast::Pat)> = Vec::new();
         for (i, p) in params.iter().enumerate() {
             match p {
@@ -624,6 +690,34 @@ impl Compiler {
             body.push(Stmt::Let(slot, Expr::This));
         }
         body.extend(self.boxed_cell_stmts(ctx));
+        if info.uses_arguments && !is_arrow {
+            // `arguments` is a binding of the function arrows inside capture.
+            let aslot = ctx.arguments_slot_or_reserve();
+            ctx.scopes[0].insert("arguments".to_string(), Binding { slot: aslot, boxed: false, mapped: None });
+            if mapped {
+                // A parameter's cell: `arguments` if the call passed it,
+                // else a holder of its (`undefined`) value.
+                for (i, n) in param_names.iter().enumerate() {
+                    let Some(b) = ctx.scopes[0].get(*n).copied() else { continue };
+                    // (A repeated name binds its last occurrence.)
+                    if param_names[i + 1..].contains(n) {
+                        continue;
+                    }
+                    let key = i.to_string();
+                    body.push(Stmt::Let(b.slot, Expr::Object(vec![(key, Expr::Var(b.slot))])));
+                    body.push(Stmt::If(
+                        Expr::Bin(
+                            Bop::Lt,
+                            Box::new(Expr::Num(JsNum::int(i as i64))),
+                            Box::new(Expr::Get(Box::new(Expr::Var(aslot)), "length".into())),
+                        ),
+                        vec![Stmt::Set(b.slot, Expr::Var(aslot))],
+                        vec![],
+                    ));
+                    ctx.scopes[0].insert(n.to_string(), Binding { slot: b.slot, boxed: true, mapped: Some(i as u32) });
+                }
+            }
+        }
         for (i, slot, p) in complex_params {
             match p {
                 ast::Pat::Rest(r) => {
@@ -708,8 +802,7 @@ impl Compiler {
     /// implicit global).
     fn assign_name(&mut self, name: &str, value: Expr, ctx: &mut FnCtx, out: &mut Vec<Stmt>) {
         match ctx.resolve_binding(name) {
-            Some(b) if b.boxed => out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value)),
-            Some(b) => out.push(Stmt::Set(b.slot, value)),
+            Some(b) => out.push(b.write(value)),
             None => out.push(Stmt::SetGlobal(name.to_string(), value)),
         }
     }
@@ -725,12 +818,8 @@ impl Compiler {
                 let name = b.id.sym.to_string();
                 match kind {
                     BindKind::Var => {
-                        let slot = ctx.declare_var(&name);
-                        if ctx.boxed_set.contains(&name) {
-                            out.push(Stmt::SetProp(Expr::Var(slot), "value".to_string(), value));
-                        } else {
-                            out.push(Stmt::Set(slot, value));
-                        }
+                        ctx.declare_var(&name);
+                        out.push(ctx.scopes[0][&name].write(value));
                     }
                     BindKind::Lexical => self.bind_lexical(&name, value, ctx, out)?,
                     BindKind::Assign => self.assign_name(&name, value, ctx, out),
@@ -1360,7 +1449,7 @@ impl Compiler {
         let class_slot = ctx.declare_boxed("%class", false);
         // The class name inside the class body refers to the constructor.
         if let Some(n) = name {
-            ctx.scopes.last_mut().unwrap().insert(n.to_string(), Binding { slot: class_slot, boxed: false });
+            ctx.scopes.last_mut().unwrap().insert(n.to_string(), Binding { slot: class_slot, boxed: false, mapped: None });
         }
         let (params, body): (Vec<ast::Pat>, Vec<ast::Stmt>) = match ctor {
             Some(c) => {
@@ -1404,7 +1493,7 @@ impl Compiler {
                 ast::ClassMember::Method(m) => {
                     let home = if m.is_static { class_slot } else { proto_slot };
                     ctx.push();
-                    ctx.scopes.last_mut().unwrap().insert("%home".into(), Binding { slot: home, boxed: false });
+                    ctx.scopes.last_mut().unwrap().insert("%home".into(), Binding { slot: home, boxed: false, mapped: None });
                     let key = self.lower_prop_key(&m.key, ctx)?;
                     let params: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
                     let body = m.function.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
@@ -1432,7 +1521,7 @@ impl Compiler {
         // Static fields, in order, with `this` the class.
         for p in static_fields {
             ctx.push();
-            ctx.scopes.last_mut().unwrap().insert(scope::LEXICAL_THIS.into(), Binding { slot: class_slot, boxed: false });
+            ctx.scopes.last_mut().unwrap().insert(scope::LEXICAL_THIS.into(), Binding { slot: class_slot, boxed: false, mapped: None });
             let key = self.lower_prop_key(&p.key, ctx)?;
             let value = match &p.value {
                 Some(v) => self.lower_expr(v, ctx)?,
@@ -1504,11 +1593,7 @@ impl Compiler {
             let b = ctx
                 .resolve_binding(&name)
                 .expect("fn-decl slot declared by hoist_fn_decls");
-            if b.boxed {
-                out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), closure));
-            } else {
-                out.push(Stmt::Set(b.slot, closure));
-            }
+            out.push(b.write(closure));
         }
         Ok(out)
     }
@@ -1575,8 +1660,8 @@ impl Compiler {
     }
 
     /// Lower a function (declaration or lifted expression). Returns
-    /// (nslots, nparams, arguments_slot, body).
-    fn lower_fn(&mut self, function: &ast::Function) -> R<(usize, usize, Option<usize>, Vec<Stmt>)> {
+    /// (nslots, nparams, (arguments_slot, mapped_arguments), body).
+    fn lower_fn(&mut self, function: &ast::Function) -> R<(usize, usize, (Option<usize>, bool), Vec<Stmt>)> {
         let block = match &function.body {
             Some(b) => b,
             None => return Err("function without a body".into()),
@@ -1588,7 +1673,7 @@ impl Compiler {
         let params: Vec<&ast::Pat> = function.params.iter().map(|p| &p.pat).collect();
         let nparams = params.len();
         let body = self.lower_function_body(&mut ctx, &params, &block.stmts, false)?;
-        Ok((ctx.max_slot.max(nparams), nparams, ctx.arguments_slot, body))
+        Ok((ctx.max_slot.max(nparams), nparams, (ctx.arguments_slot, ctx.mapped_arguments), body))
     }
 
     /// Lift an arrow / function expression to a top-level function via closure
@@ -1640,6 +1725,10 @@ impl Compiler {
                 (n, boxed)
             })
             .collect();
+        // A captured mapped parameter's cell is read at its index, not
+        // `value` (the closure's source cannot be emitted as is then).
+        let capture_mapped: Vec<Option<u32>> =
+            captures.iter().map(|(n, _)| enclosing.resolve_binding(n).and_then(|b| b.mapped)).collect();
 
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.ctor = opts.ctor;
@@ -1656,8 +1745,11 @@ impl Compiler {
                 ArrowBody::BlockOwned(st) => yield_in_try_finally(st),
                 _ => false,
             };
-        for (name, boxed) in &captures {
+        for ((name, boxed), mapped) in captures.iter().zip(&capture_mapped) {
             ctx.declare_boxed(name, *boxed); // captured slots first; cell from enclosing
+            if let Some(b) = ctx.scopes.last_mut().unwrap().get_mut(name) {
+                b.mapped = *mapped;
+            }
         }
         let ncaptured = captures.len();
         let nparams = params.len();
@@ -1694,7 +1786,8 @@ impl Compiler {
             }
         };
         let fid = self.decls.len() + self.lifted.len();
-        self.lifted_sources.push(opts.source.clone().map(|node| FnSource {
+        let source = if capture_mapped.iter().any(|m| m.is_some()) { None } else { opts.source.clone() };
+        self.lifted_sources.push(source.map(|node| FnSource {
             node,
             captures: captures.clone(),
             globals: globals.clone(),
@@ -1708,6 +1801,7 @@ impl Compiler {
             length: expected_argument_count(params),
             slot_names: vec![],
             arguments_slot: ctx.arguments_slot,
+            mapped_arguments: ctx.mapped_arguments,
             kind,
             is_async: opts.is_async,
             strict: ctx.strict,
@@ -1773,13 +1867,11 @@ impl Compiler {
                     // to the function's `var`.
                     if ctx.annex_b.contains(&name) {
                         let value = match ctx.resolve_binding(&name) {
-                            Some(b) if b.boxed => Expr::Get(Box::new(Expr::Var(b.slot)), "value".to_string()),
-                            Some(b) => Expr::Var(b.slot),
+                            Some(b) => b.read(),
                             None => return Err(format!("internal: block function `{name}` has no binding")),
                         };
                         match ctx.scopes[0].get(&name).copied() {
-                            Some(b) if b.boxed => out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value)),
-                            Some(b) => out.push(Stmt::Set(b.slot, value)),
+                            Some(b) => out.push(b.write(value)),
                             None => return Err(format!("internal: Annex B `var {name}` was not hoisted")),
                         }
                     }
@@ -2026,7 +2118,7 @@ impl Compiler {
             }
             let name = pat_ident(&d.name)?;
             // `var x = c ? a : b` is an `if` (see `lower_cond_assign`).
-            if let (true, Some(e)) = (is_var && !ctx.boxed_set.contains(name), &d.init) {
+            if let (true, Some(e)) = (is_var && !ctx.boxed_set.contains(name) && !ctx.scopes[0].get(name).is_some_and(|b| b.boxed), &d.init) {
                 if is_cond(e) {
                     let slot = ctx.declare_var(name);
                     self.lower_cond_assign(e, ctx, &|v| Stmt::Set(slot, v), out)?;
@@ -2048,14 +2140,10 @@ impl Compiler {
                 // Hoisted: the slot already holds `undefined` (or a `{value}` cell
                 // if boxed), created at function entry; only an explicit
                 // initializer assigns (a bare `var x;` after a write is a no-op).
-                let slot = ctx.declare_var(name);
-                let boxed = ctx.boxed_set.contains(name);
+                ctx.declare_var(name);
+                let b = ctx.scopes[0][name];
                 if let Some(e) = init {
-                    if boxed {
-                        out.push(Stmt::SetProp(Expr::Var(slot), "value".to_string(), e));
-                    } else {
-                        out.push(Stmt::Set(slot, e));
-                    }
+                    out.push(b.write(e));
                 }
             } else {
                 if ctx.boxed_set.contains(name) {
@@ -2255,19 +2343,7 @@ impl Compiler {
                         let b = ctx
                             .resolve_binding(name)
                             .ok_or_else(|| format!("update of unbound variable `{name}`"))?;
-                        if b.boxed {
-                            let cur = Expr::Get(Box::new(Expr::Var(b.slot)), "value".to_string());
-                            out.push(Stmt::SetProp(
-                                Expr::Var(b.slot),
-                                "value".to_string(),
-                                Expr::Bin(op, Box::new(to_num(cur)), one),
-                            ));
-                        } else {
-                            out.push(Stmt::Set(
-                                b.slot,
-                                Expr::Bin(op, Box::new(to_num(Expr::Var(b.slot))), one),
-                            ));
-                        }
+                        out.push(b.write(Expr::Bin(op, Box::new(to_num(b.read())), one)));
                     }
                     ast::Expr::Member(m) => {
                         let obj = self.lower_expr(&m.obj, ctx)?;
@@ -2340,17 +2416,10 @@ impl Compiler {
                     ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(bi)) => {
                         let name = bi.id.sym.as_str();
                         match ctx.resolve_binding(name) {
-                            // boxed: write through the `{value}` cell
-                            Some(b) if b.boxed => {
-                                let value = combine_assign(&op_combine, rhs, || {
-                                    Expr::Get(Box::new(Expr::Var(b.slot)), "value".to_string())
-                                });
-                                out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value));
-                            }
+                            // (a boxed one writes through its cell)
                             Some(b) => {
-                                let value =
-                                    combine_assign(&op_combine, rhs, || Expr::Var(b.slot));
-                                out.push(Stmt::Set(b.slot, value));
+                                let value = combine_assign(&op_combine, rhs, || b.read());
+                                out.push(b.write(value));
                             }
                             // Assignment to an undeclared name = an implicit global
                             // write; passes through to the residual.
@@ -2819,11 +2888,7 @@ impl Compiler {
                         let b = ctx
                             .resolve_binding(name)
                             .ok_or_else(|| format!("update of unbound variable `{name}`"))?;
-                        if b.boxed {
-                            Expr::Get(Box::new(Expr::Var(b.slot)), "value".to_string())
-                        } else {
-                            Expr::Var(b.slot)
-                        }
+                        b.read()
                     }
                     ast::Expr::Member(m) => {
                         let obj = self.lower_expr(&m.obj, ctx)?;
@@ -2860,12 +2925,8 @@ impl Compiler {
 
     fn lower_ident(&self, name: &str, ctx: &mut FnCtx) -> R<Expr> {
         if let Some(b) = ctx.resolve_binding(name) {
-            // A boxed variable lives in a `{value}` cell; read through it.
-            Ok(if b.boxed {
-                Expr::Get(Box::new(Expr::Var(b.slot)), "value".to_string())
-            } else {
-                Expr::Var(b.slot)
-            })
+            // A boxed variable lives in a cell; read through it.
+            Ok(b.read())
         } else if let Some(&fid) = self.name_to_fid.get(name) {
             Ok(Expr::Func(fid))
         } else if name == "undefined" {

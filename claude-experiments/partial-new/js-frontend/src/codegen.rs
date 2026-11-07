@@ -64,17 +64,18 @@ pub fn program_to_js(
         if !reachable.contains(&rfid) {
             continue;
         }
-        let params: Vec<usize> = rf.param_vars.clone();
+        let mut params: Vec<usize> = rf.param_vars.clone();
+        if let Some(a) = rf.args_var {
+            // (The flat form takes its arguments object after the captures.)
+            params.insert(rf.ncaptured, a);
+        }
         let star = if rf.generator { "*" } else { "" };
         let asy = if rf.is_async { "async " } else { "" };
         let flat = format!("{asy}function{star} __rf{rfid}");
-        // A closure used only as a value, whose body does not read
-        // `arguments` (which would include the captures in the flat form):
-        // the factory holds the body itself.
+        // A closure used only as a value: the factory holds the body itself.
         let nested = rf.used_as_value
             && rf.ncaptured > 0
             && !flat_refs.contains(&rfid)
-            && !program_reads_var(&rf.body, partial::js::ARGUMENTS_VAR_ID)
             && matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator);
         let src = rf.fid.and_then(|f| sources.get(f)).and_then(|o| o.as_ref());
         // A closure used only as a value can be its original source instead.
@@ -149,6 +150,12 @@ pub fn program_to_js(
     let main_head = if vm.main_is_async() { "async function main" } else { "function main" };
     let _ = write!(s, "{}", render_function(main_head, &[input_var], usize::MAX, main_prog, short_names, vm.main_is_strict()));
     // Runtime helpers the residual uses.
+    if s.contains(&format!("{}(", partial::js::STRICT_ARGUMENTS_HELPER)) {
+        s = format!("function {}() {{\n  \"use strict\";\n  return arguments;\n}}\n\n{s}", partial::js::STRICT_ARGUMENTS_HELPER);
+    }
+    if s.contains(&format!("{}(", partial::js::SLOPPY_ARGUMENTS_HELPER)) {
+        s = format!("function {}() {{\n  return arguments;\n}}\n\n{s}", partial::js::SLOPPY_ARGUMENTS_HELPER);
+    }
     if s.contains("__pe_forInKeys(") {
         s = format!(
             "function __pe_forInKeys(o) {{\n  const keys = [];\n  for (const k in o) keys.push(k);\n  return keys;\n}}\n\n{s}"
@@ -211,6 +218,9 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
     if !decls.is_empty() {
         let names: Vec<String> = decls.iter().map(|v| var_js(*v)).collect();
         let _ = writeln!(body, "    let {};", names.join(", "));
+    }
+    if let Some(a) = rf.args_var.filter(|a| program_reads_var(&rf.body, *a)) {
+        let _ = writeln!(body, "    const {} = arguments;", var_js(a));
     }
     body.push_str(&render_blocks(&rf.body, "    ", false));
     SHORT.with(|n| *n.borrow_mut() = None);
@@ -357,7 +367,9 @@ fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
         }
     }
     let params = ps.join(", ");
-    let fwd = format!("__rf{rfid}.call(this, {cs}, ...arguments)");
+    // (A function reading `arguments` gets this one's after its captures.)
+    let pass = if rf.args_var.is_some() { format!("{cs}, arguments") } else { cs.clone() };
+    let fwd = format!("__rf{rfid}.call(this, {pass}, ...arguments)");
     // A strict function's wrapper is strict too (a sloppy one would pass the
     // global object as an undefined `this`).
     let directive = if rf.strict { "\"use strict\";\n  " } else { "" };
@@ -380,11 +392,11 @@ fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
         FnKind::Generator => ("function*", format!("return yield* {fwd};")),
         // Called without `new`, `Reflect.construct` throws its TypeError.
         FnKind::ClassCtor { .. } => {
-            ("function", format!("return Reflect.construct(__rf{rfid}, [{cs}, ...arguments], new.target);"))
+            ("function", format!("return Reflect.construct(__rf{rfid}, [{pass}, ...arguments], new.target);"))
         }
         FnKind::Normal => (
             "function",
-            format!("return new.target ? Reflect.construct(__rf{rfid}, [{cs}, ...arguments], new.target) : {fwd};"),
+            format!("return new.target ? Reflect.construct(__rf{rfid}, [{pass}, ...arguments], new.target) : {fwd};"),
         ),
     };
     let reserved_here = ["Reflect", "arguments", "eval"];

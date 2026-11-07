@@ -35,6 +35,9 @@ pub struct FnInfo {
     pub nested_free: BTreeSet<String>,
     /// Names assigned anywhere inside (including nested functions).
     pub assigned: BTreeSet<String>,
+    /// A non-arrow function whose body (or an arrow inside) refers to its
+    /// own `arguments` object (no binding of that name shadows it).
+    pub uses_arguments: bool,
     /// Names referenced by nested function *declarations* (hoisted: their
     /// closures are created at function entry, before the body runs).
     pub hoisted_free: BTreeSet<String>,
@@ -110,6 +113,7 @@ impl Collector {
     fn finish(self) -> FnInfo {
         let mut free: BTreeSet<String> =
             self.refs.iter().filter(|n| !self.binds.contains(*n)).cloned().collect();
+        let uses_arguments = !self.is_arrow && free.contains("arguments");
         if !self.is_arrow {
             // A non-arrow function binds its own `arguments`.
             free.remove("arguments");
@@ -122,6 +126,7 @@ impl Collector {
             bound: self.binds,
             nested_free: self.nested_free,
             assigned: self.assigned,
+            uses_arguments,
             hoisted_free: self.hoisted_free,
             vars: self.vars,
             top_lexical: self.top_lexical,
@@ -555,4 +560,118 @@ pub fn analyze_function(f: &ast::Function, own_name: Option<&str>) -> FnInfo {
         info.free.remove(n);
     }
     info
+}
+
+/// How a non-arrow function uses its own `arguments` object (arrows inside
+/// share it; nested non-arrow functions have their own).
+#[derive(Default, Debug)]
+pub struct ArgumentsUse {
+    /// Used other than by reading an element or `length`, spreading it, or
+    /// passing it as `apply`'s argument list: written, passed somewhere,
+    /// stored, called through (`arguments[0]()` passes it as `this`).
+    pub escapes: bool,
+    /// `delete arguments[k]` (or any `delete` of one of its properties).
+    pub deletes: bool,
+}
+
+/// Analyze how `stmts` use their function's `arguments`.
+pub fn arguments_use(stmts: &[ast::Stmt]) -> ArgumentsUse {
+    let mut v = ArgsVisitor::default();
+    for s in stmts {
+        s.visit_with(&mut v);
+    }
+    v.out
+}
+
+#[derive(Default)]
+struct ArgsVisitor {
+    out: ArgumentsUse,
+}
+
+fn is_arguments(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Ident(i) if &*i.sym == "arguments")
+}
+
+fn member_of_arguments(e: &ast::Expr) -> bool {
+    matches!(e, ast::Expr::Member(m) if is_arguments(&m.obj))
+}
+
+impl Visit for ArgsVisitor {
+    // Nested non-arrow functions have their own `arguments`.
+    fn visit_function(&mut self, _: &ast::Function) {}
+    fn visit_getter_prop(&mut self, _: &ast::GetterProp) {}
+    fn visit_setter_prop(&mut self, _: &ast::SetterProp) {}
+    fn visit_constructor(&mut self, _: &ast::Constructor) {}
+    fn visit_class_prop(&mut self, _: &ast::ClassProp) {}
+    fn visit_private_prop(&mut self, _: &ast::PrivateProp) {}
+    fn visit_static_block(&mut self, _: &ast::StaticBlock) {}
+
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        if &*i.sym == "arguments" {
+            self.out.escapes = true;
+        }
+    }
+
+    fn visit_expr(&mut self, e: &ast::Expr) {
+        match e {
+            // `arguments.length`, `arguments[k]`: a read.
+            ast::Expr::Member(m) if is_arguments(&m.obj) => {
+                if let ast::MemberProp::Computed(c) = &m.prop {
+                    c.expr.visit_with(self);
+                }
+            }
+            // `f.apply(t, arguments)`: the callee gets a copy.
+            ast::Expr::Call(c)
+                if c.args.len() == 2
+                    && c.args[1].spread.is_none()
+                    && is_arguments(&c.args[1].expr)
+                    && matches!(&c.callee, ast::Callee::Expr(f)
+                        if matches!(&**f, ast::Expr::Member(m) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "apply"))) =>
+            {
+                c.callee.visit_with(self);
+                c.args[0].visit_with(self);
+            }
+            // `arguments[k]()` passes it as `this`.
+            ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if member_of_arguments(f)) => {
+                self.out.escapes = true;
+                e.visit_children_with(self);
+            }
+            ast::Expr::Update(u) if member_of_arguments(&u.arg) => {
+                self.out.escapes = true;
+                e.visit_children_with(self);
+            }
+            ast::Expr::Unary(u) if u.op == ast::UnaryOp::Delete && member_of_arguments(&u.arg) => {
+                self.out.escapes = true;
+                self.out.deletes = true;
+                e.visit_children_with(self);
+            }
+            _ => e.visit_children_with(self),
+        }
+    }
+
+    // `...arguments`: read element by element.
+    fn visit_expr_or_spread(&mut self, e: &ast::ExprOrSpread) {
+        if e.spread.is_some() && is_arguments(&e.expr) {
+            return;
+        }
+        e.visit_children_with(self);
+    }
+
+    // An element or property of `arguments` as an assignment target.
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if let ast::SimpleAssignTarget::Member(m) = t {
+            if is_arguments(&m.obj) {
+                self.out.escapes = true;
+            }
+        }
+        t.visit_children_with(self);
+    }
+    fn visit_pat(&mut self, p: &ast::Pat) {
+        if let ast::Pat::Expr(e) = p {
+            if member_of_arguments(e) {
+                self.out.escapes = true;
+            }
+        }
+        p.visit_children_with(self);
+    }
 }

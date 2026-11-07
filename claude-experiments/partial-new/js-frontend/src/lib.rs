@@ -2274,8 +2274,9 @@ mod tests {
     /// A *residualized capturing closure* that reads `arguments` must see only
     /// the real call args, not the captures the residual binds as leading
     /// parameters. (Naively reading native `arguments` counted the captures:
-    /// `7 + arguments.length` returned 11 instead of 10.) The residual slices the
-    /// bound captures off: `Array.prototype.slice.call(arguments, ncaptured)`.
+    /// `7 + arguments.length` returned 11 instead of 10.) Its arguments object
+    /// arrives explicitly after the captures (a real arguments object: a copy
+    /// sliced off the native one would be an Array).
     #[test]
     fn arguments_in_residualized_capturing_closure() {
         let src = "
@@ -2289,10 +2290,7 @@ mod tests {
                 return f.apply(null, [1, 2, input]);
             }";
         let js = to_js(src).unwrap();
-        assert!(
-            js.contains("slice.call(arguments, 1)"),
-            "captures must be sliced off arguments:\n{js}"
-        );
+        assert!(!js.contains("slice.call(arguments"), "the arguments object is not an array copy:\n{js}");
         assert_node_equiv(src, &[0, 5, -3]); // always 7 + 3 = 10
     }
 
