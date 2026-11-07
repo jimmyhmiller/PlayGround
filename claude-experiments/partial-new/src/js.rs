@@ -2893,7 +2893,7 @@ impl Js {
         keep.insert(ARGUMENTS_VAR_ID);
         crate::inline::strip_bound_methods(main);
         crate::inline::drop_number_coercions(main, &keep);
-        crate::inline::drop_dead_defs(main, &keep, &|e, num| self.pure_builtin_call(e, num));
+        crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
         crate::inline::inline_temps(main, &keep);
         crate::coalesce::coalesce_vars(main, &keep);
         for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
@@ -2903,7 +2903,7 @@ impl Js {
             keep.extend(rf.param_vars.iter().copied());
             crate::inline::strip_bound_methods(&mut rf.body);
             crate::inline::drop_number_coercions(&mut rf.body, &keep);
-            crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num| self.pure_builtin_call(e, num));
+            crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
             crate::inline::inline_temps(&mut rf.body, &keep);
             crate::coalesce::coalesce_vars(&mut rf.body, &keep);
         }
@@ -3149,7 +3149,25 @@ impl Js {
     /// `Math.random()` (its generator state is unobservable), or a `Math`
     /// function of Numbers (`num`: variables certainly holding one)? Unread,
     /// such a call can go.
-    fn pure_builtin_call(&self, e: &RExpr, num: &std::collections::HashSet<usize>) -> bool {
+    fn pure_builtin_call(
+        &self,
+        e: &RExpr,
+        num: &std::collections::HashSet<usize>,
+        defs: &std::collections::HashMap<usize, RExpr>,
+    ) -> bool {
+        // The geometry or buffer of a typed array the residual made itself.
+        if let RExpr::Get(o, k) = e {
+            if let RExpr::Var(v) = &**o {
+                if let Some(RExpr::New(c, _)) = defs.get(v) {
+                    if let RExpr::Global(g) = &**c {
+                        return TYPED_ARRAYS.contains(&g.as_str())
+                            && matches!(k.as_str(), "buffer" | "length" | "byteLength" | "byteOffset")
+                            && self.pristine(g);
+                    }
+                }
+            }
+            return false;
+        }
         let RExpr::Call(c, args) = e else { return false };
         let RExpr::Get(o, m) = &**c else { return false };
         let RExpr::Global(g) = &**o else { return false };
@@ -3847,6 +3865,140 @@ pub fn regex_literal_source(p: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Typed arrays
+//
+// A view is `Builtin "TypedArray"` with data `[ctor, buffer, offset, length]`
+// (`offset`/`length` in elements); its buffer is `Builtin "ArrayBuffer"` with
+// data `[element ctor, elements...]` (a raw `new ArrayBuffer(n)` not viewed yet
+// has element ctor "" and n zero bytes). Views of one buffer share its
+// elements; a view of another element type than the buffer's is not modeled
+// (it is made at runtime). Once a buffer escapes, every view of it is a
+// runtime value too (its buffer slot is then not a reference).
+// ---------------------------------------------------------------------------
+
+/// Typed array methods this model runs (natively, or self-hosted for the
+/// ones that only read).
+const TYPED_ARRAY_METHODS: &[&str] = &[
+    "subarray", "slice", "fill", "set", "reverse", "sort", "join", "toString", "forEach", "reduce", "reduceRight",
+    "some", "every", "find", "findIndex", "findLast", "findLastIndex", "indexOf", "lastIndexOf", "includes", "at",
+];
+
+/// The modeled typed array constructors.
+const TYPED_ARRAYS: &[&str] = &[
+    "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array",
+    "Float32Array", "Float64Array",
+];
+
+/// Bytes per element of a typed array constructor.
+fn ta_bpe(ctor: &str) -> usize {
+    match ctor {
+        "Int8Array" | "Uint8Array" | "Uint8ClampedArray" => 1,
+        "Int16Array" | "Uint16Array" => 2,
+        "Int32Array" | "Uint32Array" | "Float32Array" => 4,
+        "Float64Array" => 8,
+        _ => unreachable!("not a typed array constructor: {ctor}"),
+    }
+}
+
+/// A Number stored into a typed array of `ctor` (the element conversion).
+fn ta_convert(ctor: &str, n: JsNum) -> JsNum {
+    let f = n.f();
+    match ctor {
+        "Int8Array" => JsNum::int(((n.to_int32() << 24) >> 24) as i64),
+        "Uint8Array" => JsNum::int((n.to_uint32() & 0xff) as i64),
+        "Uint8ClampedArray" => {
+            // ToUint8Clamp: NaN to 0, clamp, round half to even.
+            if f.is_nan() || f <= 0.0 {
+                JsNum::int(0)
+            } else if f >= 255.0 {
+                JsNum::int(255)
+            } else {
+                let fl = f.floor();
+                let r = if f - fl < 0.5 {
+                    fl
+                } else if f - fl > 0.5 {
+                    fl + 1.0
+                } else if fl % 2.0 == 0.0 {
+                    fl
+                } else {
+                    fl + 1.0
+                };
+                JsNum(r)
+            }
+        }
+        "Int16Array" => JsNum::int(((n.to_int32() << 16) >> 16) as i64),
+        "Uint16Array" => JsNum::int((n.to_uint32() & 0xffff) as i64),
+        "Int32Array" => JsNum::int(n.to_int32() as i64),
+        "Uint32Array" => JsNum::int(n.to_uint32() as i64),
+        "Float32Array" => JsNum(f as f32 as f64),
+        "Float64Array" => JsNum(f),
+        _ => unreachable!("not a typed array constructor: {ctor}"),
+    }
+}
+
+/// The element conversion as an expression over a runtime value (`None`
+/// where none is exact: `Uint8ClampedArray` rounds half to even).
+fn ta_convert_expr(ctor: &str, e: RExpr) -> Option<RExpr> {
+    let num = |n: i64| Box::new(RExpr::Num(JsNum::int(n)));
+    let b = Box::new(e.clone());
+    Some(match ctor {
+        "Int8Array" => RExpr::Bin(Bop::Shr, Box::new(RExpr::Bin(Bop::Shl, b, num(24))), num(24)),
+        "Uint8Array" => RExpr::Bin(Bop::BitAnd, b, num(255)),
+        "Int16Array" => RExpr::Bin(Bop::Shr, Box::new(RExpr::Bin(Bop::Shl, b, num(16))), num(16)),
+        "Uint16Array" => RExpr::Bin(Bop::BitAnd, b, num(65535)),
+        "Int32Array" => RExpr::Bin(Bop::BitOr, b, num(0)),
+        "Uint32Array" => RExpr::Bin(Bop::UShr, b, num(0)),
+        "Float32Array" => RExpr::Call(
+            Box::new(RExpr::Get(Box::new(RExpr::Global("Math".into())), "fround".into())),
+            vec![e],
+        ),
+        "Float64Array" => RExpr::Opaque("+".into(), vec![e]),
+        _ => return None,
+    })
+}
+
+/// A view's parts `(ctor, buffer, offset, length)`, or `None` when its
+/// buffer is a runtime value (escaped).
+fn ta_view(heap: &Heap, addr: usize) -> Option<(String, usize, usize, usize)> {
+    let HeapObj::Builtin { kind, data } = &heap[&addr] else { return None };
+    if kind != "TypedArray" {
+        return None;
+    }
+    let (Abs::Str(ctor), Abs::Ref(buf), Abs::Num(off), Abs::Num(len)) = (&data[0], &data[1], &data[2], &data[3]) else {
+        return None;
+    };
+    Some((ctor.clone(), *buf, off.as_index()?, len.as_index()?))
+}
+
+/// `new C([elements])` (or `new C(n)` when every element is 0).
+fn typed_array_literal(ctor: &str, elems: &[Abs]) -> RExpr {
+    let zero = elems.iter().all(|e| matches!(e, Abs::Num(n) if n.f() == 0.0 && !n.f().is_sign_negative()));
+    let arg = if zero {
+        RExpr::Num(JsNum::int(elems.len() as i64))
+    } else {
+        RExpr::ArrayLit(elems.iter().map(|e| e.to_rexpr()).collect())
+    };
+    RExpr::New(Box::new(RExpr::Global(ctor.to_string())), vec![arg])
+}
+
+/// The runtime form of a modeled `ArrayBuffer` (its data): a raw one is
+/// `new ArrayBuffer(n)`, a typed one the buffer of a typed array of its
+/// elements.
+fn typed_buffer_expr(data: &[Abs]) -> RExpr {
+    match &data[0] {
+        Abs::Str(c) if c.is_empty() => {
+            RExpr::New(Box::new(RExpr::Global("ArrayBuffer".into())), vec![RExpr::Num(JsNum::int((data.len() - 1) as i64))])
+        }
+        Abs::Str(c) => RExpr::Get(Box::new(typed_array_literal(c, &data[1..])), "buffer".into()),
+        _ => unreachable!("an ArrayBuffer's element type is a string"),
+    }
+}
+
+fn is_typed_view(heap: &Heap, addr: usize) -> bool {
+    matches!(&heap[&addr], HeapObj::Builtin { kind, .. } if kind == "TypedArray")
+}
+
 /// `typeof` of the standard built-in global `g`.
 fn builtin_typeof(g: &str) -> Option<&'static str> {
     match g {
@@ -3860,6 +4012,12 @@ fn builtin_typeof(g: &str) -> Option<&'static str> {
 
 fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
     let (base, method) = kind.split_once(".prototype.")?;
+    // %TypedArray%.prototype, which every typed array prototype inherits.
+    if base == "TypedArray" {
+        let get_proto = RExpr::Get(Box::new(RExpr::Global("Object".into())), "getPrototypeOf".into());
+        let i8proto = RExpr::Get(Box::new(RExpr::Global("Int8Array".into())), "prototype".into());
+        return Some(RExpr::Get(Box::new(RExpr::Call(Box::new(get_proto), vec![i8proto])), method.to_string()));
+    }
     if !matches!(base, "Object" | "Function" | "Array" | "String" | "Map" | "Set" | "RegExp") {
         return None;
     }
@@ -4783,6 +4941,41 @@ impl Client for Js {
                         // and `exec`/`test`.
                         // (Its accessors and methods are RegExp.prototype's.)
                         HeapObj::Builtin { kind, .. } if kind == "RegExp" && k != "lastIndex" && !self.pristine("RegExp") => true,
+                        // A typed array: its geometry, its buffer, and its methods.
+                        HeapObj::Builtin { kind, .. } if kind == "TypedArray" => match ta_view(&s.heap, addr) {
+                            Some((ctor, buf, off, len)) => {
+                                let bpe = ta_bpe(&ctor);
+                                let num = |n: usize| Abs::Num(JsNum::int(n as i64));
+                                let v = match k.as_str() {
+                                    "length" => Some(num(len)),
+                                    "byteLength" => Some(num(len * bpe)),
+                                    "byteOffset" => Some(num(off * bpe)),
+                                    "BYTES_PER_ELEMENT" => Some(num(bpe)),
+                                    "buffer" => Some(Abs::Ref(buf)),
+                                    _ => None,
+                                };
+                                if let Some(v) = v {
+                                    return self.push(s, v);
+                                }
+                                if TYPED_ARRAY_METHODS.contains(&k.as_str()) && self.pristine(&ctor) {
+                                    let b = s.alloc(HeapObj::Builtin { kind: format!("TypedArray.prototype.{k}"), data: vec![] });
+                                    return self.push(s, Abs::Ref(b));
+                                }
+                                true
+                            }
+                            None => true,
+                        },
+                        HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
+                            if k == "byteLength" {
+                                let n = data.len() - 1;
+                                let bytes = match &data[0] {
+                                    Abs::Str(c) if !c.is_empty() => n * ta_bpe(c),
+                                    _ => n,
+                                };
+                                return self.push(s, Abs::Num(JsNum::int(bytes as i64)));
+                            }
+                            true
+                        }
                         HeapObj::Builtin { kind, data } if kind == "RegExp" => {
                             let (Abs::Str(src), Abs::Str(flags)) = (&data[0], &data[1]) else { unreachable!() };
                             let flag = |c: char| Abs::Bool(flags.contains(c));
@@ -4982,7 +5175,31 @@ impl Client for Js {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let i = s.top_mut().ostack.pop().unwrap();
                 let a = s.top_mut().ostack.pop().unwrap();
-                let served = matches!(&a, Abs::Ref(_)) && self.index_is_static(s, &a, &i);
+                // A modeled typed array with a static index: the value converts
+                // to the element type (always, as `ToNumber`; it is stored
+                // only at a valid index).
+                if let (Abs::Ref(addr), Abs::Num(n)) = (&a, &i) {
+                    if let Some((ctor, buf, off, len)) = ta_view(&s.heap, *addr) {
+                        let converted = match &v {
+                            Abs::Dyn(e) => ta_convert_expr(&ctor, e.clone()).map(|ce| {
+                                let t = self.aux_var(44, pc, 0);
+                                self.emit_temp(s, t, ce, pc, out);
+                                Abs::Dyn(RExpr::Var(t))
+                            }),
+                            Abs::Ref(_) => None,
+                            other => prim_to_number(other).map(|x| Abs::Num(ta_convert(&ctor, x))),
+                        };
+                        if let Some(cv) = converted {
+                            if let Some(k) = n.as_index().filter(|k| *k < len && JsNum::int(*k as i64) == *n) {
+                                if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&buf) {
+                                    data[1 + off + k] = cv;
+                                }
+                            }
+                            return self.advance(s);
+                        }
+                    }
+                }
+                let served = matches!(&a, Abs::Ref(_)) && self.index_is_static(s, &a, &i) && !matches!(&a, Abs::Ref(x) if is_typed_view(&s.heap, *x));
                 match a {
                     // Static container with a static, type-matched index: mutate
                     // the abstract heap in place (it stays scalar-replaced). An
@@ -5376,7 +5593,7 @@ impl Client for Js {
             Instr::GetIter => {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let it = match &v {
-                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Array(_)) => {
+                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Array(_)) || ta_view(&s.heap, *a).is_some() => {
                         Some(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![v.clone(), Abs::Num(JsNum::int(0))] })
                     }
                     Abs::Str(_) => Some(HeapObj::Builtin {
@@ -6073,6 +6290,11 @@ impl Js {
                 (HeapObj::Object { .. }, HeapObj::Object { .. }) | (HeapObj::Closure { .. }, HeapObj::Closure { .. }) => {
                     obj_cell_labels(s) != obj_cell_labels(c)
                 }
+                // (A typed array's buffer whose elements changed: written by
+                // the loop, it is a runtime buffer from here.)
+                (HeapObj::Builtin { kind: k1, data: d1 }, HeapObj::Builtin { kind: k2, data: d2 }) if k1 == "ArrayBuffer" && k2 == "ArrayBuffer" => {
+                    d1 != d2
+                }
                 (HeapObj::Builtin { kind: k1, data: d1 }, HeapObj::Builtin { kind: k2, data: d2 }) => k1 != k2 || d1.len() != d2.len(),
                 // A generator that moved on (another state or suspension
                 // point, other values in its activation): a runtime generator
@@ -6383,6 +6605,9 @@ impl Js {
             (HeapObj::Array(elems), Abs::Num(n)) => {
                 n.as_index().and_then(|n| elems.get(n).cloned()).unwrap_or(Abs::Undef)
             }
+            (HeapObj::Builtin { kind, .. }, Abs::Num(n)) if kind == "TypedArray" => {
+                self.ta_get(&s.heap, addr, *n).expect("index_is_static admits only modeled typed arrays")
+            }
             (HeapObj::Object { .. }, Abs::Str(k)) => match lookup_prop(&s.heap, addr, k) {
                 Found::Data(v) => v,
                 Found::Missing => Abs::Undef,
@@ -6574,6 +6799,9 @@ impl Js {
         match a {
             Abs::Ref(addr) => match (&s.heap[addr], i) {
                 (HeapObj::Array(_), Abs::Num(n)) => n.as_index().is_some(),
+                // Any number reads a typed array statically (an element, or
+                // `undefined`), while its buffer is modeled.
+                (HeapObj::Builtin { kind, .. }, Abs::Num(_)) if kind == "TypedArray" => ta_view(&s.heap, *addr).is_some(),
                 (o @ HeapObj::Object { .. }, Abs::Str(k)) => matches!(lookup_prop(&s.heap, *addr, k), Found::Data(_) | Found::Missing) && o.own(k).map_or(true, |p| matches!(p.val, PVal::Data(_))),
                 _ => false,
             },
@@ -6604,7 +6832,9 @@ impl Js {
         };
         match raw {
             "TextDecoder" => Some("TextDecoder"),
-            "Uint8Array" => Some("Uint8Array"),
+            // (Only the standard ones: a user function of that name is not.)
+            t if matches!(callee, Abs::Dyn(_)) && TYPED_ARRAYS.contains(&t) => TYPED_ARRAYS.iter().copied().find(|x| *x == t),
+            "ArrayBuffer" if matches!(callee, Abs::Dyn(_)) => Some("ArrayBuffer"),
             "Map" if matches!(callee, Abs::Dyn(_)) => Some("Map"),
             "RegExp" if matches!(callee, Abs::Dyn(_)) => Some("RegExp"),
             "Set" if matches!(callee, Abs::Dyn(_)) => Some("Set"),
@@ -6622,10 +6852,17 @@ impl Js {
             }
             // `new Uint8Array(arr | length)` -> a static byte array (modeled as a
             // plain array of numbers so element/length reads work as usual).
-            "Uint8Array" => {
-                let bytes = self.uint8_init(args.first(), s)?;
-                let addr = s.alloc(HeapObj::Array(ArrayObj::from(bytes)));
-                Some(Abs::Ref(addr))
+            t if TYPED_ARRAYS.contains(&t) => self.try_typed_array_new(t, args, s),
+            // `new ArrayBuffer(n)`: n zero bytes, typed by its first view.
+            "ArrayBuffer" => {
+                let n = match args.first() {
+                    None | Some(Abs::Undef) => 0,
+                    Some(Abs::Num(n)) => n.as_index().filter(|l| *l <= 1 << 24)?,
+                    _ => return None,
+                };
+                let mut data = vec![Abs::Str(String::new())];
+                data.extend(std::iter::repeat_n(Abs::Num(JsNum::int(0)), n));
+                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data })))
             }
             // `new RegExp(pattern, flags)` with static strings (or a RegExp).
             "RegExp" => {
@@ -6691,29 +6928,232 @@ impl Js {
         }
     }
 
-    /// The element list for `new Uint8Array(arg)`: a copy of a static numeric
-    /// array (byte-masked), a zero-filled array for a numeric length, or empty.
-    fn uint8_init(&self, arg: Option<&Abs>, s: &State) -> Option<Vec<Abs>> {
-        match arg {
-            None | Some(Abs::Undef) => Some(vec![]),
-            // `new Uint8Array(len)`: a valid length is an integer in range;
-            // anything else (a RangeError at runtime) is left to the runtime.
-            Some(Abs::Num(n)) => Some(vec![Abs::Num(JsNum::int(0)); n.as_index().filter(|l| *l <= 1 << 24)?]),
-            Some(Abs::Ref(addr)) => match &s.heap[addr] {
-                HeapObj::Array(elems) => {
-                    let mut out = Vec::with_capacity(elems.len());
-                    for e in elems.iter() {
-                        match e {
-                            Abs::Num(n) => out.push(Abs::Num(JsNum::int((n.to_uint32() & 0xff) as i64))),
-                            _ => return None, // a non-static element: can't fold
-                        }
+    /// A new typed array of `ctor` over a fresh buffer of `elems` (already
+    /// converted).
+    fn new_typed_array(&self, s: &mut State, ctor: &str, elems: Vec<Abs>) -> Abs {
+        let n = elems.len();
+        let mut data = vec![Abs::Str(ctor.to_string())];
+        data.extend(elems);
+        let buf = s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data });
+        let view = s.alloc(HeapObj::Builtin {
+            kind: "TypedArray".into(),
+            data: vec![Abs::Str(ctor.to_string()), Abs::Ref(buf), Abs::Num(JsNum::int(0)), Abs::Num(JsNum::int(n as i64))],
+        });
+        Abs::Ref(view)
+    }
+
+    /// `new <ctor>(args)` for a typed array, when the arguments are static: a
+    /// length, an array or typed array of static numbers, or a modeled buffer
+    /// (with an aligned offset and a length) whose elements are this type's.
+    fn try_typed_array_new(&self, ctor: &str, args: &[Abs], s: &mut State) -> Option<Abs> {
+        const MAX_ELEMS: usize = 1 << 24;
+        match args.first() {
+            None | Some(Abs::Undef) => Some(self.new_typed_array(s, ctor, vec![])),
+            Some(Abs::Num(n)) => {
+                let len = n.as_index().filter(|l| *l <= MAX_ELEMS)?;
+                Some(self.new_typed_array(s, ctor, vec![Abs::Num(JsNum::int(0)); len]))
+            }
+            Some(Abs::Ref(a)) => {
+                let a = *a;
+                let src: Vec<Abs> = match &s.heap[&a] {
+                    HeapObj::Array(xs) => xs.elems.clone(),
+                    HeapObj::Builtin { kind, .. } if kind == "TypedArray" => {
+                        let (_, buf, off, len) = ta_view(&s.heap, a)?;
+                        let HeapObj::Builtin { data, .. } = &s.heap[&buf] else { return None };
+                        data[1 + off..1 + off + len].to_vec()
                     }
-                    Some(out)
+                    HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
+                        // A view of an existing buffer.
+                        let bpe = ta_bpe(ctor);
+                        let Abs::Str(ek) = &data[0] else { return None };
+                        let (ek, bytes) = (ek.clone(), data.len() - 1);
+                        let elems_total = if ek.is_empty() {
+                            // A raw buffer takes this view's element type.
+                            if bytes % bpe != 0 {
+                                return None;
+                            }
+                            let n = bytes / bpe;
+                            let mut nd = vec![Abs::Str(ctor.to_string())];
+                            nd.extend(std::iter::repeat_n(Abs::Num(JsNum::int(0)), n));
+                            *s.heap.get_mut(&a).unwrap() = HeapObj::Builtin { kind: "ArrayBuffer".into(), data: nd };
+                            n
+                        } else if ek == ctor {
+                            bytes
+                        } else {
+                            return None;
+                        };
+                        let off_bytes = match args.get(1) {
+                            None | Some(Abs::Undef) => 0,
+                            Some(Abs::Num(o)) => o.as_index()?,
+                            _ => return None,
+                        };
+                        if off_bytes % bpe != 0 || off_bytes / bpe > elems_total {
+                            return None;
+                        }
+                        let off = off_bytes / bpe;
+                        let len = match args.get(2) {
+                            None | Some(Abs::Undef) => elems_total - off,
+                            Some(Abs::Num(l)) => l.as_index().filter(|l| off + l <= elems_total)?,
+                            _ => return None,
+                        };
+                        let view = s.alloc(HeapObj::Builtin {
+                            kind: "TypedArray".into(),
+                            data: vec![Abs::Str(ctor.to_string()), Abs::Ref(a), Abs::Num(JsNum::int(off as i64)), Abs::Num(JsNum::int(len as i64))],
+                        });
+                        return Some(Abs::Ref(view));
+                    }
+                    _ => return None,
+                };
+                if src.len() > MAX_ELEMS {
+                    return None;
                 }
-                _ => None,
-            },
-            _ => None, // dynamic argument
+                let mut elems = Vec::with_capacity(src.len());
+                for e in &src {
+                    elems.push(Abs::Num(ta_convert(ctor, prim_to_number(e)?)));
+                }
+                Some(self.new_typed_array(s, ctor, elems))
+            }
+            _ => None,
         }
+    }
+
+    /// A typed array method run natively on the view `recv`, when its
+    /// arguments are static enough: `subarray` (a view of the same buffer),
+    /// `slice` (a copy), `fill`, `set` (from a static array or typed array),
+    /// `reverse`, and `sort` without a comparator (numeric, NaN last).
+    fn try_typed_array_method(&self, s: &mut State, m: &str, recv: usize, args: &[Abs], pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
+        let (ctor, buf, off, len) = ta_view(&s.heap, recv)?;
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Abs::Undef);
+        // `ToIntegerOrInfinity` relative to the length.
+        let relative = |v: &Abs, dflt: usize| -> Option<usize> {
+            if *v == Abs::Undef {
+                return Some(dflt);
+            }
+            let n = to_integer_or_inf(prim_to_number(v)?.f());
+            let l = len as f64;
+            Some(if n < 0.0 { (l + n).max(0.0) } else { n.min(l) } as usize)
+        };
+        let elems = |s: &State| -> Vec<Abs> {
+            let HeapObj::Builtin { data, .. } = &s.heap[&buf] else { unreachable!("a modeled view's buffer") };
+            data[1 + off..1 + off + len].to_vec()
+        };
+        let write = |s: &mut State, k: usize, v: Abs| {
+            if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&buf) {
+                data[1 + off + k] = v;
+            }
+        };
+        match m {
+            "subarray" => {
+                let b = relative(&arg(0), 0)?;
+                let e = relative(&arg(1), len)?;
+                let n = e.saturating_sub(b);
+                let view = s.alloc(HeapObj::Builtin {
+                    kind: "TypedArray".into(),
+                    data: vec![Abs::Str(ctor.clone()), Abs::Ref(buf), Abs::Num(JsNum::int((off + b) as i64)), Abs::Num(JsNum::int(n as i64))],
+                });
+                self.creation_pc.borrow_mut().insert(view, pc);
+                Some(Abs::Ref(view))
+            }
+            "slice" => {
+                let b = relative(&arg(0), 0)?;
+                let e = relative(&arg(1), len)?;
+                let xs = elems(s);
+                let part = if e > b { xs[b..e].to_vec() } else { vec![] };
+                Some(self.new_typed_array(s, &ctor, part))
+            }
+            "fill" => {
+                let v = match arg(0) {
+                    Abs::Dyn(e) => {
+                        let ce = ta_convert_expr(&ctor, e)?;
+                        let t = self.aux_var(45, pc, 0);
+                        self.emit_temp(s, t, ce, pc, out);
+                        Abs::Dyn(RExpr::Var(t))
+                    }
+                    Abs::Ref(_) => return None,
+                    other => Abs::Num(ta_convert(&ctor, prim_to_number(&other)?)),
+                };
+                let b = relative(&arg(1), 0)?;
+                let e = relative(&arg(2), len)?;
+                for k in b..e.max(b) {
+                    write(s, k, v.clone());
+                }
+                Some(Abs::Ref(recv))
+            }
+            "set" => {
+                let at: f64 = match arg(1) {
+                    Abs::Undef => 0.0,
+                    v => to_integer_or_inf(prim_to_number(&v)?.f()),
+                };
+                let Abs::Ref(src) = arg(0) else { return None };
+                let items: Vec<Abs> = match &s.heap[&src] {
+                    HeapObj::Array(xs) => xs.elems.clone(),
+                    HeapObj::Builtin { kind, .. } if kind == "TypedArray" => {
+                        let (_, sb, so, sl) = ta_view(&s.heap, src)?;
+                        let HeapObj::Builtin { data, .. } = &s.heap[&sb] else { return None };
+                        data[1 + so..1 + so + sl].to_vec()
+                    }
+                    _ => return None,
+                };
+                // (Out of range is a RangeError: left to the runtime.)
+                if at < 0.0 || at + items.len() as f64 > len as f64 {
+                    return None;
+                }
+                let mut converted = Vec::with_capacity(items.len());
+                for it in &items {
+                    converted.push(match it {
+                        Abs::Num(n) => Abs::Num(ta_convert(&ctor, *n)),
+                        Abs::Dyn(_) | Abs::Ref(_) => return None,
+                        other => Abs::Num(ta_convert(&ctor, prim_to_number(other)?)),
+                    });
+                }
+                // (A source sharing the buffer is read before any write.)
+                for (k, v) in converted.into_iter().enumerate() {
+                    write(s, at as usize + k, v);
+                }
+                Some(Abs::Undef)
+            }
+            "reverse" => {
+                let mut xs = elems(s);
+                xs.reverse();
+                for (k, v) in xs.into_iter().enumerate() {
+                    write(s, k, v);
+                }
+                Some(Abs::Ref(recv))
+            }
+            "sort" if arg(0) == Abs::Undef => {
+                let mut xs: Vec<JsNum> = Vec::with_capacity(len);
+                for e in elems(s) {
+                    let Abs::Num(n) = e else { return None };
+                    xs.push(n);
+                }
+                // Numeric order, -0 before +0, NaN last.
+                xs.sort_by(|a, b| {
+                    let (x, y) = (a.f(), b.f());
+                    match (x.is_nan(), y.is_nan()) {
+                        (true, true) => std::cmp::Ordering::Equal,
+                        (true, false) => std::cmp::Ordering::Greater,
+                        (false, true) => std::cmp::Ordering::Less,
+                        _ => x.partial_cmp(&y).unwrap().then_with(|| y.is_sign_negative().cmp(&x.is_sign_negative())),
+                    }
+                });
+                for (k, v) in xs.into_iter().enumerate() {
+                    write(s, k, Abs::Num(v));
+                }
+                Some(Abs::Ref(recv))
+            }
+            _ => None,
+        }
+    }
+
+    /// Read element `i` of the typed array view `addr` (`undefined` out of
+    /// range or for a non-index number), `None` if its buffer is not modeled.
+    fn ta_get(&self, heap: &Heap, addr: usize, i: JsNum) -> Option<Abs> {
+        let (_, buf, off, len) = ta_view(heap, addr)?;
+        let HeapObj::Builtin { data, .. } = &heap[&buf] else { return None };
+        Some(match i.as_index().filter(|k| *k < len && JsNum::int(*k as i64) == i) {
+            Some(k) => data[1 + off + k].clone(),
+            None => Abs::Undef,
+        })
     }
 
     /// Evaluate a modeled bound method (e.g. `TextDecoder.decode`). Returns
@@ -7023,6 +7463,18 @@ impl Js {
     /// when the value is dynamic or not byte-like.
     fn static_bytes(&self, arg: Option<&Abs>, s: &State) -> Option<Vec<u8>> {
         match arg {
+            // A Uint8Array's bytes.
+            Some(Abs::Ref(addr)) if is_typed_view(&s.heap, *addr) => {
+                let (ctor, buf, off, len) = ta_view(&s.heap, *addr)?;
+                if ctor != "Uint8Array" {
+                    return None;
+                }
+                let HeapObj::Builtin { data, .. } = &s.heap[&buf] else { return None };
+                data[1 + off..1 + off + len].iter().map(|e| match e {
+                    Abs::Num(n) => n.as_index().and_then(|b| u8::try_from(b).ok()),
+                    _ => None,
+                }).collect()
+            }
             Some(Abs::Ref(addr)) => match &s.heap[addr] {
                 HeapObj::Array(elems) => {
                     let mut out = Vec::with_capacity(elems.len());
@@ -7110,6 +7562,30 @@ impl Js {
                         s.top_mut().ostack.extend(args);
                         return self.do_call(s, n, pc, out, this, ret, Abs::Undef);
                       }
+                    }
+                }
+            }
+        }
+        // A method of a modeled typed array.
+        if let (Abs::Ref(addr), Abs::Ref(recv)) = (&callee, &this) {
+            if let HeapObj::Builtin { kind, .. } = &s.heap[addr] {
+                if let (Some(m), true) = (kind.strip_prefix("TypedArray.prototype."), ta_view(&s.heap, *recv).is_some()) {
+                    let (m, recv) = (m.to_string(), *recv);
+                    if let Some(v) = self.try_typed_array_method(s, &m, recv, &args, pc, out) {
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                        return Step::Continue;
+                    }
+                    // The ones that only read run self-hosted, like an array's.
+                    let read_only = !matches!(m.as_str(), "subarray" | "slice" | "fill" | "set" | "reverse" | "sort");
+                    if let (Some(&fid), true, true) = (self.array_prelude.get(m.as_str()), read_only, self.may_fold_builtins(s)) {
+                        if self.prelude_unfolds(s, fid, &args, &this, pc) {
+                            let f = s.alloc(HeapObj::closure(fid, vec![]));
+                            let n = args.len();
+                            s.top_mut().ostack.push(Abs::Ref(f));
+                            s.top_mut().ostack.extend(args);
+                            return self.do_call(s, n, pc, out, this, ret, Abs::Undef);
+                        }
                     }
                 }
             }
@@ -8958,7 +9434,16 @@ impl Js {
                     (Abs::Undef, true)
                 } else {
                     let Abs::Ref(arr) = &data[0] else { return None };
-                    let HeapObj::Array(xs) = &s.heap[arr] else { return None };
+                    // (An array, or a typed array: its elements.)
+                    let xs: Vec<Abs> = match &s.heap[arr] {
+                        HeapObj::Array(xs) => xs.elems.clone(),
+                        HeapObj::Builtin { kind, .. } if kind == "TypedArray" => {
+                            let (_, buf, off, len) = ta_view(&s.heap, *arr)?;
+                            let HeapObj::Builtin { data: bd, .. } = &s.heap[&buf] else { return None };
+                            bd[1 + off..1 + off + len].to_vec()
+                        }
+                        _ => return None,
+                    };
                     if (i as usize) < xs.len() {
                         let v = xs[i as usize].clone();
                         if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&it) {
@@ -9490,6 +9975,38 @@ impl Js {
                 out.push(Op::Eval { dst: proto, expr: RExpr::Call(Box::new(gp), vec![RExpr::Var(it)]) });
                 out.push(Op::Assign { var: dst, expr: RExpr::Get(Box::new(RExpr::Var(proto)), "next".into()) });
             }
+            HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
+                let expr = typed_buffer_expr(data);
+                out.push(Op::Eval { dst, expr });
+            }
+            HeapObj::Builtin { kind, data } if kind == "TypedArray" => {
+                let data = data.clone();
+                let Abs::Str(ctor) = &data[0] else { unreachable!() };
+                let (Abs::Num(off), Abs::Num(len)) = (&data[2], &data[3]) else { unreachable!() };
+                let (off, len) = (off.as_index().unwrap(), len.as_index().unwrap());
+                match &data[1] {
+                    // The whole of a buffer not built yet: the typed array of
+                    // its elements, and the buffer is its `.buffer`.
+                    Abs::Ref(buf) if !seen.contains_key(buf) && off == 0 && matches!(&heap[buf], HeapObj::Builtin { data: bd, .. } if bd.len() - 1 == len) => {
+                        let HeapObj::Builtin { data: bd, .. } = &heap[buf] else { unreachable!() };
+                        out.push(Op::Eval { dst, expr: typed_array_literal(ctor, &bd[1..]) });
+                        let bvar = Js::escape_var(*buf);
+                        seen.insert(*buf, bvar);
+                        out.push(Op::Eval { dst: bvar, expr: RExpr::Get(Box::new(RExpr::Var(dst)), "buffer".into()) });
+                    }
+                    b => {
+                        let bexpr = self.mat_inline(b, heap, out, seen);
+                        let bpe = ta_bpe(ctor);
+                        out.push(Op::Eval {
+                            dst,
+                            expr: RExpr::New(
+                                Box::new(RExpr::Global(ctor.clone())),
+                                vec![bexpr, RExpr::Num(JsNum::int((off * bpe) as i64)), RExpr::Num(JsNum::int(len as i64))],
+                            ),
+                        });
+                    }
+                }
+            }
             HeapObj::Builtin { kind, data } if kind == "RegExp" => {
                 let data = data.clone();
                 // A literal: a fresh intrinsic RegExp whatever `RegExp` names.
@@ -9674,6 +10191,38 @@ impl Js {
                         dst: self.aux_var(19, addr, j),
                         expr: RExpr::Call(Box::new(RExpr::Get(Box::new(RExpr::Var(dst)), m.into())), args),
                     });
+                }
+            }
+            HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
+                let expr = typed_buffer_expr(data);
+                shells.push(Op::Eval { dst, expr });
+            }
+            HeapObj::Builtin { kind, data } if kind == "TypedArray" => {
+                let data = data.clone();
+                let Abs::Str(ctor) = &data[0] else { unreachable!() };
+                let (Abs::Num(off), Abs::Num(len)) = (&data[2], &data[3]) else { unreachable!() };
+                let (off, len) = (off.as_index().unwrap(), len.as_index().unwrap());
+                match &data[1] {
+                    // The whole of a buffer not built yet: the typed array of
+                    // its elements, and the buffer is its `.buffer`.
+                    Abs::Ref(buf) if !seen.contains_key(buf) && off == 0 && matches!(&heap[buf], HeapObj::Builtin { data: bd, .. } if bd.len() - 1 == len) => {
+                        let HeapObj::Builtin { data: bd, .. } = &heap[buf] else { unreachable!() };
+                        shells.push(Op::Eval { dst, expr: typed_array_literal(ctor, &bd[1..]) });
+                        let bvar = Js::escape_var(*buf);
+                        seen.insert(*buf, bvar);
+                        shells.push(Op::Eval { dst: bvar, expr: RExpr::Get(Box::new(RExpr::Var(dst)), "buffer".into()) });
+                    }
+                    b => {
+                        let bexpr = self.mat_value(b, heap, shells, fills, seen);
+                        let bpe = ta_bpe(ctor);
+                        shells.push(Op::Eval {
+                            dst,
+                            expr: RExpr::New(
+                                Box::new(RExpr::Global(ctor.clone())),
+                                vec![bexpr, RExpr::Num(JsNum::int((off * bpe) as i64)), RExpr::Num(JsNum::int(len as i64))],
+                            ),
+                        });
+                    }
                 }
             }
             HeapObj::Builtin { kind, data } if kind == "RegExp" => {

@@ -48,7 +48,7 @@ function header(src, key) {
 // `main(input)` awaited: its settled value or rejection, after the
 // microtask queue has drained.
 async function observeAsync(code, input) {
-  const sandbox = { console: { log() {} } };
+  const sandbox = { console: { log() {} }, TextDecoder, TextEncoder };
   const ctx = vm.createContext(sandbox);
   try {
     vm.runInContext(code + '\n;globalThis.__main = main;', ctx, { timeout: TIMEOUT_MS });
@@ -63,7 +63,7 @@ async function observeAsync(code, input) {
       { timeout: TIMEOUT_MS },
     );
   } catch (e) {
-    return { threw: true };
+    return { threw: String(e && e.name) + ': ' + String(e && e.message) };
   }
   for (let i = 0; i < 100 && !ctx.__done; i++) await new Promise((r) => setImmediate(r));
   if (!ctx.__done) return { timeout: true };
@@ -72,7 +72,7 @@ async function observeAsync(code, input) {
 }
 
 function observe(code, input, after) {
-  const sandbox = { console: { log() {} } };
+  const sandbox = { console: { log() {} }, TextDecoder, TextEncoder };
   const ctx = vm.createContext(sandbox);
   try {
     vm.runInContext(code + '\n;globalThis.__main = main;', ctx, { timeout: TIMEOUT_MS });
@@ -96,14 +96,16 @@ function observe(code, input, after) {
     return { ok: out };
   } catch (e) {
     if (e && e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return { timeout: true };
-    return { threw: true };
+    // (The error's kind and message count: a residual throwing something
+    // else is wrong.)
+    return { threw: String(e && e.name) + ': ' + String(e && e.message) };
   }
 }
 
 function show(o) {
   if (o.loaderr) return 'loaderr: ' + o.loaderr;
   if (o.timeout) return 'timeout';
-  if (o.threw) return 'throw';
+  if (o.threw) return 'throw ' + o.threw;
   return o.ok;
 }
 

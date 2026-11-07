@@ -443,13 +443,28 @@ fn rewrite_program(prog: &mut Program<Op, Cond>, num: &HashSet<usize>) {
 /// `pure_call` says whether a call has no effect (a standard built-in such as
 /// `Date.now()`), so an unread one is deleted like any pure expression; `num`
 /// gives it the variables certainly holding Numbers.
-pub fn drop_dead_defs(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, pure_call: &dyn Fn(&RExpr, &HashSet<usize>) -> bool) {
+/// `pure_call` also judges property reads (`Get`), given each variable's
+/// single defining expression when it has one (`defs1`).
+pub fn drop_dead_defs(
+    prog: &mut Program<Op, Cond>,
+    keep: &HashSet<usize>,
+    pure_call: &dyn Fn(&RExpr, &HashSet<usize>, &HashMap<usize, RExpr>) -> bool,
+) {
     loop {
         let mut defs: HashMap<usize, usize> = HashMap::new();
         let mut uses: HashMap<usize, usize> = HashMap::new();
         count_program(prog, &mut defs, &mut uses);
         let num = number_vars(prog, keep);
-        if !drop_dead_in(prog, keep, &uses, &|e| has_effect(e, &|c| pure_call(c, &num))) {
+        let mut all: HashMap<usize, Vec<Option<RExpr>>> = HashMap::new();
+        collect_defs(prog, &mut all);
+        let defs1: HashMap<usize, RExpr> = all
+            .into_iter()
+            .filter_map(|(v, ds)| match ds.as_slice() {
+                [Some(e)] => Some((v, e.clone())),
+                _ => None,
+            })
+            .collect();
+        if !drop_dead_in(prog, keep, &uses, &|e| has_effect(e, &|c| pure_call(c, &num, &defs1))) {
             break;
         }
     }
@@ -459,6 +474,7 @@ pub fn drop_dead_defs(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, pure_
 /// `pure_call` says otherwise and its parts have none.
 fn has_effect(e: &RExpr, pure_call: &dyn Fn(&RExpr) -> bool) -> bool {
     match e {
+        RExpr::Get(o, _) if pure_call(e) => has_effect(o, pure_call),
         RExpr::Call(c, xs) if pure_call(e) => {
             // The callee path (`Date.now`) and the arguments must be inert too.
             let callee_inert = matches!(&**c, RExpr::Get(o, _) if matches!(&**o, RExpr::Global(_)));
