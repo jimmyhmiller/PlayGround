@@ -1045,8 +1045,26 @@ fn ends_with_return(b: &partial::residual::Block<Op, Cond>) -> bool {
     matches!(b.ops.last(), Some(Op::Return(_) | Op::Throw(_)))
 }
 
+/// `++`/`--` of `x` (a value that may be a BigInt) into the variable `v`, as
+/// statements: `v = x; ++v;` (or `++v;` when `x` is `v`), which needs no
+/// helper.
+fn inc_dec_into(v: &str, expr: &RExpr) -> Option<String> {
+    let RExpr::Opaque(op, xs) = expr else { return None };
+    let sign = match op.as_str() {
+        "inc" => "++",
+        "dec" => "--",
+        _ => return None,
+    };
+    let [x] = xs.as_slice() else { return None };
+    let xs = js_assign(x);
+    Some(if xs == v { format!("{sign}{v};") } else { format!("{v} = {xs}; {sign}{v};") })
+}
+
 pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
     match op {
+        Op::Assign { var, expr } | Op::Eval { dst: var, expr } if inc_dec_into(&var_js(*var), expr).is_some() => {
+            inc_dec_into(&var_js(*var), expr).unwrap()
+        }
         Op::Assign { var, expr } => format!("{} = {};", var_js(*var), js_assign(expr)),
         Op::Return(e) => format!("return {};", rexpr_to_js(e)),
         Op::NewObject { dst, fields } => {
@@ -1090,7 +1108,7 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
         Op::AssignGlobal { name, expr } if STRICT.with(|c| c.get()) => {
             format!("globalThis{} = {};", member_suffix(name), js_assign(expr))
         }
-        Op::AssignGlobal { name, expr } => format!("{name} = {};", js_assign(expr)),
+        Op::AssignGlobal { name, expr } => inc_dec_into(name, expr).unwrap_or_else(|| format!("{name} = {};", js_assign(expr))),
         Op::Try { body, catch_slot, catch_body, finally_body } => {
             let inner = format!("{ind}  ");
             let mut text = format!("try {{\n{}{ind}}}", render_blocks(body, &inner, true));

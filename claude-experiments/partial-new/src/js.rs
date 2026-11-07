@@ -2828,8 +2828,19 @@ impl Js {
                     // so its literal is emitted once, not duplicated at every use.
                     let drivers =
                         analyze_dispatch_drivers(&code, pc, loop_back[pc] + 1, &leaders, max_slots);
+                    // (One the loop never reads stays static too: there is no
+                    // use in it to duplicate. A script's entry function held
+                    // across the script's loops.)
+                    let mut read = vec![false; max_slots];
+                    for ins in &code[pc..=loop_back[pc]] {
+                        if let Instr::Load(sl) = ins {
+                            if *sl < max_slots {
+                                read[*sl] = true;
+                            }
+                        }
+                    }
                     let inv: Vec<bool> = (0..max_slots)
-                        .map(|slot| !bases[slot] && !modified.contains(&slot) && drivers[slot])
+                        .map(|slot| !bases[slot] && !modified.contains(&slot) && (drivers[slot] || !read[slot]))
                         .collect();
                     loop_invariant[pc] = inv;
                     loop_mut_bases[pc] = (0..max_slots).filter(|&s| bases[s]).collect();
@@ -10303,7 +10314,8 @@ impl Js {
         // `if` it leaves, which happens at its block's entry: merge them
         // first, as the path that jumped here did.)
         let (ja, jb);
-        let (a, b) = if a.pending_joins != b.pending_joins {
+        let unjoined = a.pending_joins != b.pending_joins;
+        let (a, b) = if unjoined {
             let joined = |st: &State| {
                 let mut st = st.clone();
                 let pc = st.top().pc;
@@ -10316,8 +10328,12 @@ impl Js {
         } else {
             (a, b)
         };
-        if a == b || !a.handlers.is_empty() || !b.handlers.is_empty() || a.pending_joins != b.pending_joins {
+        if !a.handlers.is_empty() || !b.handlers.is_empty() || a.pending_joins != b.pending_joins {
             return false;
+        }
+        // (The same state once both have merged the `if`'s slots: mergeable.)
+        if a == b {
+            return unjoined;
         }
         let compat = |x: &Abs, y: &Abs| {
             x == y
