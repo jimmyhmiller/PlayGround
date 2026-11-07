@@ -2533,8 +2533,27 @@ impl Compiler {
                 }
             }
             ast::Expr::Array(a) => {
+                // Elisions (`[1, , 3]`): the elements with `undefined` there,
+                // then those indices deleted (holes).
                 if a.elems.iter().any(|e| e.is_none()) {
-                    return Err("array holes are not supported".into());
+                    if a.elems.iter().flatten().any(|e| e.spread.is_some()) {
+                        return Err("an array literal with both holes and spread elements is not supported yet".into());
+                    }
+                    let mut elems = Vec::with_capacity(a.elems.len());
+                    for el in &a.elems {
+                        elems.push(match el {
+                            Some(e) => self.lower_expr(&e.expr, ctx)?,
+                            None => Expr::Undefined,
+                        });
+                    }
+                    let t = ctx.fresh_slot();
+                    let mut stmts = vec![Stmt::Let(t, Expr::Array(elems))];
+                    for (i, el) in a.elems.iter().enumerate() {
+                        if el.is_none() {
+                            stmts.push(Stmt::DeleteIndex(Expr::Var(t), Expr::Num(JsNum::int(i as i64))));
+                        }
+                    }
+                    return Ok(Expr::Seq(stmts, Box::new(Expr::Var(t))));
                 }
                 if a.elems.iter().flatten().any(|e| e.spread.is_some()) {
                     let elems: Vec<&ast::ExprOrSpread> = a.elems.iter().flatten().collect();

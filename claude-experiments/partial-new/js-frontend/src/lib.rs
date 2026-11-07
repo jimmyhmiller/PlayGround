@@ -1502,16 +1502,19 @@ mod tests {
         assert!(parse(&js).is_ok(), "emitted invalid JS:\n{js}");
     }
 
-    /// `new` with a static arg and a deterministic result, validated by Node.
+    /// `new Array(n)` is n holes, modeled: filled, it folds to a literal; a
+    /// partly filled one keeps its holes.
     #[test]
-    fn new_array_passes_through() {
+    fn new_array_is_modeled_with_holes() {
         let src = "function main(x) {
             var a = new Array(3);
             a[0] = x; a[1] = x + 1; a[2] = x + 2;
-            return a;
+            var b = new Array(4);
+            b[1] = x;
+            return [a.join(), b.length, 0 in b, 1 in b, Object.keys(b).join()].join(';');
         }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("new Array(3)"), "got:\n{js}");
+        assert!(!js.contains("new Array"), "got:\n{js}");
         assert_node_equiv(src, &[0, 5, -1]);
     }
 

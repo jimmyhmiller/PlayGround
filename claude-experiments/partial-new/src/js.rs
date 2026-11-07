@@ -619,10 +619,46 @@ impl Prop {
 }
 
 /// An array's elements (it dereferences to them) and named own properties.
+/// `holes` are the indices below the length with no element (a hole reads
+/// as `undefined` but is not a property: `k in a` is false, the iteration
+/// methods skip it); their `elems` entry is `undefined`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
 struct ArrayObj {
     elems: Vec<Abs>,
     props: Vec<Prop>,
+    holes: std::collections::BTreeSet<usize>,
+}
+
+impl ArrayObj {
+    /// `a[k] = v` at an index: past the end the gap becomes holes.
+    fn set(&mut self, k: usize, v: Abs) {
+        if k >= self.elems.len() {
+            for gap in self.elems.len()..k {
+                self.holes.insert(gap);
+            }
+            self.elems.resize(k + 1, Abs::Undef);
+        }
+        self.holes.remove(&k);
+        self.elems[k] = v;
+    }
+
+    /// `delete a[k]`: an element becomes a hole.
+    fn delete(&mut self, k: usize) {
+        if k < self.elems.len() {
+            self.elems[k] = Abs::Undef;
+            self.holes.insert(k);
+        }
+    }
+
+    /// Is `k` an element (not a hole, below the length)?
+    fn has(&self, k: usize) -> bool {
+        k < self.elems.len() && !self.holes.contains(&k)
+    }
+
+    /// An array of `n` holes (`new Array(n)`).
+    fn holes(n: usize) -> ArrayObj {
+        ArrayObj { elems: vec![Abs::Undef; n], props: Vec::new(), holes: (0..n).collect() }
+    }
 }
 
 impl std::ops::Deref for ArrayObj {
@@ -638,7 +674,7 @@ impl std::ops::DerefMut for ArrayObj {
 }
 impl From<Vec<Abs>> for ArrayObj {
     fn from(elems: Vec<Abs>) -> Self {
-        ArrayObj { elems, props: Vec::new() }
+        ArrayObj { elems, props: Vec::new(), holes: Default::default() }
     }
 }
 
@@ -5246,10 +5282,7 @@ impl Client for Js {
                         match (s.heap.get_mut(&addr).unwrap(), &i) {
                             (HeapObj::Array(elems), Abs::Num(n)) => {
                                 let n = n.as_index().expect("index_is_static admits only array indices");
-                                if n >= elems.len() {
-                                    elems.resize(n + 1, Abs::Undef);
-                                }
-                                elems[n] = v;
+                                elems.set(n, v);
                             }
                             (o @ HeapObj::Object { .. }, Abs::Str(k)) => set_data_prop(o, k, v),
                             _ => unreachable!(),
@@ -5339,9 +5372,7 @@ impl Client for Js {
                         match (s.heap.get_mut(&addr).unwrap(), &i) {
                             (HeapObj::Array(elems), Abs::Num(n)) => {
                                 let n = n.as_index().expect("index_is_static admits only array indices");
-                                if n < elems.len() {
-                                    elems[n] = Abs::Undef;
-                                }
+                                elems.delete(n);
                             }
                             (o @ HeapObj::Object { .. }, Abs::Str(k)) => {
                                 if let Some(props) = o.props_mut() {
@@ -5800,6 +5831,22 @@ impl Client for Js {
                 // to residualize. (Array `in` is left to residualize: a hole vs a
                 // present `undefined` are indistinguishable in the abstract model.)
                 if op == "in" && operands.len() == 2 {
+                    // An index of a modeled array: an element, not a hole.
+                    if let Abs::Ref(addr) = &operands[1] {
+                        if let HeapObj::Array(xs) = &s.heap[addr] {
+                            let idx = match &operands[0] {
+                                Abs::Num(n) => n.as_index().filter(|i| JsNum::int(*i as i64) == *n),
+                                Abs::Str(k) => JsNum::parse(k).as_index().filter(|i| JsNum::int(*i as i64).to_js_string() == *k),
+                                _ => None,
+                            };
+                            if let Some(i) = idx {
+                                return self.push(s, Abs::Bool(xs.has(i)));
+                            }
+                            if matches!(&operands[0], Abs::Str(k) if k == "length") {
+                                return self.push(s, Abs::Bool(true));
+                            }
+                        }
+                    }
                     if let (Abs::Str(k), Abs::Ref(addr)) = (&operands[0], &operands[1]) {
                         if matches!(&s.heap[addr], HeapObj::Object { .. } | HeapObj::Closure { .. }) {
                             if k == "prototype" {
@@ -6870,6 +6917,7 @@ impl Js {
             // (Only the standard ones: a user function of that name is not.)
             t if matches!(callee, Abs::Dyn(_)) && TYPED_ARRAYS.contains(&t) => TYPED_ARRAYS.iter().copied().find(|x| *x == t),
             "ArrayBuffer" if matches!(callee, Abs::Dyn(_)) => Some("ArrayBuffer"),
+            "Array" if matches!(callee, Abs::Dyn(_)) => Some("Array"),
             "Map" if matches!(callee, Abs::Dyn(_)) => Some("Map"),
             "RegExp" if matches!(callee, Abs::Dyn(_)) => Some("RegExp"),
             "Set" if matches!(callee, Abs::Dyn(_)) => Some("Set"),
@@ -6888,6 +6936,16 @@ impl Js {
             // `new Uint8Array(arr | length)` -> a static byte array (modeled as a
             // plain array of numbers so element/length reads work as usual).
             t if TYPED_ARRAYS.contains(&t) => self.try_typed_array_new(t, args, s),
+            // `new Array(n)`: n holes; `new Array(a, b)` / `new Array("x")`:
+            // those elements. (A runtime single argument may be either.)
+            "Array" => {
+                let obj = match args {
+                    [Abs::Num(n)] => ArrayObj::holes(n.as_index().filter(|l| *l <= 1 << 24)?),
+                    [Abs::Dyn(_)] => return None,
+                    xs => ArrayObj::from(xs.to_vec()),
+                };
+                Some(Abs::Ref(s.alloc(HeapObj::Array(obj))))
+            }
             // `new ArrayBuffer(n)`: n zero bytes, typed by its first view.
             "ArrayBuffer" => {
                 let n = match args.first() {
@@ -8576,6 +8634,11 @@ impl Js {
     /// prelude (`prelude.js`).
     fn try_array_native(&self, s: &mut State, m: &str, recv: usize, args: &[Abs], pc: usize) -> Option<Abs> {
         let HeapObj::Array(xs) = s.heap[&recv].clone() else { return None };
+        // With holes, only the methods that read a hole as `undefined` are
+        // native; the others (which skip or move holes) run self-hosted.
+        if !xs.holes.is_empty() && !matches!(m, "join" | "toString" | "at" | "includes" | "toReversed" | "push") {
+            return None;
+        }
         let xs = xs.elems;
         let len = xs.len() as f64;
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Abs::Undef);
@@ -8889,6 +8952,7 @@ impl Js {
                 Prop::data("input".into(), Abs::Str(text.to_string())),
                 Prop::data("groups".into(), groups),
             ],
+            holes: Default::default(),
         }));
         self.creation_pc.borrow_mut().insert(arr, pc);
         Some(Abs::Ref(arr))
@@ -9055,10 +9119,12 @@ impl Js {
         for _ in 0..10_000 {
             let proto = match &s.heap[&cur] {
                 HeapObj::Array(xs) => {
-                    if xs.iter().any(|x| *x == Abs::Undef) {
-                        return None; // holes and `undefined` look alike
+                    // (Holes are not keys; named own properties are not
+                    // modeled here.)
+                    if !xs.props.is_empty() {
+                        return None;
                     }
-                    for i in 0..xs.len() {
+                    for i in (0..xs.len()).filter(|i| xs.has(*i)) {
                         if seen.insert(i.to_string()) {
                             out.push(i.to_string());
                         }
@@ -9358,12 +9424,11 @@ impl Js {
             }
             Abs::Ref(a) => match &s.heap[a] {
                 HeapObj::Array(xs) => {
-                    // A hole is skipped, a present `undefined` copied: the model
-                    // cannot tell them apart.
-                    if xs.iter().any(|x| *x == Abs::Undef) {
+                    // A hole is skipped, a present `undefined` copied.
+                    if !xs.props.is_empty() {
                         return None;
                     }
-                    Some(xs.iter().enumerate().map(|(i, x)| (i.to_string(), x.clone())).collect())
+                    Some(xs.iter().enumerate().filter(|(i, _)| xs.has(*i)).map(|(i, x)| (i.to_string(), x.clone())).collect())
                 }
                 HeapObj::Closure { known: false, .. } | HeapObj::Builtin { .. } => None,
                 o => {
@@ -9948,6 +10013,10 @@ impl Js {
                     .map(|e| self.mat_inline(e, heap, out, seen))
                     .collect();
                 out.push(Op::NewArray { dst, elems: re });
+                // Holes: an element of the literal, deleted.
+                for &h in &arr.holes {
+                    out.push(Op::DeleteIndex { arr: RExpr::Var(dst), index: RExpr::Num(JsNum::int(h as i64)) });
+                }
                 if !arr.props.is_empty() {
                     let o = HeapObj::Array(arr);
                     let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
@@ -10167,11 +10236,23 @@ impl Js {
                     fills.extend(ops);
                 }
                 for (i, e) in arr.elems.clone().into_iter().enumerate() {
+                    // (A hole is an index left unwritten.)
+                    if arr.holes.contains(&i) {
+                        continue;
+                    }
                     let rv = self.mat_value(&e, heap, shells, fills, seen);
                     fills.push(Op::SetIndex {
                         arr: RExpr::Var(dst),
                         index: RExpr::Num(JsNum::int(i as i64)),
                         val: rv,
+                    });
+                }
+                // Trailing holes: the length is longer than the last element.
+                if arr.holes.contains(&arr.elems.len().wrapping_sub(1)) {
+                    fills.push(Op::SetProp {
+                        obj: RExpr::Var(dst),
+                        key: "length".into(),
+                        val: RExpr::Num(JsNum::int(arr.elems.len() as i64)),
                     });
                 }
             }

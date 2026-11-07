@@ -4,9 +4,9 @@
 // the matching function below with the array as `this`, so a call over
 // static data folds like user code: loops over a static length unroll and
 // callbacks inline. Each follows the ECMAScript algorithm for an ordinary
-// array. (Arrays in the model have no holes: an absent element reads as
-// `undefined` and is visited.) A method of a runtime array is not routed
-// here: it stays the runtime's own method call.
+// array, holes included: the methods the spec has skip a hole test `k in this`
+// (HasProperty), the others read it as `undefined`. A method of a runtime
+// array is not routed here: it stays the runtime's own method call.
 //
 // Names are `__pe_Array_<method>`; the specializer looks them up by name.
 "use strict";
@@ -28,8 +28,8 @@ function __pe_relative(rel, len, dflt) {
 function __pe_Array_map(callback, thisArg) {
   var len = this.length;
   __pe_callable(callback);
-  var out = [];
-  for (var k = 0; k < len; k++) out.push(callback.call(thisArg, this[k], k, this));
+  var out = new Array(len);
+  for (var k = 0; k < len; k++) if (k in this) out[k] = callback.call(thisArg, this[k], k, this);
   return out;
 }
 
@@ -38,6 +38,7 @@ function __pe_Array_filter(callback, thisArg) {
   __pe_callable(callback);
   var out = [];
   for (var k = 0; k < len; k++) {
+    if (!(k in this)) continue;
     var v = this[k];
     if (callback.call(thisArg, v, k, this)) out.push(v);
   }
@@ -47,7 +48,7 @@ function __pe_Array_filter(callback, thisArg) {
 function __pe_Array_forEach(callback, thisArg) {
   var len = this.length;
   __pe_callable(callback);
-  for (var k = 0; k < len; k++) callback.call(thisArg, this[k], k, this);
+  for (var k = 0; k < len; k++) if (k in this) callback.call(thisArg, this[k], k, this);
   return undefined;
 }
 
@@ -59,11 +60,12 @@ function __pe_Array_reduce(callback, initial) {
   if (arguments.length >= 2) {
     acc = initial;
   } else {
-    if (len === 0) throw new TypeError("Reduce of empty array with no initial value");
-    acc = this[0];
-    k = 1;
+    while (k < len && !(k in this)) k++;
+    if (k >= len) throw new TypeError("Reduce of empty array with no initial value");
+    acc = this[k];
+    k++;
   }
-  for (; k < len; k++) acc = callback(acc, this[k], k, this);
+  for (; k < len; k++) if (k in this) acc = callback(acc, this[k], k, this);
   return acc;
 }
 
@@ -75,25 +77,26 @@ function __pe_Array_reduceRight(callback, initial) {
   if (arguments.length >= 2) {
     acc = initial;
   } else {
-    if (len === 0) throw new TypeError("Reduce of empty array with no initial value");
+    while (k >= 0 && !(k in this)) k--;
+    if (k < 0) throw new TypeError("Reduce of empty array with no initial value");
     acc = this[k];
     k = k - 1;
   }
-  for (; k >= 0; k--) acc = callback(acc, this[k], k, this);
+  for (; k >= 0; k--) if (k in this) acc = callback(acc, this[k], k, this);
   return acc;
 }
 
 function __pe_Array_some(callback, thisArg) {
   var len = this.length;
   __pe_callable(callback);
-  for (var k = 0; k < len; k++) if (callback.call(thisArg, this[k], k, this)) return true;
+  for (var k = 0; k < len; k++) if (k in this && callback.call(thisArg, this[k], k, this)) return true;
   return false;
 }
 
 function __pe_Array_every(callback, thisArg) {
   var len = this.length;
   __pe_callable(callback);
-  for (var k = 0; k < len; k++) if (!callback.call(thisArg, this[k], k, this)) return false;
+  for (var k = 0; k < len; k++) if (k in this && !callback.call(thisArg, this[k], k, this)) return false;
   return true;
 }
 
@@ -136,6 +139,7 @@ function __pe_Array_flatMap(callback, thisArg) {
   __pe_callable(callback);
   var out = [];
   for (var k = 0; k < len; k++) {
+    if (!(k in this)) continue;
     var r = callback.call(thisArg, this[k], k, this);
     if (Array.isArray(r)) {
       for (var j = 0; j < r.length; j++) out.push(r[j]);
@@ -165,7 +169,7 @@ function __pe_Array_toString() {
 function __pe_Array_indexOf(search, fromIndex) {
   var len = this.length;
   var k = __pe_relative(fromIndex, len, 0);
-  for (; k < len; k++) if (this[k] === search) return k;
+  for (; k < len; k++) if (k in this && this[k] === search) return k;
   return -1;
 }
 
@@ -175,7 +179,7 @@ function __pe_Array_lastIndexOf(search, fromIndex) {
   if (k !== k) k = 0;
   if (k < 0) k = len + k;
   if (k >= len) k = len - 1;
-  for (; k >= 0; k--) if (this[k] === search) return k;
+  for (; k >= 0; k--) if (k in this && this[k] === search) return k;
   return -1;
 }
 
@@ -203,20 +207,24 @@ function __pe_Array_slice(start, end) {
   var len = this.length;
   var k = __pe_relative(start, len, 0);
   var fin = __pe_relative(end, len, len);
-  var out = [];
-  for (; k < fin; k++) out.push(this[k]);
+  var out = new Array(fin > k ? fin - k : 0);
+  for (var n = 0; k < fin; k++, n++) if (k in this) out[n] = this[k];
   return out;
 }
 
 function __pe_Array_concat() {
-  var out = [];
-  for (var j = 0; j < this.length; j++) out.push(this[j]);
+  var total = this.length;
+  for (var i = 0; i < arguments.length; i++) total += Array.isArray(arguments[i]) ? arguments[i].length : 1;
+  var out = new Array(total);
+  var n = 0;
+  for (var j = 0; j < this.length; j++, n++) if (j in this) out[n] = this[j];
   for (var i = 0; i < arguments.length; i++) {
     var item = arguments[i];
     if (Array.isArray(item)) {
-      for (var k = 0; k < item.length; k++) out.push(item[k]);
+      for (var k = 0; k < item.length; k++, n++) if (k in item) out[n] = item[k];
     } else {
-      out.push(item);
+      out[n] = item;
+      n++;
     }
   }
   return out;
@@ -227,9 +235,20 @@ function __pe_Array_reverse() {
   var lower = 0;
   var upper = len - 1;
   while (lower < upper) {
-    var t = this[lower];
-    this[lower] = this[upper];
-    this[upper] = t;
+    var lowerExists = lower in this;
+    var upperExists = upper in this;
+    var lowerValue = this[lower];
+    var upperValue = this[upper];
+    if (lowerExists && upperExists) {
+      this[lower] = upperValue;
+      this[upper] = lowerValue;
+    } else if (upperExists) {
+      this[lower] = upperValue;
+      delete this[upper];
+    } else if (lowerExists) {
+      delete this[lower];
+      this[upper] = lowerValue;
+    }
     lower++;
     upper--;
   }
@@ -252,7 +271,10 @@ function __pe_Array_push() {
 function __pe_Array_unshift() {
   var n = arguments.length;
   var len = this.length;
-  for (var k = len - 1; k >= 0; k--) this[k + n] = this[k];
+  for (var k = len - 1; k >= 0; k--) {
+    if (k in this) this[k + n] = this[k];
+    else delete this[k + n];
+  }
   for (var i = 0; i < n; i++) this[i] = arguments[i];
   return this.length;
 }
@@ -267,6 +289,7 @@ function __pe_Array_flat(depth) {
 
 function __pe_flatten(out, src, depth) {
   for (var k = 0; k < src.length; k++) {
+    if (!(k in src)) continue;
     var e = src[k];
     if (depth > 0 && Array.isArray(e)) __pe_flatten(out, e, depth - 1);
     else out.push(e);
@@ -313,10 +336,13 @@ function __pe_mergeSort(items, comparefn) {
 
 function __pe_Array_sort(comparefn) {
   if (comparefn !== undefined) __pe_callable(comparefn);
+  var len = this.length;
   var items = [];
-  for (var k = 0; k < this.length; k++) items.push(this[k]);
+  for (var k = 0; k < len; k++) if (k in this) items.push(this[k]);
   var sorted = __pe_mergeSort(items, comparefn);
   for (var j = 0; j < sorted.length; j++) this[j] = sorted[j];
+  // The holes end up at the end.
+  for (var h = sorted.length; h < len; h++) delete this[h];
   return this;
 }
 
