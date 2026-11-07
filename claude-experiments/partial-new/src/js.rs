@@ -135,6 +135,14 @@ pub enum Expr {
     DefineProps(Box<Expr>, Vec<PropDef>),
     /// `Object.getPrototypeOf(e)` (for `super.m` lookups and `extends`).
     ProtoOf(Box<Expr>),
+    /// `super(args)` in a derived constructor, with the parent constructor
+    /// given explicitly. Binds and yields `this`.
+    SuperCall(Box<Expr>, Vec<Expr>),
+    /// `super(...args)` with the arguments as an array (a derived class's
+    /// default constructor forwards its `arguments`).
+    SuperCallSpread(Box<Expr>, Box<Expr>),
+    /// `new.target`.
+    NewTarget,
 }
 
 /// A property key in a definition: static, or computed at runtime.
@@ -344,6 +352,12 @@ enum Instr {
     SetProto,
     /// `[obj] -> [proto]`: `Object.getPrototypeOf(obj)`.
     GetProto,
+    /// `[parent, args...] -> [this]`: `super(args)`.
+    SuperCall(usize),
+    /// `[parent, argsArray] -> [this]`: `super(...args)`.
+    SuperCallSpread,
+    /// `[] -> [new.target]`.
+    PushNewTarget,
     /// `recv.m(args)`: pops the args, the method value and the receiver below
     /// it (pushed by `Dup` before the member read), and calls with
     /// `this = recv`.
@@ -710,6 +724,10 @@ struct Frame {
     this: Abs,
     /// What the caller does with this activation's return value.
     ret: RetMode,
+    /// `new.target`: the constructor `new` was applied to, in a constructor
+    /// activation (and the parent constructors `super(...)` runs); otherwise
+    /// `undefined`.
+    new_target: Abs,
 }
 
 /// How a returning activation hands its value to the caller.
@@ -722,15 +740,26 @@ enum RetMode {
     /// A `[[Construct]]`: an object return value replaces `this`, anything
     /// else yields `this` (the object `new` allocated).
     Construct,
+    /// A parent constructor run by `super(...)`: like `Construct`, and the
+    /// result also becomes the calling constructor's `this`.
+    SuperConstruct,
 }
 
 impl Frame {
     /// Every value the frame holds: locals, operand stack, `this`.
     fn values(&self) -> impl Iterator<Item = &Abs> {
-        self.locals.iter().chain(self.ostack.iter()).chain(std::iter::once(&self.this))
+        self.locals
+            .iter()
+            .chain(self.ostack.iter())
+            .chain(std::iter::once(&self.this))
+            .chain(std::iter::once(&self.new_target))
     }
     fn values_mut(&mut self) -> impl Iterator<Item = &mut Abs> {
-        self.locals.iter_mut().chain(self.ostack.iter_mut()).chain(std::iter::once(&mut self.this))
+        self.locals
+            .iter_mut()
+            .chain(self.ostack.iter_mut())
+            .chain(std::iter::once(&mut self.this))
+            .chain(std::iter::once(&mut self.new_target))
     }
 }
 impl PartialEq for Frame {
@@ -741,6 +770,7 @@ impl PartialEq for Frame {
             && self.ostack == o.ostack
             && self.this == o.this
             && self.ret == o.ret
+            && self.new_target == o.new_target
     }
 }
 impl Eq for Frame {}
@@ -752,6 +782,7 @@ impl std::hash::Hash for Frame {
         self.ostack.hash(h);
         self.this.hash(h);
         self.ret.hash(h);
+        self.new_target.hash(h);
     }
 }
 
@@ -1059,6 +1090,15 @@ fn analyze_loop_mutations(
                 popn!(1);
                 stack.push(None);
             }
+            Instr::SuperCall(nargs) => {
+                popn!(nargs + 1);
+                stack.push(None);
+            }
+            Instr::SuperCallSpread => {
+                popn!(2);
+                stack.push(None);
+            }
+            Instr::PushNewTarget => stack.push(None),
             Instr::JmpIfFalsy(_) => popn!(1),
             Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::PopHandler => {}
         }
@@ -1222,6 +1262,23 @@ fn analyze_dispatch_drivers(
                 let e = pop!();
                 stack.push(Ent { slot: None, ff: consumed(e) });
             }
+            Instr::SuperCall(nargs) => {
+                for _ in 0..nargs + 1 {
+                    let e = pop!();
+                    for s in consumed(e) {
+                        if s < drivers.len() {
+                            drivers[s] = true;
+                        }
+                    }
+                }
+                stack.push(Ent::default());
+            }
+            Instr::SuperCallSpread => {
+                let _ = pop!();
+                let _ = pop!();
+                stack.push(Ent::default());
+            }
+            Instr::PushNewTarget => stack.push(Ent::default()),
             Instr::SetPropOp(_) | Instr::PushArr | Instr::DeleteIndexOp => {
                 let _ = pop!();
                 let _ = pop!();
@@ -1770,6 +1827,19 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
             compile_expr(e, code, aux);
             code.push(Instr::GetProto);
         }
+        Expr::SuperCall(parent, args) => {
+            compile_expr(parent, code, aux);
+            for a in args {
+                compile_expr(a, code, aux);
+            }
+            code.push(Instr::SuperCall(args.len()));
+        }
+        Expr::SuperCallSpread(parent, arr) => {
+            compile_expr(parent, code, aux);
+            compile_expr(arr, code, aux);
+            code.push(Instr::SuperCallSpread);
+        }
+        Expr::NewTarget => code.push(Instr::PushNewTarget),
         Expr::Update { place, op, prefix } => compile_update(place, *op, *prefix, code, aux),
     }
 }
@@ -2179,6 +2249,11 @@ pub struct ResidualFn {
     pub ncaptured: usize,
     pub nparams: usize,
     pub body: Program<Op, Cond>,
+    /// The function's JS `name` (what `f.name` reads in the original).
+    pub js_name: String,
+    /// The function is materialized as a runtime value somewhere (so its
+    /// residual form needs its `name`, and a factory when it captures).
+    pub used_as_value: bool,
 }
 
 impl Js {
@@ -2484,6 +2559,8 @@ impl Js {
             ncaptured: self.ncaptured[fid],
             nparams: self.nparams[fid],
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
+            js_name: self.names[fid].clone(),
+            used_as_value: false,
         });
 
         let ncap = self.ncaptured[fid];
@@ -2531,6 +2608,8 @@ impl Js {
                 entry_skel: vec![Skel::Dyn; nparams],
                 this: Abs::Dyn(RExpr::This),
                 ret: RetMode::Value,
+                // The runtime `new.target` meta-property.
+                new_target: Abs::Dyn(RExpr::Global("new.target".to_string())),
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -2579,6 +2658,7 @@ impl Js {
                 entry_skel: Vec::new(),
                 this: Abs::Dyn(RExpr::This),
                 ret: RetMode::Value,
+                new_target: Abs::Undef,
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -3012,6 +3092,25 @@ fn delete_resolves_statically(heap: &Heap, addr: usize, k: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// JSON string quoting (`QuoteJSONString`).
+fn json_quote(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }
 
 /// Define own property `k` of `o` (replacing value and attributes, keeping
@@ -3878,7 +3977,15 @@ impl Client for Js {
                                         None => true,
                                     }
                                 }
-                                Found::Accessor { .. } => true,
+                                // A getter runs with the original receiver as
+                                // `this`; a missing getter reads `undefined`.
+                                Found::Accessor { get, .. } => {
+                                    if get == Abs::Undef {
+                                        return self.push(s, Abs::Undef);
+                                    }
+                                    s.top_mut().ostack.push(get);
+                                    return self.do_call(s, 0, pc, out, Abs::Ref(addr), RetMode::Value, Abs::Undef);
+                                }
                                 _ => false,
                             }
                         }
@@ -3896,6 +4003,24 @@ impl Client for Js {
             Instr::SetPropOp(k) => {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let o = s.top_mut().ostack.pop().unwrap();
+                // An accessor on the chain: the setter runs with the receiver
+                // as `this` (its result is dropped). Without a setter the write
+                // is ignored in sloppy code and throws in strict code.
+                if let Abs::Ref(addr) = &o {
+                    let addr = *addr;
+                    if matches!(&s.heap[&addr], HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }) {
+                        if let Found::Accessor { set, .. } = lookup_prop(&s.heap, addr, k) {
+                            let strict = self.fn_strict[s.top().func];
+                            if set != Abs::Undef {
+                                s.top_mut().ostack.push(set);
+                                s.top_mut().ostack.push(v);
+                                return self.do_call(s, 1, pc, out, Abs::Ref(addr), RetMode::Discard, Abs::Undef);
+                            } else if !strict {
+                                return self.advance(s);
+                            }
+                        }
+                    }
+                }
                 match o {
                     // Static object: update or append the field in the abstract
                     // heap (stays scalar-replaced). A may-throw RHS is committed
@@ -4330,12 +4455,37 @@ impl Client for Js {
                 };
                 self.push(s, v)
             }
-            Instr::Call(nargs) => self.do_call(s, *nargs, pc, out, Abs::Undef, RetMode::Value),
+            Instr::PushNewTarget => {
+                let v = s.top().new_target.clone();
+                self.push(s, v)
+            }
+            Instr::SuperCall(nargs) => {
+                let base = s.top().ostack.len() - nargs;
+                let args: Vec<Abs> = s.top_mut().ostack.split_off(base);
+                let parent = s.top_mut().ostack.pop().unwrap();
+                self.super_call(s, parent, args, pc, out)
+            }
+            Instr::SuperCallSpread => {
+                let arr = s.top_mut().ostack.pop().unwrap();
+                let parent = s.top_mut().ostack.pop().unwrap();
+                match &arr {
+                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Array(_)) => {
+                        let HeapObj::Array(args) = s.heap[a].clone() else { unreachable!() };
+                        self.super_call(s, parent, args, pc, out)
+                    }
+                    _ => {
+                        let mut escaped = std::collections::HashSet::new();
+                        let arr_r = self.operand_rexpr(s, &arr, &mut escaped, out);
+                        self.runtime_super(s, parent, arr_r, pc, out)
+                    }
+                }
+            }
+            Instr::Call(nargs) => self.do_call(s, *nargs, pc, out, Abs::Undef, RetMode::Value, Abs::Undef),
             Instr::CallMethod(nargs) => {
                 // Lift the receiver out from under the method value and args.
                 let at = s.top().ostack.len() - nargs - 2;
                 let recv = s.top_mut().ostack.remove(at);
-                self.do_call(s, *nargs, pc, out, recv, RetMode::Value)
+                self.do_call(s, *nargs, pc, out, recv, RetMode::Value, Abs::Undef)
             }
             Instr::NewOp(nargs) => {
                 // `new callee(args)` passes through: bind once to a temp (it is
@@ -4362,6 +4512,14 @@ impl Client for Js {
                 if let Abs::Ref(addr) = &callee {
                     let addr = *addr;
                     if let HeapObj::Closure { fid, .. } = &s.heap[&addr] {
+                        // A derived class's `this` is bound by `super(...)`,
+                        // which allocates it from `new.target`.
+                        if self.fn_kinds[*fid] == (FnKind::ClassCtor { derived: true }) {
+                            let callee_v = callee.clone();
+                            s.top_mut().ostack.push(callee);
+                            s.top_mut().ostack.extend(args);
+                            return self.do_call(s, *nargs, pc, out, Abs::Undef, RetMode::Construct, callee_v);
+                        }
                         if matches!(self.fn_kinds[*fid], FnKind::Normal | FnKind::ClassCtor { derived: false }) {
                             let fid = *fid;
                             self.ensure_prototype(s, addr);
@@ -4386,9 +4544,10 @@ impl Client for Js {
                             };
                             let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto });
                             self.creation_pc.borrow_mut().insert(obj, pc);
+                            let callee_v = callee.clone();
                             s.top_mut().ostack.push(callee);
                             s.top_mut().ostack.extend(args);
-                            return self.do_call(s, *nargs, pc, out, Abs::Ref(obj), RetMode::Construct);
+                            return self.do_call(s, *nargs, pc, out, Abs::Ref(obj), RetMode::Construct, callee_v);
                         }
                     }
                 }
@@ -4565,6 +4724,11 @@ impl Client for Js {
                         RetMode::Discard => {}
                         RetMode::Construct => {
                             let r = self.construct_result(s, v, f.this, pc, out);
+                            s.top_mut().ostack.push(r);
+                        }
+                        RetMode::SuperConstruct => {
+                            let r = self.construct_result(s, v, f.this, pc, out);
+                            s.top_mut().this = r.clone();
                             s.top_mut().ostack.push(r);
                         }
                     }
@@ -5628,6 +5792,7 @@ impl Js {
         out: &mut Vec<Op>,
         this: Abs,
         ret: RetMode,
+        new_target: Abs,
     ) -> Step<Js> {
         let base = s.top().ostack.len() - nargs;
         let args: Vec<Abs> = s.top_mut().ostack.split_off(base);
@@ -5683,7 +5848,7 @@ impl Js {
                                 let n = spread.len();
                                 s.top_mut().ostack.push(this.clone());
                                 s.top_mut().ostack.extend(spread);
-                                return self.do_call(s, n, pc, out, new_this, ret);
+                                return self.do_call(s, n, pc, out, new_this, ret, Abs::Undef);
                             }
                         }
                     }
@@ -5754,6 +5919,12 @@ impl Js {
         if let Abs::Dyn(RExpr::Get(obj, method)) = &callee {
             if let RExpr::Global(g) = &**obj {
                 if let Some(v) = self.try_builtin_static(g, method, &args) {
+                    s.top_mut().pc += 1;
+                    s.top_mut().ostack.push(v);
+                    return Step::Continue;
+                }
+                let (g, method) = (g.clone(), method.clone());
+                if let Some(v) = self.try_builtin_on_heap(s, &g, &method, &args, pc) {
                     s.top_mut().pc += 1;
                     s.top_mut().ostack.push(v);
                     return Step::Continue;
@@ -5994,6 +6165,7 @@ impl Js {
             entry_skel,
             this,
             ret,
+            new_target,
         });
         Step::Continue
     }
@@ -6072,6 +6244,240 @@ impl Js {
             }
             _ => None,
         }
+    }
+
+    /// Fold a static built-in that reads or builds modeled objects
+    /// (`Object.keys`, `JSON.stringify`, ...), or `None` to call it at
+    /// runtime. Never runs user code: anything that would (a getter, a
+    /// `toJSON`, a `valueOf`) is left to the runtime.
+    fn try_builtin_on_heap(&self, s: &mut State, g: &str, method: &str, args: &[Abs], pc: usize) -> Option<Abs> {
+        let arg = |i: usize| args.get(i).cloned().unwrap_or(Abs::Undef);
+        let new_array = |s: &mut State, elems: Vec<Abs>| -> Abs {
+            let a = s.alloc(HeapObj::Array(elems));
+            self.creation_pc.borrow_mut().insert(a, pc);
+            Abs::Ref(a)
+        };
+        match (g, method) {
+            // Keys alone never run a getter.
+            ("Object", "keys") if matches!(arg(0), Abs::Ref(a) if matches!(&s.heap[&a], HeapObj::Object { .. })) => {
+                let Abs::Ref(a) = arg(0) else { unreachable!() };
+                let keys: Vec<Abs> = own_keys_order(s.heap[&a].props().unwrap())
+                    .into_iter()
+                    .filter(|p| p.attrs & ENUMERABLE != 0)
+                    .map(|p| Abs::Str(p.key.clone()))
+                    .collect();
+                Some(new_array(s, keys))
+            }
+            ("Object", "keys") | ("Object", "values") | ("Object", "entries") => {
+                let entries = self.copyable_props(s, &arg(0))?;
+                // A primitive argument is coerced (`Object.keys(5)` is `[]`);
+                // `null`/`undefined` throw.
+                if matches!(arg(0), Abs::Undef | Abs::Null) {
+                    return None;
+                }
+                let elems: Vec<Abs> = match method {
+                    "keys" => entries.into_iter().map(|(k, _)| Abs::Str(k)).collect(),
+                    "values" => entries.into_iter().map(|(_, v)| v).collect(),
+                    _ => entries
+                        .into_iter()
+                        .map(|(k, v)| new_array(s, vec![Abs::Str(k), v]))
+                        .collect(),
+                };
+                Some(new_array(s, elems))
+            }
+            ("Object", "getPrototypeOf") => match &arg(0) {
+                Abs::Ref(a) => match &s.heap[a] {
+                    HeapObj::Object { proto: Abs::Undef, .. } => None,
+                    HeapObj::Object { proto, .. } => Some(proto.clone()),
+                    HeapObj::Closure { known: true, proto, .. } if *proto != INTRINSIC_PROTO => Some(proto.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            ("Object", "create") if args.len() == 1 => match arg(0) {
+                p @ (Abs::Null | Abs::Ref(_)) => {
+                    if let Abs::Ref(a) = &p {
+                        if !matches!(&s.heap[a], HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }) {
+                            return None;
+                        }
+                    }
+                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p });
+                    self.creation_pc.borrow_mut().insert(o, pc);
+                    Some(Abs::Ref(o))
+                }
+                _ => None,
+            },
+            ("Object", "setPrototypeOf") if args.len() == 2 => match (arg(0), arg(1)) {
+                (Abs::Ref(a), p @ (Abs::Null | Abs::Ref(_))) if matches!(&s.heap[&a], HeapObj::Object { .. }) => {
+                    // A cycle would throw.
+                    let mut cur = p.clone();
+                    while let Abs::Ref(c) = cur {
+                        if c == a {
+                            return None;
+                        }
+                        cur = match &s.heap[&c] {
+                            HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto.clone(),
+                            _ => Abs::Null,
+                        };
+                    }
+                    if let HeapObj::Object { proto, .. } = s.heap.get_mut(&a).unwrap() {
+                        *proto = p;
+                    }
+                    Some(Abs::Ref(a))
+                }
+                _ => None,
+            },
+            ("Object", "assign") => {
+                let Abs::Ref(t) = arg(0) else { return None };
+                if !matches!(&s.heap[&t], HeapObj::Object { .. }) {
+                    return None;
+                }
+                let mut all = vec![];
+                for src in args.iter().skip(1) {
+                    all.extend(self.copyable_props(s, src)?);
+                }
+                // `Object.assign` assigns (setters on the target run): only
+                // when every key assigns plainly.
+                if !all.iter().all(|(k, _)| set_resolves_statically(&s.heap, t, k)) {
+                    return None;
+                }
+                for (k, v) in all {
+                    set_data_prop(s.heap.get_mut(&t).unwrap(), &k, v);
+                }
+                Some(Abs::Ref(t))
+            }
+            ("Object", "defineProperty") if args.len() == 3 => {
+                let Abs::Ref(o) = arg(0) else { return None };
+                if !matches!(&s.heap[&o], HeapObj::Object { .. }) {
+                    return None;
+                }
+                let k = self.prop_key_static(s, &arg(1))?;
+                let Abs::Ref(d) = arg(2) else { return None };
+                let HeapObj::Object { props: dp, .. } = &s.heap[&d] else { return None };
+                // Only a plain descriptor's own data fields.
+                let field = |name: &str| -> Option<Option<Abs>> {
+                    match dp.iter().find(|p| p.key == name) {
+                        None => Some(None),
+                        Some(Prop { val: PVal::Data(v), .. }) => Some(Some(v.clone())),
+                        Some(_) => None,
+                    }
+                };
+                let truthy = |v: Option<Abs>| -> Option<bool> { v.map_or(Some(false), |v| v.truthy()) };
+                let (value, get, set) = (field("value")?, field("get")?, field("set")?);
+                let mut attrs = 0;
+                if truthy(field("enumerable")?)? {
+                    attrs |= ENUMERABLE;
+                }
+                if truthy(field("configurable")?)? {
+                    attrs |= CONFIGURABLE;
+                }
+                let writable = truthy(field("writable")?)?;
+                // Redefining an existing property merges with it; only a
+                // fresh one is modeled.
+                if s.heap[&o].own(&k).is_some() {
+                    return None;
+                }
+                let val = if get.is_some() || set.is_some() {
+                    if value.is_some() || writable {
+                        return None; // a TypeError
+                    }
+                    PVal::Accessor { get: get.unwrap_or(Abs::Undef), set: set.unwrap_or(Abs::Undef) }
+                } else {
+                    if writable {
+                        attrs |= WRITABLE;
+                    }
+                    PVal::Data(value.unwrap_or(Abs::Undef))
+                };
+                define_own(s.heap.get_mut(&o).unwrap(), &k, val, attrs);
+                Some(Abs::Ref(o))
+            }
+            ("Object", "is") if args.len() == 2 => match (arg(0), arg(1)) {
+                (Abs::Num(a), Abs::Num(b)) => Some(Abs::Bool(a == b)), // identity: NaN is NaN, -0 is not 0
+                (a, b) if !a.is_dynamic() && !b.is_dynamic() => Some(Abs::Bool(static_strict_eq(&a, &b))),
+                _ => None,
+            },
+            ("Array", "isArray") => match arg(0) {
+                Abs::Ref(a) => Some(Abs::Bool(matches!(&s.heap[&a], HeapObj::Array(_)))),
+                Abs::Dyn(_) => None,
+                _ => Some(Abs::Bool(false)),
+            },
+            ("JSON", "stringify") if args.len() == 1 => {
+                let mut out = String::new();
+                let mut stack = vec![];
+                match self.json_stringify(s, &arg(0), &mut out, &mut stack)? {
+                    true => Some(Abs::Str(out)),
+                    false => Some(Abs::Undef),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `JSON.stringify` of a static value into `out`; `Some(false)` when the
+    /// value serializes to nothing (`undefined`, a function), `None` when it
+    /// needs the runtime (a `toJSON` method, a getter, a cycle, a dynamic
+    /// part).
+    fn json_stringify(&self, s: &State, v: &Abs, out: &mut String, stack: &mut Vec<usize>) -> Option<bool> {
+        match v {
+            Abs::Null => out.push_str("null"),
+            Abs::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Abs::Num(n) => out.push_str(&if n.f().is_finite() { n.to_js_string() } else { "null".to_string() }),
+            Abs::Str(st) => json_quote(st, out),
+            Abs::Undef => return Some(false),
+            Abs::Dyn(_) => return None,
+            Abs::Ref(a) => {
+                if stack.contains(a) {
+                    return None; // a TypeError at runtime
+                }
+                match &s.heap[a] {
+                    HeapObj::Closure { .. } => return Some(false),
+                    HeapObj::Builtin { .. } => return None,
+                    HeapObj::Array(xs) => {
+                        // (Arrays have no own `toJSON`; `Array.prototype` has none.)
+                        stack.push(*a);
+                        out.push('[');
+                        for (i, x) in xs.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            if !self.json_stringify(s, x, out, stack)? {
+                                out.push_str("null");
+                            }
+                        }
+                        out.push(']');
+                        stack.pop();
+                    }
+                    o @ HeapObj::Object { props, .. } => {
+                        if !matches!(lookup_prop(&s.heap, *a, "toJSON"), Found::Missing) {
+                            return None;
+                        }
+                        let _ = o;
+                        stack.push(*a);
+                        out.push('{');
+                        let mut first = true;
+                        for p in own_keys_order(props) {
+                            if p.attrs & ENUMERABLE == 0 {
+                                continue;
+                            }
+                            let PVal::Data(val) = &p.val else { return None };
+                            let mut item = String::new();
+                            json_quote(&p.key, &mut item);
+                            item.push(':');
+                            if self.json_stringify(s, val, &mut item, stack)? {
+                                if !first {
+                                    out.push(',');
+                                }
+                                first = false;
+                                out.push_str(&item);
+                            }
+                        }
+                        out.push('}');
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        Some(true)
     }
 
     /// Fold `Object.prototype.<method>` called with receiver `this` and static
@@ -6282,6 +6688,76 @@ impl Js {
         }
     }
 
+    /// `super(args)`: run the parent constructor as a `[[Construct]]` with the
+    /// current `new.target`; its result becomes this frame's `this`. A modeled
+    /// base-class parent gets a fresh object whose prototype is
+    /// `new.target.prototype`; a derived parent binds it with its own `super`.
+    fn super_call(&self, s: &mut State, parent: Abs, args: Vec<Abs>, pc: usize, out: &mut Vec<Op>) -> Step<Js> {
+        let nt = s.top().new_target.clone();
+        if let (Abs::Ref(paddr), Abs::Ref(ntaddr)) = (&parent, &nt) {
+            let (paddr, ntaddr) = (*paddr, *ntaddr);
+            if let HeapObj::Closure { fid, known: true, .. } = &s.heap[&paddr] {
+                let kind = self.fn_kinds[*fid];
+                let nargs = args.len();
+                match kind {
+                    FnKind::ClassCtor { derived: true } => {
+                        s.top_mut().ostack.push(parent.clone());
+                        s.top_mut().ostack.extend(args);
+                        return self.do_call(s, nargs, pc, out, Abs::Undef, RetMode::SuperConstruct, nt);
+                    }
+                    FnKind::Normal | FnKind::ClassCtor { derived: false } => {
+                        self.ensure_prototype(s, ntaddr);
+                        let proto = match lookup_prop(&s.heap, ntaddr, "prototype") {
+                            Found::Data(p @ (Abs::Ref(_) | Abs::Dyn(_))) => p,
+                            Found::Unknown => {
+                                let mut escaped = std::collections::HashSet::new();
+                                let nt_r = self.operand_rexpr(s, &nt, &mut escaped, out);
+                                let t = self.aux_var(11, pc, 0);
+                                self.emit_temp(s, t, RExpr::Get(Box::new(nt_r), "prototype".into()), pc, out);
+                                Abs::Dyn(RExpr::Var(t))
+                            }
+                            _ => INTRINSIC_PROTO,
+                        };
+                        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto });
+                        self.creation_pc.borrow_mut().insert(obj, pc);
+                        let nt = s.top().new_target.clone();
+                        s.top_mut().ostack.push(parent.clone());
+                        s.top_mut().ostack.extend(args);
+                        return self.do_call(s, nargs, pc, out, Abs::Ref(obj), RetMode::SuperConstruct, nt);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // A runtime parent (a built-in like `Error`, or one not modeled):
+        // `Reflect.construct(parent, args, new.target)`.
+        let mut escaped = std::collections::HashSet::new();
+        let arg_rs: Vec<RExpr> = args.iter().map(|a| self.operand_rexpr(s, a, &mut escaped, out)).collect();
+        let arr = self.aux_var(12, pc, 0);
+        out.push(Op::NewArray { dst: arr, elems: arg_rs });
+        self.runtime_super(s, parent, RExpr::Var(arr), pc, out)
+    }
+
+    /// `super(...)` at runtime: `this = Reflect.construct(parent, args, new.target)`.
+    fn runtime_super(&self, s: &mut State, parent: Abs, args_r: RExpr, pc: usize, out: &mut Vec<Op>) -> Step<Js> {
+        self.forbid_residual_in_try(s, "a runtime super call");
+        self.freeze_before_opaque_call(s, pc, out);
+        let fids = self.runtime_reachable_fns(false);
+        self.forget_fns(s, &fids, out);
+        let mut escaped = std::collections::HashSet::new();
+        let parent_r = self.operand_rexpr(s, &parent, &mut escaped, out);
+        let nt = s.top().new_target.clone();
+        let nt_r = self.operand_rexpr(s, &nt, &mut escaped, out);
+        let construct = RExpr::Get(Box::new(RExpr::Global("Reflect".into())), "construct".into());
+        let dst = Js::opaque_call_var(pc);
+        self.emit_temp(s, dst, RExpr::Call(Box::new(construct), vec![parent_r, args_r, nt_r]), pc, out);
+        s.top_mut().pc += 1;
+        let this = Abs::Dyn(RExpr::Var(dst));
+        s.top_mut().this = this.clone();
+        s.top_mut().ostack.push(this);
+        Step::Continue
+    }
+
     /// Hand a call's result `v` to the caller per `ret` (a call that completed
     /// without pushing a frame: residual or opaque).
     fn finish_call(&self, s: &mut State, v: Abs, this: Abs, ret: RetMode, pc: usize, out: &mut Vec<Op>) {
@@ -6291,6 +6767,11 @@ impl Js {
             RetMode::Construct => {
                 // `this` may have escaped into the call: re-read it as such.
                 let r = self.construct_result(s, v, this, pc, out);
+                s.top_mut().ostack.push(r);
+            }
+            RetMode::SuperConstruct => {
+                let r = self.construct_result(s, v, this, pc, out);
+                s.top_mut().this = r.clone();
                 s.top_mut().ostack.push(r);
             }
         }
@@ -6480,6 +6961,7 @@ impl Js {
                 let caps: Vec<RExpr> =
                     captured.iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
                 let rfid = self.residual_fn_for(fid);
+                self.residual_fns.borrow_mut()[rfid].used_as_value = true;
                 self.materialized_fids.borrow_mut().insert(fid);
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
                     self.exposed_fns.borrow_mut().insert(fid);
@@ -6580,6 +7062,7 @@ impl Js {
                     .map(|c| self.mat_value(c, heap, shells, fills, seen))
                     .collect();
                 let rfid = self.residual_fn_for(fid);
+                self.residual_fns.borrow_mut()[rfid].used_as_value = true;
                 self.materialized_fids.borrow_mut().insert(fid);
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
                     self.exposed_fns.borrow_mut().insert(fid);
@@ -7880,7 +8363,10 @@ impl Js {
                 | Instr::DefineAccessor { .. }
                 | Instr::CopyProps
                 | Instr::SetProto
-                | Instr::GetProto => panic!(
+                | Instr::GetProto
+                | Instr::SuperCall(_)
+                | Instr::SuperCallSpread
+                | Instr::PushNewTarget => panic!(
                     "the Rust reference interpreter does not model property definitions or \
                      prototypes; validate such programs with the Node oracle"
                 ),
@@ -8219,6 +8705,7 @@ fn canonicalize_state(s: &State) -> State {
             entry_skel: f.entry_skel.clone(),
             this: remap(&f.this),
             ret: f.ret,
+            new_target: remap(&f.new_target),
         })
         .collect();
     State {
@@ -8326,17 +8813,15 @@ pub fn render_opaque(op: &str, parts: &[String]) -> String {
 /// True for residual nodes usable as a member base / call callee without parens
 /// (a reference-like chain such as `Math`, `v0`, `a.b`, `f()`).
 pub fn rexpr_is_ref_like(e: &RExpr) -> bool {
-    matches!(
-        e,
-        RExpr::Global(_)
-            | RExpr::Var(_)
-            | RExpr::Get(..)
-            | RExpr::Call(..)
-            | RExpr::This
-            // Decays to its `func` (always a frozen `Var`), so it renders as a
-            // ref-like primary — never needs wrapping as a member base.
-            | RExpr::BoundMethod { .. }
-    )
+    match e {
+        RExpr::Global(_) | RExpr::Var(_) | RExpr::Get(..) | RExpr::Call(..) | RExpr::This => true,
+        // Decays to its `func` (always a frozen `Var`), so it renders as a
+        // ref-like primary — never needs wrapping as a member base.
+        RExpr::BoundMethod { .. } => true,
+        // `__rfN` is a name; `__mkN(...)` is a call.
+        RExpr::FnRef { .. } => true,
+        _ => false,
+    }
 }
 
 /// Render `base.key`, parenthesizing the base only when needed.
@@ -8356,7 +8841,13 @@ pub fn render_call(callee: &RExpr, callee_str: String, args: &[String]) -> Strin
 
 /// Render `new callee(args)`, parenthesizing the callee only when needed.
 pub fn render_new(callee: &RExpr, callee_str: String, args: &[String]) -> String {
-    let c = if rexpr_is_ref_like(callee) { callee_str } else { format!("({callee_str})") };
+    // A call callee must be parenthesized: `new f()(x)` is `(new f())(x)`.
+    let call_like = matches!(callee, RExpr::Call(..)) || matches!(callee, RExpr::FnRef { caps, .. } if !caps.is_empty());
+    let c = if rexpr_is_ref_like(callee) && !call_like {
+        callee_str
+    } else {
+        format!("({callee_str})")
+    };
     format!("new {c}({})", args.join(", "))
 }
 
@@ -8397,11 +8888,14 @@ fn fmt_rexpr(e: &RExpr) -> String {
 
 /// Render a residual function reference with its captures bound:
 /// `__rf{rfid}` (no captures) or `__rf{rfid}.bind(null, caps...)`.
+/// A residual function as a value: the function itself, or for a closure a
+/// fresh function from its factory `__mkN(captures)` (see the codegen), which
+/// keeps the runtime `this` and supports `new`, unlike `bind`.
 pub fn render_fnref(rfid: usize, caps: &[String]) -> String {
     if caps.is_empty() {
         format!("__rf{rfid}")
     } else {
-        format!("__rf{rfid}.bind(null, {})", caps.join(", "))
+        format!("__mk{rfid}({})", caps.join(", "))
     }
 }
 

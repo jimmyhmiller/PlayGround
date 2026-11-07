@@ -14,7 +14,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use partial::js::{Bop, Clause, Expr, FnKind, FuncDef, Stmt};
+use partial::js::{
+    Bop, Clause, Expr, FnKind, FuncDef, PropDef, PropKey, Stmt, ATTR_CONFIGURABLE, ATTR_ENUMERABLE, ATTR_WRITABLE,
+};
 use partial::jsnum::JsNum;
 
 use crate::scope;
@@ -105,6 +107,50 @@ struct FnCtx {
     /// `arguments` object. The engine fills it with the actual call args on the
     /// inline path.
     arguments_slot: Option<usize>,
+    /// Set when lowering a class constructor.
+    ctor: Option<CtorInfo>,
+    /// The binding name an anonymous function or class being lowered right
+    /// now is assigned to (`var f = function () {}` names it "f").
+    name_hint: Option<String>,
+}
+
+/// What lowering a class constructor needs to know.
+#[derive(Clone, Copy)]
+struct CtorInfo {
+    /// The class has an `extends` clause (`this` is bound by `super(...)`).
+    derived: bool,
+    /// The class has instance fields, initialized by the captured `%init`
+    /// function: at entry in a base class, right after `super(...)` in a
+    /// derived one.
+    has_init: bool,
+    /// The implicit constructor of a derived class: `super(...arguments)`.
+    default_derived: bool,
+}
+
+/// How to lift a function.
+struct LiftOpts {
+    kind: FnKind,
+    /// The function's JS `name`.
+    name: String,
+    strict: bool,
+    ctor: Option<CtorInfo>,
+    /// Bindings to capture although the body's names don't mention them
+    /// (`%init`, `%super`, which constructor lowering references).
+    extra_free: Vec<String>,
+}
+
+impl LiftOpts {
+    fn new(kind: FnKind) -> Self {
+        LiftOpts { kind, name: String::new(), strict: false, ctor: None, extra_free: vec![] }
+    }
+    fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+    fn strict(mut self, strict: bool) -> Self {
+        self.strict = strict;
+        self
+    }
 }
 
 impl FnCtx {
@@ -120,6 +166,8 @@ impl FnCtx {
             boxed_params: HashSet::new(),
             hoisted_fns: HashSet::new(),
             arguments_slot: None,
+            ctor: None,
+            name_hint: None,
         }
     }
     /// The slot for this function's `arguments`, reserving one on first use.
@@ -288,8 +336,247 @@ impl Compiler {
         }
         body.extend(self.boxed_cell_stmts(ctx));
         body.extend(self.lower_fn_decls(stmts, ctx)?);
+        if let Some(ci) = ctx.ctor {
+            if ci.default_derived {
+                // `constructor(...args) { super(...args); }`
+                let args = ctx.arguments_slot_or_reserve();
+                body.extend(self.lower_super_call(ctx, SuperArgs::Spread(Expr::Var(args)))?);
+            } else if !ci.derived && ci.has_init {
+                body.push(self.init_call(ctx)?);
+            }
+        }
         body.extend(self.lower_stmts(stmts, ctx)?);
         Ok(body)
+    }
+
+    /// Declare a block-scoped binding initialized to `value` (a boxed
+    /// body-level binding writes its entry-created cell).
+    fn bind_lexical(&mut self, name: &str, value: Expr, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
+        if ctx.boxed_set.contains(name) {
+            match ctx.scopes[0].get(name).copied() {
+                Some(b) if b.boxed && ctx.scopes.len() == 1 => {
+                    out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value));
+                    return Ok(());
+                }
+                _ => {
+                    return Err(format!(
+                        "block-scoped `{name}` is captured and mutated inside a nested block; \
+                         not supported yet (use `var` or move it to the function body)"
+                    ))
+                }
+            }
+        }
+        let slot = ctx.declare(name);
+        out.push(Stmt::Let(slot, value));
+        Ok(())
+    }
+
+    /// Lower `e`, the value bound to `name`: an anonymous function, arrow or
+    /// class there takes `name` as its JS `name`.
+    fn lower_named(&mut self, e: &ast::Expr, name: &str, ctx: &mut FnCtx) -> R<Expr> {
+        let anonymous = match unparen(e) {
+            ast::Expr::Fn(f) => f.ident.is_none(),
+            ast::Expr::Class(c) => c.ident.is_none(),
+            ast::Expr::Arrow(_) => true,
+            _ => false,
+        };
+        if anonymous {
+            ctx.name_hint = Some(name.to_string());
+        }
+        let r = self.lower_expr(e, ctx);
+        ctx.name_hint = None;
+        r
+    }
+
+    /// `this` in the current function (the captured lexical `this` if any).
+    fn lower_this(&self, ctx: &FnCtx) -> Expr {
+        match ctx.resolve(scope::LEXICAL_THIS) {
+            Some(slot) => Expr::Var(slot),
+            None => Expr::This,
+        }
+    }
+
+    /// Run the class's instance field initializers on `this`.
+    fn init_call(&self, ctx: &FnCtx) -> R<Stmt> {
+        let init = ctx.resolve("%init").ok_or("internal: class field initializer not captured")?;
+        Ok(Stmt::ExprStmt(Expr::Call(
+            Box::new(Expr::Get(Box::new(Expr::Var(init)), "call".to_string())),
+            vec![Expr::This],
+        )))
+    }
+
+    /// `super(args)` in a derived constructor: construct with the parent,
+    /// bind `this` (and the captured lexical `this`), then run the field
+    /// initializers. The statements; the value of the call is `this`.
+    fn lower_super_call(&mut self, ctx: &mut FnCtx, args: SuperArgs) -> R<Vec<Stmt>> {
+        match ctx.ctor {
+            Some(CtorInfo { derived: true, .. }) => {}
+            _ => return Err("`super(...)` outside a derived class constructor".into()),
+        }
+        let parent = ctx.resolve("%super").ok_or("internal: superclass not captured")?;
+        let call = match args {
+            SuperArgs::List(a) => Expr::SuperCall(Box::new(Expr::Var(parent)), a),
+            SuperArgs::Spread(arr) => Expr::SuperCallSpread(Box::new(Expr::Var(parent)), Box::new(arr)),
+        };
+        let mut out = vec![Stmt::ExprStmt(call)];
+        if let Some(slot) = ctx.resolve(scope::LEXICAL_THIS) {
+            out.push(Stmt::Set(slot, Expr::This));
+        }
+        if ctx.ctor.is_some_and(|c| c.has_init) {
+            out.push(self.init_call(ctx)?);
+        }
+        Ok(out)
+    }
+
+    /// A property key: static (identifier, string, number) or computed.
+    fn lower_prop_key(&mut self, k: &ast::PropName, ctx: &mut FnCtx) -> R<PropKey> {
+        Ok(match k {
+            ast::PropName::Computed(c) => PropKey::Computed(self.lower_expr(&c.expr, ctx)?),
+            ast::PropName::Num(n) => PropKey::Static(JsNum(n.value).to_js_string()),
+            other => PropKey::Static(prop_name(other)?),
+        })
+    }
+
+    /// Lower a class to an expression whose value is its constructor:
+    /// create the constructor (capturing the superclass and the field
+    /// initializer), link prototypes for `extends`, define methods and
+    /// accessors (non-enumerable) on the prototype or the constructor, then
+    /// static fields. Inside the class, its name is a binding to the
+    /// constructor; methods find `super` through their home object.
+    fn lower_class(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx) -> R<Expr> {
+        let mut stmts = Vec::new();
+        ctx.push();
+        let derived = class.super_class.is_some();
+        if let Some(sc) = &class.super_class {
+            let e = self.lower_expr(sc, ctx)?;
+            let slot = ctx.declare_boxed("%super", false);
+            stmts.push(Stmt::Let(slot, e));
+        }
+        let mut instance_fields: Vec<(&ast::PropName, Option<&ast::Expr>)> = Vec::new();
+        let mut ctor: Option<&ast::Constructor> = None;
+        for m in &class.body {
+            match m {
+                ast::ClassMember::Constructor(c) => ctor = Some(c),
+                ast::ClassMember::ClassProp(p) if !p.is_static => {
+                    if matches!(p.key, ast::PropName::Computed(_)) {
+                        return Err("computed class field names are not supported yet".into());
+                    }
+                    instance_fields.push((&p.key, p.value.as_deref()));
+                }
+                ast::ClassMember::ClassProp(_) | ast::ClassMember::Method(_) | ast::ClassMember::Empty(_) => {}
+                ast::ClassMember::PrivateMethod(_) | ast::ClassMember::PrivateProp(_) => {
+                    return Err("private class members are not supported yet".into())
+                }
+                ast::ClassMember::StaticBlock(_) => return Err("static blocks are not supported yet".into()),
+                _ => return Err("unsupported class member".into()),
+            }
+        }
+        let has_init = !instance_fields.is_empty();
+        if has_init {
+            let (fid, caps) = self.lift_arrow(&[], ArrowBody::Fields(instance_fields), ctx, LiftOpts::new(FnKind::Method).strict(true))?;
+            let caps = self.capture_exprs(&caps, ctx)?;
+            let slot = ctx.declare_boxed("%init", false);
+            stmts.push(Stmt::Let(slot, Expr::Closure(fid, caps)));
+        }
+        // The constructor.
+        let info = CtorInfo { derived, has_init, default_derived: derived && ctor.is_none() };
+        let class_name = name.map(str::to_string).or_else(|| ctx.name_hint.take()).unwrap_or_default();
+        let mut opts = LiftOpts::new(FnKind::ClassCtor { derived }).strict(true).named(class_name);
+        opts.ctor = Some(info);
+        if has_init {
+            opts.extra_free.push("%init".into());
+        }
+        if derived {
+            opts.extra_free.push("%super".into());
+        }
+        let class_slot = ctx.declare_boxed("%class", false);
+        // The class name inside the class body refers to the constructor.
+        if let Some(n) = name {
+            ctx.scopes.last_mut().unwrap().insert(n.to_string(), Binding { slot: class_slot, boxed: false });
+        }
+        let (params, body): (Vec<ast::Pat>, Vec<ast::Stmt>) = match ctor {
+            Some(c) => {
+                let mut ps = Vec::new();
+                for p in &c.params {
+                    match p {
+                        ast::ParamOrTsParamProp::Param(p) => ps.push(p.pat.clone()),
+                        ast::ParamOrTsParamProp::TsParamProp(_) => return Err("TypeScript parameter properties".into()),
+                    }
+                }
+                (ps, c.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default())
+            }
+            None => (vec![], vec![]),
+        };
+        // Bind the home object for `super.m` inside the constructor.
+        let (fid, caps) = {
+            // (`%home` is bound below; the constructor reads it lazily, so
+            // capture the class and derive the prototype in the body.)
+            self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, opts)?
+        };
+        let caps = self.capture_exprs(&caps, ctx)?;
+        stmts.push(Stmt::Let(class_slot, Expr::Closure(fid, caps)));
+        if derived {
+            let sup = ctx.resolve("%super").unwrap();
+            // C.__proto__ = Super; C.prototype.__proto__ = Super.prototype
+            stmts.push(Stmt::ExprStmt(Expr::DefineProps(
+                Box::new(Expr::Var(class_slot)),
+                vec![PropDef::Proto(Expr::Var(sup))],
+            )));
+            stmts.push(Stmt::ExprStmt(Expr::DefineProps(
+                Box::new(Expr::Get(Box::new(Expr::Var(class_slot)), "prototype".into())),
+                vec![PropDef::Proto(Expr::Get(Box::new(Expr::Var(sup)), "prototype".into()))],
+            )));
+        }
+        let proto_slot = ctx.declare_boxed("%proto", false);
+        stmts.push(Stmt::Let(proto_slot, Expr::Get(Box::new(Expr::Var(class_slot)), "prototype".into())));
+        // Methods and accessors: non-enumerable.
+        let mut static_fields = Vec::new();
+        for m in &class.body {
+            match m {
+                ast::ClassMember::Method(m) => {
+                    let home = if m.is_static { class_slot } else { proto_slot };
+                    ctx.push();
+                    ctx.scopes.last_mut().unwrap().insert("%home".into(), Binding { slot: home, boxed: false });
+                    let key = self.lower_prop_key(&m.key, ctx)?;
+                    let params: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
+                    let body = m.function.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
+                    let fname = method_name(&key, match m.kind {
+                        ast::MethodKind::Method => "",
+                        ast::MethodKind::Getter => "get ",
+                        ast::MethodKind::Setter => "set ",
+                    });
+                    let (fid, caps) =
+                        self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Method).strict(true).named(fname))?;
+                    let func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                    ctx.pop();
+                    let def = match m.kind {
+                        ast::MethodKind::Method => PropDef::Data { key, value: func, attrs: WRITABLE_ATTRS | CONFIGURABLE_ATTR },
+                        ast::MethodKind::Getter => PropDef::Accessor { key, getter: true, func, attrs: CONFIGURABLE_ATTR },
+                        ast::MethodKind::Setter => PropDef::Accessor { key, getter: false, func, attrs: CONFIGURABLE_ATTR },
+                    };
+                    stmts.push(Stmt::ExprStmt(Expr::DefineProps(Box::new(Expr::Var(home)), vec![def])));
+                }
+                ast::ClassMember::ClassProp(p) if p.is_static => static_fields.push(p),
+                _ => {}
+            }
+        }
+        // Static fields, in order, with `this` the class.
+        for p in static_fields {
+            ctx.push();
+            ctx.scopes.last_mut().unwrap().insert(scope::LEXICAL_THIS.into(), Binding { slot: class_slot, boxed: false });
+            let key = self.lower_prop_key(&p.key, ctx)?;
+            let value = match &p.value {
+                Some(v) => self.lower_expr(v, ctx)?,
+                None => Expr::Undefined,
+            };
+            ctx.pop();
+            stmts.push(Stmt::ExprStmt(Expr::DefineProps(
+                Box::new(Expr::Var(class_slot)),
+                vec![PropDef::Data { key, value, attrs: DEFAULT_ATTRS }],
+            )));
+        }
+        ctx.pop();
+        Ok(Expr::Seq(stmts, Box::new(Expr::Var(class_slot))))
     }
 
     fn finish(mut self) -> Vec<FuncDef> {
@@ -349,7 +636,7 @@ impl Compiler {
                 None => return Err(format!("function `{name}` without a body")),
             };
             let (fid, captures) =
-                self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, FnKind::Normal)?;
+                self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Normal).named(name.clone()))?;
             let caps = self.capture_exprs(&captures, ctx)?;
             let closure = Expr::Closure(fid, caps);
             let b = ctx
@@ -393,19 +680,30 @@ impl Compiler {
         params: &[ast::Pat],
         body: ArrowBody,
         enclosing: &FnCtx,
-        kind: FnKind,
+        opts: LiftOpts,
     ) -> R<(usize, Vec<(String, bool)>)> {
+        let kind = opts.kind;
         // free variables visible outside become captures (deterministic order),
         // each tagged with whether it is a boxed cell in the enclosing scope.
         let is_arrow = kind == FnKind::Arrow;
         let param_refs: Vec<&ast::Pat> = params.iter().collect();
-        let free: Vec<String> = match &body {
+        let mut free: Vec<String> = match &body {
             ArrowBody::Block(s) => scope::analyze(&param_refs, scope::Body::Stmts(s), is_arrow).free,
             ArrowBody::BlockOwned(s) => scope::analyze(&param_refs, scope::Body::Stmts(s), is_arrow).free,
             ArrowBody::Expr(e) => scope::analyze(&param_refs, scope::Body::Expr(e), is_arrow).free,
+            ArrowBody::Fields(fs) => {
+                let stmts = field_value_stmts(fs);
+                scope::analyze(&[], scope::Body::Stmts(&stmts), false).free
+            }
         }
         .into_iter()
         .collect();
+        for n in &opts.extra_free {
+            if !free.contains(n) {
+                free.push(n.clone());
+            }
+        }
+        free.sort();
         let visible = enclosing.visible_names();
         let captures: Vec<(String, bool)> = free
             .into_iter()
@@ -416,12 +714,8 @@ impl Compiler {
             })
             .collect();
 
-        let own_body: Vec<ast::Stmt> = match &body {
-            ArrowBody::Block(s) => s.to_vec(),
-            ArrowBody::BlockOwned(s) => s.clone(),
-            ArrowBody::Expr(_) => Vec::new(),
-        };
         let mut ctx = FnCtx::new(HashSet::new());
+        ctx.ctor = opts.ctor;
         for (name, boxed) in &captures {
             ctx.declare_boxed(name, *boxed); // captured slots first; cell from enclosing
         }
@@ -434,18 +728,41 @@ impl Compiler {
                 let ret = ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(e.clone())) });
                 self.lower_function_body(&mut ctx, &param_refs, std::slice::from_ref(&ret), is_arrow)?
             }
+            ArrowBody::Fields(fs) => {
+                // Instance field initializers: define each on `this`, in order.
+                let analysis = field_value_stmts(&fs);
+                let mut body = self.lower_function_body(&mut ctx, &[], &[], false)?;
+                if scope::analyze(&[], scope::Body::Stmts(&analysis), false).nested_free.contains(scope::LEXICAL_THIS)
+                    && ctx.resolve(scope::LEXICAL_THIS).is_none()
+                {
+                    let slot = ctx.declare_var(scope::LEXICAL_THIS);
+                    body.insert(0, Stmt::Let(slot, Expr::This));
+                }
+                for (key, value) in fs {
+                    let key = self.lower_prop_key(key, &mut ctx)?;
+                    let value = match value {
+                        Some(v) => self.lower_expr(v, &mut ctx)?,
+                        None => Expr::Undefined,
+                    };
+                    let this = self.lower_this(&ctx);
+                    body.push(Stmt::ExprStmt(Expr::DefineProps(
+                        Box::new(this),
+                        vec![PropDef::Data { key, value, attrs: DEFAULT_ATTRS }],
+                    )));
+                }
+                body
+            }
         };
-        let _ = own_body;
         let fid = self.decls.len() + self.lifted.len();
         self.lifted.push(FuncDef {
-            name: leak(format!("lambda#{fid}")),
+            name: leak(opts.name.clone()),
             nslots: ctx.max_slot.max(ncaptured + nparams),
             ncaptured,
             nparams,
             slot_names: vec![],
             arguments_slot: ctx.arguments_slot,
             kind,
-            strict: false,
+            strict: opts.strict,
             body: stmts,
         });
         Ok((fid, captures))
@@ -506,7 +823,13 @@ impl Compiler {
                     ));
                 }
             }
-            ast::Stmt::Decl(_) => return Err("unsupported declaration (class/using/etc.)".into()),
+            // `class C {...}` binds `C` like `let`.
+            ast::Stmt::Decl(ast::Decl::Class(c)) => {
+                let name = c.ident.sym.to_string();
+                let value = self.lower_class(&c.class, Some(&name), ctx)?;
+                self.bind_lexical(&name, value, ctx, out)?;
+            }
+            ast::Stmt::Decl(_) => return Err("unsupported declaration (using/etc.)".into()),
             ast::Stmt::Expr(e) => self.lower_expr_stmt(&e.expr, ctx, out)?,
             ast::Stmt::Return(r) => {
                 let e = match &r.arg {
@@ -646,7 +969,7 @@ impl Compiler {
                 }
             }
             let init = match &d.init {
-                Some(e) => Some(self.lower_expr(e, ctx)?),
+                Some(e) => Some(self.lower_named(e, name, ctx)?),
                 None => None,
             };
             if is_var {
@@ -1057,28 +1380,73 @@ impl Compiler {
                 Ok(Expr::Array(elems))
             }
             ast::Expr::Object(o) => {
+                // Leading plain `key: value` properties build the object;
+                // anything else (methods, accessors, computed keys, spread,
+                // `__proto__`), and everything after it, is defined in order.
                 let mut fields = Vec::with_capacity(o.props.len());
+                let mut defs: Vec<PropDef> = Vec::new();
                 for p in &o.props {
                     match p {
                         ast::PropOrSpread::Prop(prop) => match &**prop {
                             ast::Prop::KeyValue(kv) => {
-                                let key = prop_name(&kv.key)?;
+                                let is_proto = matches!(&kv.key, ast::PropName::Ident(i) if i.sym == *"__proto__")
+                                    || matches!(&kv.key, ast::PropName::Str(st) if st.value == *"__proto__");
                                 let value = self.lower_expr(&kv.value, ctx)?;
-                                fields.push((key, value));
+                                if is_proto {
+                                    defs.push(PropDef::Proto(value));
+                                    continue;
+                                }
+                                let key = self.lower_prop_key(&kv.key, ctx)?;
+                                match key {
+                                    PropKey::Static(k) if defs.is_empty() => fields.push((k, value)),
+                                    key => defs.push(PropDef::Data { key, value, attrs: DEFAULT_ATTRS }),
+                                }
                             }
                             ast::Prop::Shorthand(id) => {
                                 let name = id.sym.to_string();
                                 let value = self.lower_ident(&name, ctx)?;
-                                fields.push((name, value));
+                                if defs.is_empty() {
+                                    fields.push((name, value));
+                                } else {
+                                    defs.push(PropDef::Data { key: PropKey::Static(name), value, attrs: DEFAULT_ATTRS });
+                                }
                             }
-                            _ => return Err("only key:value and shorthand object properties are supported".into()),
+                            ast::Prop::Method(m) => {
+                                let key = self.lower_prop_key(&m.key, ctx)?;
+                                let params: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
+                                let body = m.function.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
+                                let (fid, caps) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Method).named(method_name(&key, "")))?;
+                                let value = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                                defs.push(PropDef::Data { key, value, attrs: DEFAULT_ATTRS });
+                            }
+                            ast::Prop::Getter(g) => {
+                                let key = self.lower_prop_key(&g.key, ctx)?;
+                                let body = g.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
+                                let (fid, caps) = self.lift_arrow(&[], ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Method).named(method_name(&key, "get ")))?;
+                                let func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                                defs.push(PropDef::Accessor { key, getter: true, func, attrs: ATTR_ENUMERABLE | ATTR_CONFIGURABLE });
+                            }
+                            ast::Prop::Setter(st) => {
+                                let key = self.lower_prop_key(&st.key, ctx)?;
+                                let body = st.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
+                                let params = vec![(*st.param).clone()];
+                                let (fid, caps) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Method).named(method_name(&key, "set ")))?;
+                                let func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
+                                defs.push(PropDef::Accessor { key, getter: false, func, attrs: ATTR_ENUMERABLE | ATTR_CONFIGURABLE });
+                            }
+                            ast::Prop::Assign(_) => return Err("invalid object literal property `a = b`".into()),
                         },
-                        ast::PropOrSpread::Spread(_) => {
-                            return Err("object spread is not supported".into())
+                        ast::PropOrSpread::Spread(sp) => {
+                            let e = self.lower_expr(&sp.expr, ctx)?;
+                            defs.push(PropDef::Spread(e));
                         }
                     }
                 }
-                Ok(Expr::Object(fields))
+                if defs.is_empty() {
+                    Ok(Expr::Object(fields))
+                } else {
+                    Ok(Expr::DefineProps(Box::new(Expr::Object(fields)), defs))
+                }
             }
             ast::Expr::Call(c) => self.lower_call(c, ctx),
             ast::Expr::Arrow(a) => {
@@ -1086,7 +1454,8 @@ impl Compiler {
                     ast::BlockStmtOrExpr::BlockStmt(b) => ArrowBody::Block(&b.stmts),
                     ast::BlockStmtOrExpr::Expr(e) => ArrowBody::Expr(e),
                 };
-                let (fid, captures) = self.lift_arrow(&a.params, body, ctx, FnKind::Arrow)?;
+                let hint = ctx.name_hint.take().unwrap_or_default();
+                let (fid, captures) = self.lift_arrow(&a.params, body, ctx, LiftOpts::new(FnKind::Arrow).named(hint))?;
                 let caps = self.capture_exprs(&captures, ctx)?;
                 Ok(Expr::Closure(fid, caps))
             }
@@ -1111,7 +1480,11 @@ impl Compiler {
                     }
                 }
                 let (fid, captures) =
-                    self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx, FnKind::Normal)?;
+                    {
+                        let hint = ctx.name_hint.take().unwrap_or_default();
+                        let name = f.ident.as_ref().map(|i| i.sym.to_string()).unwrap_or(hint);
+                        self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx, LiftOpts::new(FnKind::Normal).named(name))?
+                    };
                 let caps = self.capture_exprs(&captures, ctx)?;
                 Ok(Expr::Closure(fid, caps))
             }
@@ -1138,10 +1511,25 @@ impl Compiler {
             }
             // Inside an arrow (or a function containing one), `this` is the
             // captured local of the enclosing non-arrow function.
-            ast::Expr::This(_) => Ok(match ctx.resolve(scope::LEXICAL_THIS) {
-                Some(slot) => Expr::Var(slot),
-                None => Expr::This,
-            }),
+            ast::Expr::This(_) => Ok(self.lower_this(ctx)),
+            ast::Expr::Class(c) => {
+                let name = c.ident.as_ref().map(|i| i.sym.to_string());
+                self.lower_class(&c.class, name.as_deref(), ctx)
+            }
+            // `super.x` / `super[x]`: a read from the home object's prototype
+            // (with `this` as the receiver for an accessor).
+            ast::Expr::SuperProp(sp) => {
+                let home = ctx.resolve("%home").ok_or("`super` property outside a method")?;
+                let base = Expr::ProtoOf(Box::new(Expr::Var(home)));
+                Ok(match &sp.prop {
+                    ast::SuperProp::Ident(id) => Expr::Get(Box::new(base), id.sym.to_string()),
+                    ast::SuperProp::Computed(c) => {
+                        let k = self.lower_expr(&c.expr, ctx)?;
+                        Expr::Index(Box::new(base), Box::new(k))
+                    }
+                })
+            }
+            ast::Expr::MetaProp(m) if matches!(m.kind, ast::MetaPropKind::NewTarget) => Ok(Expr::NewTarget),
             ast::Expr::Update(u) => {
                 // `place++` / `++place` used for its value.
                 let op = match u.op {
@@ -1219,10 +1607,6 @@ impl Compiler {
         // (`recv.method`) becomes a `Get`, and an unknown name a `Global`, both
         // of which evaluate to a dynamic callee and pass the call through.
         // (`arr.push(x)` in statement position is special-cased earlier.)
-        let callee = match &c.callee {
-            ast::Callee::Expr(e) => self.lower_expr(e, ctx)?,
-            _ => return Err("`super(...)` / `import(...)` are not supported".into()),
-        };
         let mut args = Vec::with_capacity(c.args.len());
         for a in &c.args {
             if a.spread.is_some() {
@@ -1230,6 +1614,21 @@ impl Compiler {
             }
             args.push(self.lower_expr(&a.expr, ctx)?);
         }
+        let callee = match &c.callee {
+            ast::Callee::Super(_) => {
+                let stmts = self.lower_super_call(ctx, SuperArgs::List(args))?;
+                return Ok(Expr::Seq(stmts, Box::new(self.lower_this(ctx))));
+            }
+            // `super.m(args)` calls the inherited method with this `this`.
+            ast::Callee::Expr(e) if matches!(unparen(e), ast::Expr::SuperProp(_)) => {
+                let method = self.lower_expr(e, ctx)?;
+                let mut call_args = vec![self.lower_this(ctx)];
+                call_args.extend(args);
+                return Ok(Expr::Call(Box::new(Expr::Get(Box::new(method), "call".to_string())), call_args));
+            }
+            ast::Callee::Expr(e) => self.lower_expr(e, ctx)?,
+            _ => return Err("`import(...)` is not supported".into()),
+        };
         // Only a member-expression callee passes a receiver.
         let is_member = matches!(&c.callee, ast::Callee::Expr(e) if matches!(unparen(e), ast::Expr::Member(_)));
         if !is_member && matches!(callee, Expr::Get(..) | Expr::Index(..)) {
@@ -1265,7 +1664,42 @@ enum ArrowBody<'a> {
     Block(&'a [ast::Stmt]),
     BlockOwned(Vec<ast::Stmt>),
     Expr(&'a ast::Expr),
+    /// A class's instance field initializers (key, value).
+    Fields(Vec<(&'a ast::PropName, Option<&'a ast::Expr>)>),
 }
+
+/// Expression statements of field initializer values (for name analysis).
+fn field_value_stmts(fs: &[(&ast::PropName, Option<&ast::Expr>)]) -> Vec<ast::Stmt> {
+    let mut out = Vec::new();
+    for (k, v) in fs {
+        if let ast::PropName::Computed(c) = k {
+            out.push(ast::Stmt::Expr(ast::ExprStmt { span: Default::default(), expr: c.expr.clone() }));
+        }
+        if let Some(v) = v {
+            out.push(ast::Stmt::Expr(ast::ExprStmt { span: Default::default(), expr: Box::new((*v).clone()) }));
+        }
+    }
+    out
+}
+
+/// The `name` of a method, getter (`prefix` "get ") or setter ("set ") with
+/// this key (empty for a computed key: its name is decided at runtime).
+fn method_name(key: &PropKey, prefix: &str) -> String {
+    match key {
+        PropKey::Static(k) => format!("{prefix}{k}"),
+        PropKey::Computed(_) => String::new(),
+    }
+}
+
+/// Arguments of a `super(...)` call.
+enum SuperArgs {
+    List(Vec<Expr>),
+    Spread(Expr),
+}
+
+const DEFAULT_ATTRS: u8 = ATTR_ENUMERABLE | ATTR_WRITABLE | ATTR_CONFIGURABLE;
+const WRITABLE_ATTRS: u8 = ATTR_WRITABLE;
+const CONFIGURABLE_ATTR: u8 = ATTR_CONFIGURABLE;
 
 /// Free variables of a function: identifiers it reads that are bound neither by
 /// its parameters nor by any declaration inside it. (Used to compute closure

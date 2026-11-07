@@ -46,6 +46,25 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize) -
         let mut params: Vec<usize> = (0..rf.ncaptured).map(|i| residual_cap_var_id(rfid, i)).collect();
         params.extend((0..rf.nparams).map(|j| residual_param_var_id(rfid, j)));
         let _ = writeln!(s, "{}", render_function(&format!("__rf{rfid}"), &params, &rf.body));
+        if !rf.used_as_value {
+            continue;
+        }
+        let name = js_string(&rf.js_name);
+        if rf.ncaptured == 0 {
+            // The function itself is the value: give it its JS name.
+            let _ = writeln!(s, "Object.defineProperty(__rf{rfid}, \"name\", {{ value: {name} }});\n");
+        } else {
+            // A closure value: a function that passes its captures as the
+            // leading arguments, with the runtime `this` (or as a construct,
+            // with `new.target`), named and sized like the original.
+            let caps: Vec<String> = (0..rf.ncaptured).map(|i| format!("c{i}")).collect();
+            let cs = caps.join(", ");
+            let _ = writeln!(
+                s,
+                "function __mk{rfid}({cs}) {{\n  const f = function (...a) {{\n    return new.target ? Reflect.construct(__rf{rfid}, [{cs}, ...a], new.target) : __rf{rfid}.call(this, {cs}, ...a);\n  }};\n  Object.defineProperty(f, \"name\", {{ value: {name} }});\n  Object.defineProperty(f, \"length\", {{ value: {} }});\n  return f;\n}}\n",
+                rf.nparams
+            );
+        }
     }
     let _ = write!(s, "{}", render_function("main", &[input_var], main_prog));
     s

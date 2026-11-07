@@ -382,6 +382,25 @@ impl Visit for Collector {
         self.block(|c| b.stmts.iter().for_each(|s| s.visit_with(c)));
     }
 
+    // `super.x` reads through the method's home object, which the class
+    // binds as `%home`; `super(...)` constructs with `%super`.
+    fn visit_super_prop_expr(&mut self, sp: &ast::SuperPropExpr) {
+        self.refs.insert("%home".to_string());
+        if let ast::SuperProp::Computed(c) = &sp.prop {
+            c.expr.visit_with(self);
+        }
+    }
+    fn visit_callee(&mut self, c: &ast::Callee) {
+        match c {
+            ast::Callee::Super(_) => {
+                self.refs.insert("%super".to_string());
+                self.refs.insert("%init".to_string());
+            }
+            ast::Callee::Expr(e) => e.visit_with(self),
+            ast::Callee::Import(_) => {}
+        }
+    }
+
     // Labels are not variables.
     fn visit_labeled_stmt(&mut self, l: &ast::LabeledStmt) {
         l.body.visit_with(self);

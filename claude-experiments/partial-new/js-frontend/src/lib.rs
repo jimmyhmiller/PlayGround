@@ -972,7 +972,7 @@ mod tests {
         ";
         let js = to_js(src).unwrap();
         assert!(js.contains("function __rf0("), "expected a residual function:\n{js}");
-        assert!(js.contains(".bind(null, v0)"), "captures should be bound:\n{js}");
+        assert!(js.contains("__mk0(v0)"), "captures should be bound by the factory:\n{js}");
         for (x, arg) in [(5, 3), (0, 10), (-2, 7)] {
             match (
                 node_eval_expr(src, &format!("main({x})({arg})")),
