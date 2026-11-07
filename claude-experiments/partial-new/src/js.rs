@@ -2457,6 +2457,10 @@ pub struct Js {
     if_join: Vec<Option<(usize, Vec<usize>)>>,
     /// Per `if` (by its branch pc): the globals its arms assign.
     if_global_mods: Vec<Vec<String>>,
+    /// Per `if`: the later joins of its paths a forward jump out of it makes
+    /// (a `continue`'s target), outermost first: (pc, slots, globals) the
+    /// paths assign up to there.
+    if_forward_joins: Vec<Vec<(usize, Vec<usize>, Vec<String>)>>,
     /// per `if` branch pc, the slots whose heap object is mutated in an arm;
     /// these escape to residual variables before a dynamic branch so the arms
     /// merge instead of path-splitting.
@@ -2835,6 +2839,7 @@ impl Js {
 
         let mut if_join: Vec<Option<(usize, Vec<usize>)>> = vec![None; code.len()];
         let mut if_global_mods: Vec<Vec<String>> = vec![Vec::new(); code.len()];
+        let mut if_forward_joins: Vec<Vec<(usize, Vec<usize>, Vec<String>)>> = vec![Vec::new(); code.len()];
         for (jz, end) in aux.ifs {
             let mut m: Vec<usize> = code[jz + 1..end]
                 .iter()
@@ -2856,6 +2861,33 @@ impl Js {
             gm.sort_unstable();
             gm.dedup();
             if_global_mods[jz] = gm;
+            // A forward jump out of the `if` to a point its fall-through path
+            // also reaches without going around a loop (a `continue`'s target,
+            // a labeled block's end): another join of the same paths.
+            let mut targets: Vec<usize> = code[jz + 1..end]
+                .iter()
+                .filter_map(|ins| match ins {
+                    Instr::Jmp(t) if *t > end && *t <= code.len() && !code[end..*t].iter().any(|i| matches!(i, Instr::Jmp(b) if *b <= jz) || matches!(i, Instr::Ret)) => Some(*t),
+                    _ => None,
+                })
+                .collect();
+            targets.sort_unstable();
+            targets.dedup();
+            for t in targets.into_iter().rev() {
+                let collect_stores = |range: &[Instr]| {
+                    let mut m: Vec<usize> = range.iter().filter_map(|ins| match ins { Instr::Store(s) => Some(*s), _ => None }).collect();
+                    m.sort_unstable();
+                    m.dedup();
+                    m
+                };
+                let mut g: Vec<String> = code[jz + 1..t].iter().filter_map(|ins| match ins { Instr::SetGlobalOp(n) => Some(n.clone()), _ => None }).collect();
+                g.sort_unstable();
+                g.dedup();
+                let m = collect_stores(&code[jz + 1..t]);
+                if !m.is_empty() || !g.is_empty() {
+                    if_forward_joins[jz].push((t, m, g));
+                }
+            }
         }
 
         let mut if_heap_modified: Vec<Vec<usize>> = vec![Vec::new(); code.len()];
@@ -3017,6 +3049,7 @@ impl Js {
             loop_modified,
             if_join,
             if_global_mods,
+            if_forward_joins,
             if_heap_modified,
             drives_dispatch,
             loop_guards,
@@ -5207,6 +5240,12 @@ impl Client for Js {
         if at_entry && s.pending_joins.last().map(|j| j.end) == Some(pc) {
             self.consume_pending_joins(s, pc, out);
         }
+        // Straight-line code reaching a pending join (the fall-through path
+        // of an `if` reaching the target of a `continue` in it): a block
+        // boundary there, where the paths merge.
+        if !at_entry && s.pending_joins.last().is_some_and(|j| j.end == pc && j.depth == s.frames.len()) {
+            return self.jump_to(pc, s, out);
+        }
         // The foldability probe only needs to learn *whether* the region taints;
         // once it has, stop immediately instead of specializing the rest.
         if self.probing.get() && self.try_taint.get() {
@@ -6739,6 +6778,11 @@ impl Client for Js {
                         // else, or arms that only push to an already-escaped
                         // array), a marker would just make the arms' states differ
                         // by the un-popped stack and block the natural merge.
+                        for (end, mods, globals) in &self.if_forward_joins[pc] {
+                            let j = PendingJoin { start: pc, end: *end, depth: s.frames.len(), mods: mods.clone(), globals: globals.clone() };
+                            tstate.pending_joins.push(j.clone());
+                            fstate.pending_joins.push(j);
+                        }
                         if let Some((end, mods)) = &self.if_join[pc] {
                             let globals = &self.if_global_mods[pc];
                             if !mods.is_empty() || !globals.is_empty() {
