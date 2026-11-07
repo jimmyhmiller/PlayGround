@@ -2655,6 +2655,11 @@ pub struct Js {
     /// Per function: a class constructor whose class may be emitted from
     /// its source (`FuncDef::class_source`).
     fn_class_source: Vec<bool>,
+    /// While a function's own prototype is being materialized: that
+    /// prototype, which the function's materialization may then take from
+    /// it (`proto_taken` set when it did). See `mat_obj`.
+    pending_proto: std::cell::Cell<Option<usize>>,
+    proto_taken: std::cell::Cell<bool>,
     /// The objects of each class just defined (by its constructor's address:
     /// the constructor, its prototype, then its member functions), as its
     /// definition left them.
@@ -3261,6 +3266,8 @@ impl Js {
             object_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             symbol_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_class_source: program.iter().map(|f| f.class_source).collect(),
+            pending_proto: std::cell::Cell::new(None),
+            proto_taken: std::cell::Cell::new(false),
             class_snapshots: std::cell::RefCell::new(HashMap::new()),
             shared_fn_objects: std::cell::RefCell::new(HashMap::new()),
             is_recursive,
@@ -11644,7 +11651,8 @@ impl Js {
             };
             now.is_some_and(|now| unescape(then) == unescape(now))
         };
-        if !objs.iter().all(|(a, ob)| same(ob, heap.get(a))) || objs.iter().skip(1).any(|(a, _)| seen.contains_key(a)) {
+        let pending = self.pending_proto.get();
+        if !objs.iter().all(|(a, ob)| same(ob, heap.get(a))) || objs.iter().skip(1).any(|(a, _)| seen.contains_key(a) && pending != Some(*a)) {
             if std::env::var_os("CLASS_DEBUG").is_some() {
                 for (a, ob) in &objs {
                     if !same(ob, heap.get(a)) {
@@ -11675,6 +11683,9 @@ impl Js {
         let p = objs[1].0;
         let pvar = Js::escape_var(p);
         seen.insert(p, pvar);
+        if pending == Some(p) {
+            self.proto_taken.set(true);
+        }
         shells.push(Op::Eval { dst: pvar, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(dst)), key: "prototype".into(), kind: 0 } });
         for (holder, var, skip) in [(addr, dst, "prototype"), (p, pvar, "constructor")] {
             let props = match &heap[&holder] {
@@ -11700,15 +11711,41 @@ impl Js {
         true
     }
 
+    /// The function whose own prototype (as it was made: see
+    /// `own_prototype`) the object at `p` is: an ordinary function, or a
+    /// class the residual makes as a class.
+    fn proto_owner(&self, p: usize, heap: &Heap) -> Option<usize> {
+        let HeapObj::Object { props, .. } = &heap[&p] else { return None };
+        let c = match props.first() {
+            Some(Prop { key, val: PVal::Data(Abs::Ref(c)), attrs }) if key == "constructor" && *attrs == WRITABLE | CONFIGURABLE => *c,
+            _ => return None,
+        };
+        let HeapObj::Closure { fid, .. } = heap.get(&c)? else { return None };
+        let owns = match self.fn_kinds[*fid] {
+            FnKind::Normal if !self.is_async[*fid] => self.own_prototype(c, heap, WRITABLE) == Some(p),
+            FnKind::ClassCtor { .. } => self.class_own_prototype(c, heap) == Some(p),
+            _ => false,
+        };
+        owns.then_some(c)
+    }
+
     /// The prototype of the class constructor at `addr` when it is still the
     /// one its class definition made: `C.prototype` non-writable, an
     /// ordinary object whose first own property is `constructor`, `C`,
     /// writable and configurable, inheriting from `Object.prototype`.
     fn class_own_prototype(&self, addr: usize, heap: &Heap) -> Option<usize> {
+        self.own_prototype(addr, heap, 0)
+    }
+
+    /// The prototype of the function at `addr` when it is still the object
+    /// the function was made with (`own_prototype` attributes `attrs`: a
+    /// class's is read-only, an ordinary function's writable): see
+    /// `class_own_prototype`.
+    fn own_prototype(&self, addr: usize, heap: &Heap, attrs: u8) -> Option<usize> {
         let HeapObj::Closure { props, .. } = &heap[&addr] else { return None };
         let pr = props.iter().find(|p| p.key == "prototype")?;
         let PVal::Data(Abs::Ref(p)) = &pr.val else { return None };
-        if pr.attrs != 0 {
+        if pr.attrs != attrs {
             return None;
         }
         match &heap[p] {
@@ -11781,6 +11818,16 @@ impl Js {
                 fills.extend(self.arguments_props(dst, addr, &o, &kids, 0, heap));
             }
             o @ HeapObj::Object { proto, .. } => {
+                // A function's own prototype reached before the function:
+                // the function first, which takes the prototype from itself.
+                if let Some(c) = self.proto_owner(addr, heap).filter(|c| !seen.contains_key(c)) {
+                    self.pending_proto.set(Some(addr));
+                    let _ = self.mat_value(&Abs::Ref(c), heap, shells, fills, seen);
+                    self.pending_proto.set(None);
+                    if self.proto_taken.replace(false) {
+                        return;
+                    }
+                }
                 let o = o.clone();
                 if o.is_plain_object() {
                     shells.push(Op::NewObject { dst, fields: vec![] });
@@ -11837,6 +11884,28 @@ impl Js {
                 if self.fn_class_source[fid] && self.class_from_source(dst, addr, &o, fid, heap, shells, seen) {
                     return;
                 }
+                // An ordinary function's own prototype is taken from it (see
+                // below): reserved before its captures, which may reach it,
+                // are materialized (unless an object they reach inherits from
+                // it, whose shell would need it first).
+                let reserved = if matches!(self.fn_kinds[fid], FnKind::Normal) && !self.is_async[fid] {
+                    self.own_prototype(addr, heap, WRITABLE)
+                        .filter(|p| !seen.contains_key(p) || self.pending_proto.get() == Some(*p))
+                        .filter(|p| {
+                            let mut reach = std::collections::HashSet::new();
+                            for c in &captured {
+                                if let Abs::Ref(a) = c {
+                                    Js::reachable(heap, *a, &mut reach);
+                                }
+                            }
+                            !reach.iter().any(|a| matches!(heap.get(a), Some(HeapObj::Object { proto: Abs::Ref(pp), .. }) if pp == p))
+                        })
+                } else {
+                    None
+                };
+                if let Some(p) = reserved {
+                    seen.insert(p, Js::escape_var(p));
+                }
                 let caps: Vec<RExpr> = captured
                     .iter()
                     .map(|c| self.mat_value(c, heap, shells, fills, seen))
@@ -11858,7 +11927,7 @@ impl Js {
                 if captured.is_empty() && matches!(self.fn_kinds[fid], FnKind::ClassCtor { derived: false }) {
                     // (Not a fresh copy: that is a plain function's factory.)
                     let shared = !matches!(&shells.last(), Some(Op::Assign { expr: RExpr::NewFn { .. }, .. }));
-                    let own = self.class_own_prototype(addr, heap).filter(|p| shared && !seen.contains_key(p));
+                    let own = self.class_own_prototype(addr, heap).filter(|p| shared && (!seen.contains_key(p) || self.pending_proto.get() == Some(*p)));
                     {
                         let mut rfs = self.residual_fns.borrow_mut();
                         if own.is_some() { rfs[rfid].as_class = true } else { rfs[rfid].as_function = true }
@@ -11866,7 +11935,33 @@ impl Js {
                     if let Some(p) = own {
                         let pvar = Js::escape_var(p);
                         seen.insert(p, pvar);
+                        if self.pending_proto.get() == Some(p) {
+                            self.proto_taken.set(true);
+                        }
                         shells.push(Op::Eval { dst: pvar, expr: RExpr::Get(Box::new(RExpr::Var(dst)), "prototype".into()) });
+                        for (obj_addr, var, skip_key) in [(addr, dst, "prototype"), (p, pvar, "constructor")] {
+                            let mut o2 = heap[&obj_addr].clone();
+                            if let HeapObj::Object { props, .. } | HeapObj::Closure { props, .. } = &mut o2 {
+                                props.retain(|pr| pr.key != skip_key);
+                            }
+                            let kids: Vec<RExpr> = o2.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                            let mut ops = Vec::new();
+                            self.emit_props(var, obj_addr, &o2, &kids, heap, &mut ops);
+                            fills.extend(ops);
+                        }
+                        return;
+                    }
+                }
+                // An ordinary function with the prototype it was made with:
+                // the residual function has that object already (with its
+                // `constructor`); the rest of both is filled in.
+                if let Some(p) = reserved {
+                    {
+                        let pvar = Js::escape_var(p);
+                        if self.pending_proto.get() == Some(p) {
+                            self.proto_taken.set(true);
+                        }
+                        shells.push(Op::Eval { dst: pvar, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(dst)), key: "prototype".into(), kind: 0 } });
                         for (obj_addr, var, skip_key) in [(addr, dst, "prototype"), (p, pvar, "constructor")] {
                             let mut o2 = heap[&obj_addr].clone();
                             if let HeapObj::Object { props, .. } | HeapObj::Closure { props, .. } = &mut o2 {
