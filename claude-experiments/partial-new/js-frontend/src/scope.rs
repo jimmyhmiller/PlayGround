@@ -47,6 +47,9 @@ pub struct FnInfo {
     /// `let`/`const`/`class` (including loop heads) and block-level function
     /// declarations.
     pub lexical: BTreeSet<String>,
+    /// Names a nested function inside their own initializer refers to
+    /// (`const o = { m() { return o; } }`): captured before initialization.
+    pub init_captured: BTreeSet<String>,
 }
 
 impl FnInfo {
@@ -95,6 +98,7 @@ struct Collector {
     vars: BTreeSet<String>,
     top_lexical: BTreeSet<String>,
     lexical: BTreeSet<String>,
+    init_captured: BTreeSet<String>,
     uses_this: bool,
     /// Nesting depth of blocks inside the body (0 = the body itself).
     block_depth: usize,
@@ -120,6 +124,7 @@ impl Collector {
             vars: self.vars,
             top_lexical: self.top_lexical,
             lexical: self.lexical,
+            init_captured: self.init_captured,
         }
     }
 
@@ -269,10 +274,19 @@ impl Visit for Collector {
             } else {
                 self.lexical.extend(names.iter().cloned());
             }
-            self.binds.extend(names);
+            self.binds.extend(names.iter().cloned());
             visit_pat_exprs(&d.name, self);
             if let Some(init) = &d.init {
+                // Which names the initializer's nested functions refer to.
+                let outer = std::mem::take(&mut self.nested_free);
                 init.visit_with(self);
+                for n in &names {
+                    if self.nested_free.contains(n) {
+                        self.init_captured.insert(n.clone());
+                    }
+                }
+                let inner = std::mem::replace(&mut self.nested_free, outer);
+                self.nested_free.extend(inner);
             }
         }
     }

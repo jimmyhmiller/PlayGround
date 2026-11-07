@@ -7,6 +7,7 @@
 //
 // Each corpus file is a plain script defining `main(input)`. Header comments:
 //   // inputs: [<JSON values>]     inputs main is called with (required)
+//   // async: true                 main's result is awaited (microtasks run) before comparing
 //   // forbid: <regex>             the residual must not match (a folding claim)
 //   // max-lines: <n>              the residual must have at most n lines
 //
@@ -41,6 +42,32 @@ const TIMEOUT_MS = 2000;
 function header(src, key) {
   const m = src.match(new RegExp('^//\\s*' + key + ':\\s*(.*)$', 'm'));
   return m ? m[1].trim() : null;
+}
+
+// `main(input)` awaited: its settled value or rejection, after the
+// microtask queue has drained.
+async function observeAsync(code, input) {
+  const sandbox = { console: { log() {} } };
+  const ctx = vm.createContext(sandbox);
+  try {
+    vm.runInContext(code + '\n;globalThis.__main = main;', ctx, { timeout: TIMEOUT_MS });
+  } catch (e) {
+    return { loaderr: String((e && e.message) || e) };
+  }
+  ctx.__in = JSON.parse(JSON.stringify(input));
+  try {
+    vm.runInContext(
+      'globalThis.__done = false; Promise.resolve(__main(__in)).then((v) => { globalThis.__out = v; globalThis.__done = true; }, (e) => { globalThis.__rejected = String(e && e.message || e); globalThis.__done = true; });',
+      ctx,
+      { timeout: TIMEOUT_MS },
+    );
+  } catch (e) {
+    return { threw: true };
+  }
+  for (let i = 0; i < 100 && !ctx.__done; i++) await new Promise((r) => setImmediate(r));
+  if (!ctx.__done) return { timeout: true };
+  if (ctx.__rejected !== undefined) return { ok: 'rejected: ' + ctx.__rejected };
+  return { ok: vm.runInContext('JSON.stringify(__out) === undefined ? "<" + typeof __out + ">" : JSON.stringify(__out)', ctx) };
 }
 
 function observe(code, input) {
@@ -80,6 +107,7 @@ const files = fs
   .sort();
 
 const results = [];
+(async () => {
 for (const f of files) {
   const file = path.join(dir, f);
   const src = fs.readFileSync(file, 'utf8');
@@ -107,8 +135,9 @@ for (const f of files) {
   let verdict = 'PASS';
   let detail = '';
   for (const inp of inputs) {
-    const a = observe(src, inp);
-    const b = observe(residual, inp);
+    const isAsync = header(src, 'async') === 'true';
+    const a = isAsync ? await observeAsync(src, inp) : observe(src, inp);
+    const b = isAsync ? await observeAsync(residual, inp) : observe(residual, inp);
     if (b.loaderr) {
       verdict = 'CRASH';
       detail = 'residual failed to load: ' + b.loaderr;
@@ -150,3 +179,4 @@ console.log(
 );
 if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify(results, null, 2));
 process.exit(results.every((r) => r.verdict === 'PASS') ? 0 : 1);
+})();

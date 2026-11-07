@@ -152,6 +152,9 @@ pub enum Expr {
     /// `yield e` in a generator: suspend with `e`; the value is what the
     /// resuming `next(v)` passes.
     Yield(Box<Expr>),
+    /// `await e` in an async function (whose body only ever runs as a residual
+    /// function): the value is what the awaited promise settles to.
+    Await(Box<Expr>),
     /// A regular expression literal `/source/flags` (a new object each time).
     Regex(String, String),
 }
@@ -287,6 +290,9 @@ pub struct FuncDef {
     /// the inline path (`arguments.length` / `arguments[i]` then read it).
     pub arguments_slot: Option<usize>,
     pub kind: FnKind,
+    /// An async function (or async arrow or method): calls of it are never
+    /// inlined, its body is a residual `async` function.
+    pub is_async: bool,
     /// Strict-mode code (a `"use strict"` directive, or a class body): `this`
     /// is passed as is. In sloppy code an `undefined`/`null` `this` becomes
     /// the global object.
@@ -388,6 +394,8 @@ enum Instr {
     IterClose,
     /// `[v] -> [received]`: suspend the generator activation with `v`.
     Yield,
+    /// `[v] -> [settled]`: `await v` (a residual async function's body).
+    Await,
     /// `[] -> [regexp]`: a fresh `RegExp` object.
     NewRegExp { source: String, flags: String },
     /// `recv.m(args)`: pops the args, the method value and the receiver below
@@ -465,6 +473,9 @@ pub enum RExpr {
     /// `yield e` in a residual generator function: its value is what the
     /// runtime `next(v)` passes. Only the rhs of an `Op::Eval` (an effect).
     Yield(Box<RExpr>),
+    /// `await e` in a residual async function: its value is what the promise
+    /// settles to (other code runs meanwhile). Only the rhs of an `Op::Eval`.
+    Await(Box<RExpr>),
 }
 
 #[derive(Debug)]
@@ -1048,7 +1059,7 @@ pub fn may_throw(e: &RExpr) -> bool {
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(may_throw),
         RExpr::BoundMethod { func, recv } => may_throw(func) || may_throw(recv),
-        RExpr::Yield(_) => true,
+        RExpr::Yield(_) | RExpr::Await(_) => true,
         RExpr::ArrayLit(xs) => xs.iter().any(may_throw),
         RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| may_throw(x)),
         _ => false,
@@ -1088,7 +1099,7 @@ fn rexpr_weight(e: &RExpr) -> u64 {
         }
         RExpr::FnRef { caps, .. } => 1 + caps.iter().map(rexpr_weight).sum::<u64>(),
         RExpr::BoundMethod { func, recv } => 1 + rexpr_weight(func) + rexpr_weight(recv),
-        RExpr::Yield(e) => 1 + rexpr_weight(e),
+        RExpr::Yield(e) | RExpr::Await(e) => 1 + rexpr_weight(e),
         RExpr::ArrayLit(xs) => 1 + xs.iter().map(rexpr_weight).sum::<u64>(),
         RExpr::ObjectLit(fs) => 1 + fs.iter().map(|(_, x)| rexpr_weight(x)).sum::<u64>(),
         _ => 1,
@@ -1236,7 +1247,7 @@ fn analyze_loop_mutations(
                 stack.push(None);
             }
             Instr::IterClose => popn!(1),
-            Instr::Yield => {
+            Instr::Yield | Instr::Await => {
                 popn!(1);
                 stack.push(None);
             }
@@ -1428,7 +1439,7 @@ fn analyze_dispatch_drivers(
             Instr::IterClose => {
                 let _ = pop!();
             }
-            Instr::Yield => {
+            Instr::Yield | Instr::Await => {
                 let _ = pop!();
                 stack.push(Ent::default());
             }
@@ -1468,7 +1479,7 @@ fn rexpr_subterm(small: &RExpr, big: &RExpr) -> bool {
             rexpr_subterm(small, c) || xs.iter().any(|x| rexpr_subterm(small, x))
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(|c| rexpr_subterm(small, c)),
-        RExpr::Yield(e) => rexpr_subterm(small, e),
+        RExpr::Yield(e) | RExpr::Await(e) => rexpr_subterm(small, e),
         RExpr::ArrayLit(xs) => xs.iter().any(|x| rexpr_subterm(small, x)),
         RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| rexpr_subterm(small, x)),
         RExpr::BoundMethod { func, recv } => {
@@ -2045,6 +2056,10 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
             compile_expr(e, code, aux);
             code.push(Instr::Yield);
         }
+        Expr::Await(e) => {
+            compile_expr(e, code, aux);
+            code.push(Instr::Await);
+        }
         Expr::Regex(source, flags) => code.push(Instr::NewRegExp { source: source.clone(), flags: flags.clone() }),
         Expr::Update { place, op, prefix } => compile_update(place, *op, *prefix, code, aux),
     }
@@ -2299,6 +2314,8 @@ pub struct Js {
     fn_kinds: Vec<FnKind>,
     /// Each function's JS `length`.
     lengths: Vec<usize>,
+    /// Which functions are async (never inlined; see `do_call`).
+    is_async: Vec<bool>,
     /// The top-level functions mentioned by `PushFunc`, ascending.
     pushed_fns: Vec<usize>,
     /// Self-hosted array methods (`__pe_Array_<m>` in the prelude), by name.
@@ -2493,6 +2510,8 @@ pub struct ResidualFn {
     pub used_as_value: bool,
     /// A generator function (`function*`).
     pub generator: bool,
+    /// An async function.
+    pub is_async: bool,
 }
 
 impl Js {
@@ -2733,6 +2752,7 @@ impl Js {
             arguments_slot,
             fn_kinds: program.iter().map(|f| f.kind).collect(),
             lengths: program.iter().map(|f| f.length).collect(),
+            is_async: program.iter().map(|f| f.is_async).collect(),
             pushed_fns,
             array_prelude: program
                 .iter()
@@ -2796,6 +2816,11 @@ impl Js {
     }
 
     /// Residual functions generated during specialization (for the back-end).
+    /// Is the entry function async (then `main` is emitted `async`)?
+    pub fn main_is_async(&self) -> bool {
+        self.is_async[self.main]
+    }
+
     pub fn residual_fns(&self) -> std::cell::Ref<'_, Vec<ResidualFn>> {
         self.residual_fns.borrow()
     }
@@ -2860,6 +2885,7 @@ impl Js {
             kind: self.fn_kinds[fid],
             used_as_value: false,
             generator: self.fn_kinds[fid] == FnKind::Generator,
+            is_async: self.is_async[fid],
         });
 
         let ncap = self.ncaptured[fid];
@@ -2979,6 +3005,7 @@ impl Js {
             kind: FnKind::Generator,
             used_as_value: false,
             generator: true,
+            is_async: false,
         });
         let locals: Vec<Abs> = param_vars[..nslots].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
         let mut ostack: Vec<Abs> = param_vars[nslots..].iter().map(|v| Abs::Dyn(RExpr::Var(*v))).collect();
@@ -3338,7 +3365,7 @@ fn rexpr_contains(e: &RExpr, pred: &dyn Fn(&RExpr) -> bool) -> bool {
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(|c| rexpr_contains(c, pred)),
         RExpr::BoundMethod { func, recv } => rexpr_contains(func, pred) || rexpr_contains(recv, pred),
-        RExpr::Yield(e) => rexpr_contains(e, pred),
+        RExpr::Yield(e) | RExpr::Await(e) => rexpr_contains(e, pred),
         RExpr::ArrayLit(xs) => xs.iter().any(|x| rexpr_contains(x, pred)),
         RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| rexpr_contains(x, pred)),
         _ => false,
@@ -4270,6 +4297,28 @@ impl Client for Js {
                 });
                 self.creation_pc.borrow_mut().insert(r, pc);
                 self.push(s, Abs::Ref(r))
+            }
+            Instr::Await => {
+                let v = s.top_mut().ostack.pop().unwrap();
+                // Async functions are never inlined (see `do_call`): `await`
+                // only runs in an async function's own body, emitted as a
+                // residual async function (or as an async entry `main`).
+                if !(s.frames.len() == 1 && self.is_async[s.top().func]) {
+                    panic!("internal: `await` outside an async function's own residual body");
+                }
+                // Other code runs before it settles: like a call of unknown
+                // code, and a point of runtime control (see `whistle`).
+                self.sync_globals(s, true, out);
+                self.forbid_residual_in_try(s, "an await");
+                self.freeze_before_opaque_call(s, pc, out);
+                let fids = self.runtime_reachable_fns(false);
+                self.forget_fns(s, &fids, out);
+                let mut escaped = std::collections::HashSet::new();
+                let e = self.operand_rexpr(s, &v, &mut escaped, out);
+                let dst = Js::opaque_call_var(pc);
+                self.emit_temp(s, dst, RExpr::Await(Box::new(e)), pc, out);
+                s.top_mut().yields += 1;
+                self.push(s, Abs::Dyn(RExpr::Var(dst)))
             }
             Instr::Yield => {
                 let v = s.top_mut().ostack.pop().unwrap();
@@ -7346,7 +7395,9 @@ impl Js {
         if dynamic_recursion && std::env::var_os("RESID_DEBUG").is_some() {
             eprintln!("[RESID] {} depth={}", self.names[fid], s.frames.len());
         }
-        if self.has_try[fid] || dynamic_recursion {
+        // An async function's body runs partly after the script (its awaits
+        // resume from the microtask queue): it is always a residual call.
+        if self.has_try[fid] || dynamic_recursion || self.is_async[fid] {
             self.forbid_residual_in_try(s, "a call to a residual function");
             self.freeze_before_opaque_call(s, pc, out);
             let mut escaped = std::collections::HashSet::new();
@@ -10780,6 +10831,7 @@ impl Js {
                 | Instr::GetIter
                 | Instr::IterClose
                 | Instr::Yield
+                | Instr::Await
                 | Instr::NewRegExp { .. } => panic!(
                     "the Rust reference interpreter does not model property definitions or \
                      prototypes; validate such programs with the Node oracle"
@@ -11221,7 +11273,7 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -
             heap.push(CHeap::Object(vs));
             JsVal::Ref(heap.len() - 1)
         }
-        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) => {
+        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
                  read / call / new / residual function / bound method; validate with the Node oracle"
@@ -11331,6 +11383,7 @@ fn fmt_rexpr(e: &RExpr) -> String {
         // call position; only `do_call` reattaches the receiver.
         RExpr::BoundMethod { func, .. } => fmt_rexpr(func),
         RExpr::Yield(e) => format!("(yield {})", fmt_rexpr(e)),
+        RExpr::Await(e) => format!("(await {})", fmt_rexpr(e)),
         RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(fmt_rexpr).collect::<Vec<_>>().join(", ")),
         RExpr::ObjectLit(fs) => {
             format!("{{{}}}", fs.iter().map(|(k, x)| format!("{k:?}: {}", fmt_rexpr(x))).collect::<Vec<_>>().join(", "))
@@ -11430,6 +11483,7 @@ mod tests {
             slot_names: vec!["node", "env"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Stmt::If(
                 bin(Bop::Eq, get(var(0), "op"), str_("lit")),
@@ -11488,6 +11542,7 @@ mod tests {
             slot_names: vec!["input"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Stmt::Return(call(
                 func(0),
@@ -11527,6 +11582,7 @@ mod tests {
             slot_names: vec!["node", "env"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Stmt::Switch(
                 get(var(0), "op"),
@@ -11591,6 +11647,7 @@ mod tests {
             slot_names: vec!["input"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Stmt::Return(call(func(0), vec![ast, obj(vec![("x", var(0))])]))],
         };
@@ -11637,6 +11694,7 @@ mod tests {
             slot_names: vec!["x", "r"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Stmt::Switch(
@@ -11681,6 +11739,7 @@ mod tests {
             slot_names: vec!["a"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Stmt::Return(obj(vec![
                 ("pair", arr(vec![var(0), bin(Bop::Mul, var(0), var(0))])),
@@ -11722,6 +11781,7 @@ mod tests {
             slot_names: vec!["x"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Stmt::Return(bin(Bop::Mul, var(0), num(2)))],
         };
@@ -11734,6 +11794,7 @@ mod tests {
             slot_names: vec!["xs", "f", "result", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Stmt::Let(2, arr(vec![])),
@@ -11757,6 +11818,7 @@ mod tests {
             slot_names: vec!["a"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Stmt::Return(call(
                 func(1),
@@ -11799,6 +11861,7 @@ mod tests {
             slot_names: vec!["n", "r", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Stmt::Let(1, arr(vec![])),
@@ -11848,6 +11911,7 @@ mod tests {
             slot_names: vec!["x"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Stmt::Return(bin(Bop::Gt, var(0), num(0)))],
         };
@@ -11860,6 +11924,7 @@ mod tests {
             slot_names: vec!["xs", "pred", "result", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Stmt::Let(2, arr(vec![])),
@@ -11888,6 +11953,7 @@ mod tests {
             slot_names: vec!["a"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Stmt::Return(call(
                 func(1),
@@ -12026,6 +12092,7 @@ mod tests {
             slot_names: vec!["node", "tape", "ptr", "out", "input", "inptr", "i", "r"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Stmt::Switch(
@@ -12101,6 +12168,7 @@ mod tests {
             slot_names: vec!["input", "tape", "out", "input_arr", "r"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Stmt::Let(1, arr(vec![num(0); 8])),

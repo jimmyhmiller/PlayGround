@@ -80,7 +80,7 @@ fn children(e: &RExpr) -> Vec<&RExpr> {
             vec![]
         }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![a, b],
-        RExpr::Get(o, _) | RExpr::Yield(o) => vec![o],
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => vec![o],
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().collect(),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => std::iter::once(&**c).chain(xs.iter()).collect(),
         RExpr::BoundMethod { func, recv } => vec![func, recv],
@@ -239,7 +239,7 @@ fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
             substitute(a, t, value);
             substitute(b, t, value);
         }
-        RExpr::Get(o, _) | RExpr::Yield(o) => substitute(o, t, value),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => substitute(o, t, value),
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => {
             xs.iter_mut().for_each(|x| substitute(x, t, value))
         }
@@ -397,7 +397,7 @@ fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
             f(a);
             f(b);
         }
-        RExpr::Get(o, _) | RExpr::Yield(o) => f(o),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => f(o),
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter_mut().for_each(|x| f(x)),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {
             f(c);

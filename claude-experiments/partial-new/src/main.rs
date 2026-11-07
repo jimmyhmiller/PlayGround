@@ -110,6 +110,7 @@ fn js_demos() {
             slot_names: vec!["input", "p"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Let(1, obj(vec![("x", num(3)), ("y", num(4))])),
@@ -132,6 +133,7 @@ fn js_demos() {
             slot_names: vec!["a", "p"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Let(1, obj(vec![("x", var(0)), ("y", num(10))])),
@@ -154,6 +156,7 @@ fn js_demos() {
             slot_names: vec!["input", "xs", "s", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Let(1, arr(vec![num(10), num(20), num(30)])),
@@ -186,6 +189,7 @@ fn js_demos() {
                 slot_names: vec!["n"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(closure(1, vec![var(0)]))],
             },
@@ -198,6 +202,7 @@ fn js_demos() {
                 slot_names: vec!["n", "x"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(bin(Add, var(1), var(0)))],
             },
@@ -210,6 +215,7 @@ fn js_demos() {
                 slot_names: vec!["input", "add5"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![
                     Let(1, call(func(0), vec![num(5)])),
@@ -236,6 +242,7 @@ fn js_demos() {
                 slot_names: vec!["node", "env"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![
                     If(
@@ -270,6 +277,7 @@ fn js_demos() {
                 slot_names: vec!["input"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(call(
                     func(0),
@@ -311,6 +319,7 @@ fn js_demos() {
             slot_names: vec!["a", "p"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Let(1, obj(vec![("count", num(0))])),
@@ -338,6 +347,7 @@ fn js_demos() {
             slot_names: vec!["n", "s", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Let(1, num(0)),
@@ -369,6 +379,7 @@ fn js_demos() {
             slot_names: vec!["a"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Return(obj(vec![
                 ("doubled", bin(Mul, var(0), num(2))),
@@ -391,6 +402,7 @@ fn js_demos() {
             slot_names: vec!["a"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![If(
                 bin(Gt, var(0), num(0)),
@@ -418,6 +430,7 @@ fn js_demos() {
             slot_names: vec!["a"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![Return(obj(vec![
                 ("pair", arr(vec![var(0), bin(Mul, var(0), var(0))])),
@@ -442,6 +455,7 @@ fn js_demos() {
                 slot_names: vec!["x"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(bin(Mul, var(0), num(2)))],
             },
@@ -454,6 +468,7 @@ fn js_demos() {
                 slot_names: vec!["xs", "f", "result", "i"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![
                     Let(2, arr(vec![])),
@@ -477,6 +492,7 @@ fn js_demos() {
                 slot_names: vec!["a"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(call(
                     func(1),
@@ -504,6 +520,7 @@ fn js_demos() {
                 slot_names: vec!["acc", "x"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(bin(Add, var(0), var(1)))],
             },
@@ -516,6 +533,7 @@ fn js_demos() {
                 slot_names: vec!["xs", "f", "init", "acc", "i"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![
                     Let(3, var(2)),
@@ -539,6 +557,7 @@ fn js_demos() {
                 slot_names: vec!["a"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(call(
                     func(1),
@@ -568,6 +587,7 @@ fn js_demos() {
                 slot_names: vec!["x"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(bin(Gt, var(0), num(2)))],
             },
@@ -580,6 +600,7 @@ fn js_demos() {
                 slot_names: vec!["xs", "pred", "result", "i"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![
                     Let(2, arr(vec![])),
@@ -607,6 +628,7 @@ fn js_demos() {
                 slot_names: vec!["a"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(call(
                     func(1),
@@ -635,6 +657,7 @@ fn js_demos() {
             slot_names: vec!["n", "r", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Let(1, arr(vec![])),
@@ -666,6 +689,7 @@ fn js_demos() {
             slot_names: vec!["n", "r", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
+            is_async: false,
             strict: false,
             body: vec![
                 Let(1, arr(vec![])),
@@ -699,6 +723,7 @@ fn js_demos() {
                 slot_names: vec!["x"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(bin(Gt, var(0), num(0)))],
             },
@@ -711,6 +736,7 @@ fn js_demos() {
                 slot_names: vec!["xs", "pred", "result", "i"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![
                     Let(2, arr(vec![])),
@@ -738,6 +764,7 @@ fn js_demos() {
                 slot_names: vec!["a"],
                 arguments_slot: None,
                 kind: FnKind::Normal,
+                is_async: false,
                 strict: false,
                 body: vec![Return(call(
                     func(1),

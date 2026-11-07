@@ -93,19 +93,10 @@ fn reject_unsupported(module: &ast::Module) -> R<()> {
     struct Finder(Option<&'static str>);
     impl Visit for Finder {
         fn visit_function(&mut self, f: &ast::Function) {
-            if f.is_async {
-                self.0 = Some("async functions are not supported yet");
+            if f.is_async && f.is_generator {
+                self.0 = Some("async generator functions are not supported yet");
             }
             f.visit_children_with(self);
-        }
-        fn visit_arrow_expr(&mut self, a: &ast::ArrowExpr) {
-            if a.is_async {
-                self.0 = Some("async arrow functions are not supported yet");
-            }
-            a.visit_children_with(self);
-        }
-        fn visit_await_expr(&mut self, _: &ast::AwaitExpr) {
-            self.0 = Some("`await` is not supported yet");
         }
     }
     let mut f = Finder(None);
@@ -203,6 +194,8 @@ struct FnCtx {
     /// function body (so `lower_stmt` skips them at their textual position; a
     /// `function` declaration anywhere else is rejected).
     hoisted_fns: HashSet<String>,
+    /// Lowering an async function's body (`await` is allowed).
+    is_async: bool,
     /// Block-level `function` declarations already created at the entry of
     /// their block (by source span), so `lower_stmt` does not reject them.
     block_fns: HashSet<(u32, u32)>,
@@ -264,6 +257,8 @@ struct CtorInfo {
 /// How to lift a function.
 struct LiftOpts {
     kind: FnKind,
+    /// An async function (or arrow or method).
+    is_async: bool,
     /// The function's JS `name`.
     name: String,
     strict: bool,
@@ -275,7 +270,7 @@ struct LiftOpts {
 
 impl LiftOpts {
     fn new(kind: FnKind) -> Self {
-        LiftOpts { kind, name: String::new(), strict: false, ctor: None, extra_free: vec![] }
+        LiftOpts { kind, is_async: false, name: String::new(), strict: false, ctor: None, extra_free: vec![] }
     }
     fn named(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
@@ -283,6 +278,10 @@ impl LiftOpts {
     }
     fn strict(mut self, strict: bool) -> Self {
         self.strict = strict;
+        self
+    }
+    fn asynchronous(mut self, is_async: bool) -> Self {
+        self.is_async = is_async;
         self
     }
 }
@@ -299,6 +298,7 @@ impl FnCtx {
             boxed_set: HashSet::new(),
             boxed_params: HashSet::new(),
             hoisted_fns: HashSet::new(),
+            is_async: false,
             block_fns: HashSet::new(),
             annex_b: HashSet::new(),
             arguments_slot: None,
@@ -479,6 +479,7 @@ impl Compiler {
                 } else {
                     FnKind::Normal
                 },
+                is_async: self.decls[i].function.as_ref().is_some_and(|f| f.is_async),
                 strict: self.decls[i].strict,
                 body,
             });
@@ -1350,7 +1351,7 @@ impl Compiler {
                     });
                     let mkind = if m.function.is_generator { FnKind::Generator } else { FnKind::Method };
                     let (fid, caps) =
-                        self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(mkind).strict(true).named(fname))?;
+                        self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(mkind).strict(true).named(fname).asynchronous(m.function.is_async))?;
                     let func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
                     ctx.pop();
                     let def = match m.kind {
@@ -1455,7 +1456,8 @@ impl Compiler {
             None => return Err(format!("function `{name}` without a body")),
         };
         let kind = if f.function.is_generator { FnKind::Generator } else { FnKind::Normal };
-        let (fid, captures) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(kind).named(name))?;
+        let opts = LiftOpts::new(kind).named(name).asynchronous(f.function.is_async);
+        let (fid, captures) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, opts)?;
         let caps = self.capture_exprs(&captures, ctx)?;
         Ok(Expr::Closure(fid, caps))
     }
@@ -1512,6 +1514,7 @@ impl Compiler {
         };
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.strict = self.strict_now;
+        ctx.is_async = function.is_async;
         let params: Vec<&ast::Pat> = function.params.iter().map(|p| &p.pat).collect();
         let nparams = params.len();
         let body = self.lower_function_body(&mut ctx, &params, &block.stmts, false)?;
@@ -1575,6 +1578,7 @@ impl Compiler {
             _ => false,
         };
         ctx.strict = opts.strict || enclosing.strict || own_directive;
+        ctx.is_async = opts.is_async;
         for (name, boxed) in &captures {
             ctx.declare_boxed(name, *boxed); // captured slots first; cell from enclosing
         }
@@ -1622,6 +1626,7 @@ impl Compiler {
             slot_names: vec![],
             arguments_slot: ctx.arguments_slot,
             kind,
+            is_async: opts.is_async,
             strict: ctx.strict,
             body: stmts,
         });
@@ -1939,6 +1944,13 @@ impl Compiler {
                     self.lower_cond_assign(e, ctx, &|v| Stmt::Set(slot, v), out)?;
                     continue;
                 }
+            }
+            // A boxed lexical binding not created by its block's entry (a
+            // loop head's) gets its cell before the initializer runs, which
+            // may capture it.
+            if !is_var && ctx.boxed_set.contains(name) && !ctx.scopes.last().unwrap().get(name).is_some_and(|b| b.boxed) {
+                let slot = ctx.declare_boxed(name, true);
+                out.push(Stmt::Let(slot, Expr::Object(vec![("value".to_string(), Expr::Undefined)])));
             }
             let init = match &d.init {
                 Some(e) => Some(self.lower_named(e, name, ctx)?),
@@ -2451,7 +2463,8 @@ impl Compiler {
                                 let params: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
                                 let body = m.function.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
                                 let mkind = if m.function.is_generator { FnKind::Generator } else { FnKind::Method };
-                                let (fid, caps) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(mkind).named(method_name(&key, "")))?;
+                                let opts = LiftOpts::new(mkind).named(method_name(&key, "")).asynchronous(m.function.is_async);
+                                let (fid, caps) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, opts)?;
                                 let value = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
                                 defs.push(PropDef::Data { key, value, attrs: DEFAULT_ATTRS });
                             }
@@ -2491,7 +2504,8 @@ impl Compiler {
                     ast::BlockStmtOrExpr::Expr(e) => ArrowBody::Expr(e),
                 };
                 let hint = ctx.name_hint.take().unwrap_or_default();
-                let (fid, captures) = self.lift_arrow(&a.params, body, ctx, LiftOpts::new(FnKind::Arrow).named(hint))?;
+                let opts = LiftOpts::new(FnKind::Arrow).named(hint).asynchronous(a.is_async);
+                let (fid, captures) = self.lift_arrow(&a.params, body, ctx, opts)?;
                 let caps = self.capture_exprs(&captures, ctx)?;
                 Ok(Expr::Closure(fid, caps))
             }
@@ -2520,7 +2534,8 @@ impl Compiler {
                         let hint = ctx.name_hint.take().unwrap_or_default();
                         let name = f.ident.as_ref().map(|i| i.sym.to_string()).unwrap_or(hint);
                         let kind = if f.function.is_generator { FnKind::Generator } else { FnKind::Normal };
-                        self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx, LiftOpts::new(kind).named(name))?
+                        let opts = LiftOpts::new(kind).named(name).asynchronous(f.function.is_async);
+                        self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx, opts)?
                     };
                 let caps = self.capture_exprs(&captures, ctx)?;
                 Ok(Expr::Closure(fid, caps))
@@ -2591,6 +2606,13 @@ impl Compiler {
                 })
             }
             ast::Expr::MetaProp(m) if matches!(m.kind, ast::MetaPropKind::NewTarget) => Ok(Expr::NewTarget),
+            ast::Expr::Await(a) => {
+                if !ctx.is_async {
+                    return Err("`await` outside an async function (top-level await is not supported)".into());
+                }
+                let v = self.lower_expr(&a.arg, ctx)?;
+                Ok(Expr::Await(Box::new(v)))
+            }
             ast::Expr::Yield(y) if !y.delegate => {
                 let v = match &y.arg {
                     Some(e) => self.lower_expr(e, ctx)?,
@@ -3219,7 +3241,10 @@ fn boxed_locals(info: &scope::FnInfo, params: &[&str], fn_decls: &[String]) -> H
         // writes. Captured by a hoisted function declaration (its closure is
         // created at entry) but initialized later: a cell, so it sees the
         // initialization. (Parameters are initialized at entry.)
-        if info.assigned.contains(n) || (info.hoisted_free.contains(n) && !params.contains(&n)) {
+        if info.assigned.contains(n)
+            || (info.hoisted_free.contains(n) && !params.contains(&n))
+            || info.init_captured.contains(n)
+        {
             boxed.insert(n.to_string());
         }
     }

@@ -57,7 +57,8 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
         }
         let params: Vec<usize> = rf.param_vars.clone();
         let star = if rf.generator { "*" } else { "" };
-        let flat = format!("function{star} __rf{rfid}");
+        let asy = if rf.is_async { "async " } else { "" };
+        let flat = format!("{asy}function{star} __rf{rfid}");
         // A closure used only as a value, whose body does not read
         // `arguments` (which would include the captures in the flat form):
         // the factory holds the body itself.
@@ -89,15 +90,15 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
             // and its key gives it any name.
             FnKind::Arrow | FnKind::Method => {
                 let (key, access) = method_key(name);
-                let f = render_function(&format!("{star}{key}"), &params, len, &rf.body, short_names);
+                let f = render_function(&format!("{asy}{star}{key}"), &params, len, &rf.body, short_names);
                 format!("var __rf{rfid} = {{{}}}{access};", f.trim_end())
             }
             _ if name.is_empty() => {
-                let f = render_function(&format!("function{star}"), &params, len, &rf.body, short_names);
+                let f = render_function(&format!("{asy}function{star}"), &params, len, &rf.body, short_names);
                 format!("var __rf{rfid} = (0, {});", f.trim_end())
             }
             _ if binding_name_ok(name) && !globals.contains(name) => {
-                let f = render_function(&format!("function{star} {name}"), &params, len, &rf.body, short_names);
+                let f = render_function(&format!("{asy}function{star} {name}"), &params, len, &rf.body, short_names);
                 format!("var __rf{rfid} = {};", f.trim_end())
             }
             _ => {
@@ -111,7 +112,8 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
         };
         let _ = writeln!(s, "{value}\n");
     }
-    let _ = write!(s, "{}", render_function("function main", &[input_var], usize::MAX, main_prog, short_names));
+    let main_head = if vm.main_is_async() { "async function main" } else { "function main" };
+    let _ = write!(s, "{}", render_function(main_head, &[input_var], usize::MAX, main_prog, short_names));
     // Runtime helpers the residual uses.
     if s.contains("__pe_forInKeys(") {
         s = format!(
@@ -130,6 +132,7 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
     let globals = program_globals(&rf.body);
     let name = rf.js_name.as_str();
     let star = if rf.generator { "*" } else { "" };
+    let asy = if rf.is_async { "async " } else { "" };
     let is_method = matches!(rf.kind, FnKind::Arrow | FnKind::Method);
     // A function expression's own name is a binding around its body: it must
     // not hide a global the body reads or one of its variables.
@@ -165,14 +168,14 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
     let mut out = format!("function __mk{rfid}({}) {{\n", cap_list.join(", "));
     if is_method {
         let (key, access) = method_key(name);
-        let _ = write!(out, "  return {{{star}{key}({ps}) {{\n{body}  }}}}{access};\n");
+        let _ = write!(out, "  return {{{asy}{star}{key}({ps}) {{\n{body}  }}}}{access};\n");
     } else if own_name || name.is_empty() {
         let sp = if name.is_empty() { String::new() } else { format!(" {name}") };
-        let _ = write!(out, "  return function{star}{sp}({ps}) {{\n{body}  }};\n");
+        let _ = write!(out, "  return {asy}function{star}{sp}({ps}) {{\n{body}  }};\n");
     } else {
         let _ = write!(
             out,
-            "  const f = function{star} ({ps}) {{\n{body}  }};\n  Object.defineProperty(f, \"name\", {{ value: {} }});\n  return f;\n",
+            "  const f = {asy}function{star} ({ps}) {{\n{body}  }};\n  Object.defineProperty(f, \"name\", {{ value: {} }});\n  return f;\n",
             js_string(name)
         );
     }
@@ -221,7 +224,7 @@ fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
             f(a);
             f(b);
         }
-        RExpr::Get(o, _) | RExpr::Yield(o) => f(o),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => f(o),
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().for_each(|x| f(x)),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {
             f(c);
@@ -297,6 +300,15 @@ fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
     }
     let params = ps.join(", ");
     let fwd = format!("__rf{rfid}.call(this, {cs}, ...arguments)");
+    if rf.is_async {
+        // An async function: not a constructor, an `AsyncFunction` (by its
+        // prototype), returning the residual function's own promise (an
+        // `async` wrapper would add microtask ticks).
+        let (key, access) = method_key(name);
+        return format!(
+            "function __mk{rfid}({cs}) {{\n  return Object.setPrototypeOf({{{key}({params}) {{ return {fwd}; }}}}{access}, Object.getPrototypeOf(async function () {{}}));\n}}\n"
+        );
+    }
     let (head, body) = match rf.kind {
         FnKind::Arrow | FnKind::Method => {
             let (key, access) = method_key(name);
@@ -651,7 +663,7 @@ fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut Hash
             count_rexpr(b, counts, globals);
         }
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } => xs.iter().for_each(|x| count_rexpr(x, counts, globals)),
-        RExpr::Get(o, _) | RExpr::Yield(o) => count_rexpr(o, counts, globals),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => count_rexpr(o, counts, globals),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {
             count_rexpr(c, counts, globals);
             xs.iter().for_each(|x| count_rexpr(x, counts, globals));
@@ -870,6 +882,7 @@ fn js(e: &RExpr, min: u8) -> String {
         // callee.
         RExpr::BoundMethod { func, .. } => js(func, min),
         RExpr::Yield(x) => format!("(yield {})", js(x, P_ASSIGN)),
+        RExpr::Await(x) => format!("(await {})", js(x, P_UNARY)),
         RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(js_assign).collect::<Vec<_>>().join(", ")),
         RExpr::ObjectLit(fs) => {
             let parts: Vec<String> = fs.iter().map(|(k, x)| format!("{}: {}", js_string(k), js_assign(x))).collect();
