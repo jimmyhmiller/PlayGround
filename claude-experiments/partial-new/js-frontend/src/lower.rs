@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use partial::js::{Bop, Clause, Expr, FuncDef, Stmt};
+use partial::js::{Bop, Clause, Expr, FnKind, FuncDef, Stmt};
 use partial::jsnum::JsNum;
 use swc_ecma_ast as ast;
 
@@ -230,6 +230,7 @@ impl Compiler {
                 nparams,
                 slot_names: vec![],
                 arguments_slot,
+                kind: FnKind::Normal,
                 body,
             });
         }
@@ -311,7 +312,7 @@ impl Compiler {
                 None => return Err(format!("function `{name}` without a body")),
             };
             let (fid, captures) =
-                self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx)?;
+                self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, FnKind::Normal)?;
             let caps = self.capture_exprs(&captures, ctx)?;
             let closure = Expr::Closure(fid, caps);
             let b = ctx
@@ -367,6 +368,7 @@ impl Compiler {
         params: &[ast::Pat],
         body: ArrowBody,
         enclosing: &FnCtx,
+        kind: FnKind,
     ) -> R<(usize, Vec<(String, bool)>)> {
         // free variables visible outside become captures (deterministic order),
         // each tagged with whether it is a boxed cell in the enclosing scope.
@@ -444,6 +446,7 @@ impl Compiler {
             nparams,
             slot_names: vec![],
             arguments_slot: ctx.arguments_slot,
+            kind,
             body: stmts,
         });
         Ok((fid, captures))
@@ -1074,7 +1077,7 @@ impl Compiler {
                     ast::BlockStmtOrExpr::BlockStmt(b) => ArrowBody::Block(&b.stmts),
                     ast::BlockStmtOrExpr::Expr(e) => ArrowBody::Expr(e),
                 };
-                let (fid, captures) = self.lift_arrow(&a.params, body, ctx)?;
+                let (fid, captures) = self.lift_arrow(&a.params, body, ctx, FnKind::Arrow)?;
                 let caps = self.capture_exprs(&captures, ctx)?;
                 Ok(Expr::Closure(fid, caps))
             }
@@ -1099,7 +1102,7 @@ impl Compiler {
                     }
                 }
                 let (fid, captures) =
-                    self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx)?;
+                    self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx, FnKind::Normal)?;
                 let caps = self.capture_exprs(&captures, ctx)?;
                 Ok(Expr::Closure(fid, caps))
             }
