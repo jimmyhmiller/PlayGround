@@ -453,6 +453,12 @@ pub enum RExpr {
     /// calling it would run with `this === undefined` — an over-throw for
     /// `Function.prototype.call`/`.apply`, a wrong `this` for other methods.
     BoundMethod { func: Box<RExpr>, recv: Box<RExpr> },
+    /// An array literal `[e, ...]`: only made by `inline::inline_temps`, which
+    /// folds a fresh array assigned to a temporary into its single use.
+    ArrayLit(Vec<RExpr>),
+    /// An object literal `{k: e, ...}` (own data properties, in order): only
+    /// made by `inline::inline_temps`, like `ArrayLit`.
+    ObjectLit(Vec<(String, RExpr)>),
     /// `yield e` in a residual generator function: its value is what the
     /// runtime `next(v)` passes. Only the rhs of an `Op::Eval` (an effect).
     Yield(Box<RExpr>),
@@ -1031,6 +1037,8 @@ pub fn may_throw(e: &RExpr) -> bool {
         RExpr::FnRef { caps, .. } => caps.iter().any(may_throw),
         RExpr::BoundMethod { func, recv } => may_throw(func) || may_throw(recv),
         RExpr::Yield(_) => true,
+        RExpr::ArrayLit(xs) => xs.iter().any(may_throw),
+        RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| may_throw(x)),
         _ => false,
     }
 }
@@ -1069,6 +1077,8 @@ fn rexpr_weight(e: &RExpr) -> u64 {
         RExpr::FnRef { caps, .. } => 1 + caps.iter().map(rexpr_weight).sum::<u64>(),
         RExpr::BoundMethod { func, recv } => 1 + rexpr_weight(func) + rexpr_weight(recv),
         RExpr::Yield(e) => 1 + rexpr_weight(e),
+        RExpr::ArrayLit(xs) => 1 + xs.iter().map(rexpr_weight).sum::<u64>(),
+        RExpr::ObjectLit(fs) => 1 + fs.iter().map(|(_, x)| rexpr_weight(x)).sum::<u64>(),
         _ => 1,
     }
 }
@@ -1447,6 +1457,8 @@ fn rexpr_subterm(small: &RExpr, big: &RExpr) -> bool {
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(|c| rexpr_subterm(small, c)),
         RExpr::Yield(e) => rexpr_subterm(small, e),
+        RExpr::ArrayLit(xs) => xs.iter().any(|x| rexpr_subterm(small, x)),
+        RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| rexpr_subterm(small, x)),
         RExpr::BoundMethod { func, recv } => {
             rexpr_subterm(small, func) || rexpr_subterm(small, recv)
         }
@@ -2764,10 +2776,14 @@ impl Js {
     /// Coalesce residual variables (see `coalesce`) in the specialized `main`
     /// program and in every generated residual function, keeping each one's
     /// parameters (and the input) as they are.
+    /// Clean up the residual for output: fold single-use temporaries into
+    /// their uses (`inline::inline_temps`), then coalesce variables, in `main`
+    /// and every residual function.
     pub fn coalesce(&self, main: &mut Program<Op, Cond>) {
         let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
         keep.insert(self.input_var());
         keep.insert(ARGUMENTS_VAR_ID);
+        crate::inline::inline_temps(main, &keep);
         crate::coalesce::coalesce_vars(main, &keep);
         for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
             let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -2778,6 +2794,7 @@ impl Js {
             for j in 0..rf.nparams {
                 keep.insert(residual_param_var_id(rfid, j));
             }
+            crate::inline::inline_temps(&mut rf.body, &keep);
             crate::coalesce::coalesce_vars(&mut rf.body, &keep);
         }
     }
@@ -3180,6 +3197,8 @@ fn rexpr_contains(e: &RExpr, pred: &dyn Fn(&RExpr) -> bool) -> bool {
         RExpr::FnRef { caps, .. } => caps.iter().any(|c| rexpr_contains(c, pred)),
         RExpr::BoundMethod { func, recv } => rexpr_contains(func, pred) || rexpr_contains(recv, pred),
         RExpr::Yield(e) => rexpr_contains(e, pred),
+        RExpr::ArrayLit(xs) => xs.iter().any(|x| rexpr_contains(x, pred)),
+        RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| rexpr_contains(x, pred)),
         _ => false,
     }
 }
@@ -6634,12 +6653,16 @@ impl Js {
                         return Step::Continue;
                     }
                     let m = m.as_str();
+                    // `join` with an element or separator whose string is not
+                    // static: the runtime's own `join` (unrolling it would only
+                    // spell the same conversions out longer).
+                    let native_only = matches!(m, "join" | "toString");
                     // (Self-hosted with user callbacks: unfolded only under
                     // static control, where it terminates with the static
                     // array; under dynamic control a data-driven loop or
                     // recursion could keep building fresh static arrays
                     // through it, so the call stays a runtime call.)
-                    if let (Some(&fid), true) = (self.array_prelude.get(m), self.may_fold_builtins(s)) {
+                    if let (Some(&fid), true, false) = (self.array_prelude.get(m), self.may_fold_builtins(s), native_only) {
                         let f = s.alloc(HeapObj::closure(fid, vec![]));
                         let n = args.len();
                         s.top_mut().ostack.push(Abs::Ref(f));
@@ -10627,28 +10650,28 @@ impl Js {
             for op in &block.ops {
                 match op {
                     Op::Assign { var, expr } => {
-                        let v = eval_rexpr(expr, &store, &heap);
+                        let v = eval_rexpr(expr, &store, &mut heap);
                         store.insert(*var, v);
                     }
-                    Op::Return(e) => ret = eval_rexpr(e, &store, &heap),
+                    Op::Return(e) => ret = eval_rexpr(e, &store, &mut heap),
                     Op::NewObject { dst, fields } => {
                         let f = fields
                             .iter()
-                            .map(|(k, e)| (k.clone(), eval_rexpr(e, &store, &heap)))
+                            .map(|(k, e)| (k.clone(), eval_rexpr(e, &store, &mut heap)))
                             .collect();
                         let addr = heap.len();
                         heap.push(CHeap::Object(f));
                         store.insert(*dst, JsVal::Ref(addr));
                     }
                     Op::NewArray { dst, elems } => {
-                        let e = elems.iter().map(|e| eval_rexpr(e, &store, &heap)).collect();
+                        let e = elems.iter().map(|e| eval_rexpr(e, &store, &mut heap)).collect();
                         let addr = heap.len();
                         heap.push(CHeap::Array(e));
                         store.insert(*dst, JsVal::Ref(addr));
                     }
                     Op::PushOp { arr, val } => {
-                        let v = eval_rexpr(val, &store, &heap);
-                        match eval_rexpr(arr, &store, &heap) {
+                        let v = eval_rexpr(val, &store, &mut heap);
+                        match eval_rexpr(arr, &store, &mut heap) {
                             JsVal::Ref(addr) => match &mut heap[addr] {
                                 CHeap::Array(e) => e.push(v),
                                 _ => panic!("push on non-array"),
@@ -10657,13 +10680,13 @@ impl Js {
                         }
                     }
                     Op::SetIndex { arr, index, val } => {
-                        let i = eval_rexpr(index, &store, &heap);
-                        let v = eval_rexpr(val, &store, &heap);
+                        let i = eval_rexpr(index, &store, &mut heap);
+                        let v = eval_rexpr(val, &store, &mut heap);
                         let n = match i {
                             JsVal::Num(n) => n.as_index().expect("reference interpreter: non-index array subscript"),
                             _ => panic!("indexed write needs a numeric index"),
                         };
-                        match eval_rexpr(arr, &store, &heap) {
+                        match eval_rexpr(arr, &store, &mut heap) {
                             JsVal::Ref(addr) => match &mut heap[addr] {
                                 CHeap::Array(e) => {
                                     if n >= e.len() {
@@ -10682,12 +10705,12 @@ impl Js {
                     // genuinely unmodeled call/opaque expr (the opaque-call form of
                     // `Op::Eval`), so pass-through programs are still Node-only.
                     Op::Eval { dst, expr } => {
-                        let v = eval_rexpr(expr, &store, &heap);
+                        let v = eval_rexpr(expr, &store, &mut heap);
                         store.insert(*dst, v);
                     }
                     Op::SetProp { obj, key, val } => {
-                        let v = eval_rexpr(val, &store, &heap);
-                        match eval_rexpr(obj, &store, &heap) {
+                        let v = eval_rexpr(val, &store, &mut heap);
+                        match eval_rexpr(obj, &store, &mut heap) {
                             JsVal::Ref(addr) => match &mut heap[addr] {
                                 CHeap::Object(fields) => {
                                     if let Some(slot) = fields.iter_mut().find(|(k, _)| k == key) {
@@ -10701,7 +10724,7 @@ impl Js {
                             _ => panic!("property write on a non-object value"),
                         }
                     }
-                    Op::DeleteProp { obj, key } => match eval_rexpr(obj, &store, &heap) {
+                    Op::DeleteProp { obj, key } => match eval_rexpr(obj, &store, &mut heap) {
                         JsVal::Ref(addr) => {
                             if let CHeap::Object(fields) = &mut heap[addr] {
                                 fields.retain(|(k, _)| k != key);
@@ -10710,8 +10733,8 @@ impl Js {
                         _ => panic!("property delete on a non-object value"),
                     },
                     Op::DeleteIndex { arr, index } => {
-                        let i = eval_rexpr(index, &store, &heap);
-                        match (eval_rexpr(arr, &store, &heap), i) {
+                        let i = eval_rexpr(index, &store, &mut heap);
+                        match (eval_rexpr(arr, &store, &mut heap), i) {
                             (JsVal::Ref(addr), JsVal::Num(n)) => match &mut heap[addr] {
                                 CHeap::Array(e) => {
                                     let n = n.as_index().expect("reference interpreter: non-index array subscript");
@@ -10725,7 +10748,7 @@ impl Js {
                         }
                     }
                     Op::Throw(e) => {
-                        let v = eval_rexpr(e, &store, &heap);
+                        let v = eval_rexpr(e, &store, &mut heap);
                         panic!("uncaught residual throw: {v:?}");
                     }
                     Op::AssignGlobal { name, .. } => panic!(
@@ -10746,7 +10769,7 @@ impl Js {
                     t,
                     f,
                 } => {
-                    bid = if !Js::ctruthy(&eval_rexpr(e, &store, &heap)) {
+                    bid = if !Js::ctruthy(&eval_rexpr(e, &store, &mut heap)) {
                         *t
                     } else {
                         *f
@@ -10954,7 +10977,7 @@ fn opaque_on_prims(op: &str, xs: &[JsVal]) -> Option<JsVal> {
     })
 }
 
-fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &[CHeap]) -> JsVal {
+fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -> JsVal {
     match e {
         RExpr::Num(n) => JsVal::Num(*n),
         RExpr::Str(s) => JsVal::Str(s.clone()),
@@ -10992,6 +11015,16 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &[CHeap]) -> JsVal
             "the Rust residual interpreter cannot resolve the runtime global `{name}`; \
              validate pass-through programs with the Node oracle"
         ),
+        RExpr::ArrayLit(xs) => {
+            let vs: Vec<JsVal> = xs.iter().map(|x| eval_rexpr(x, store, heap)).collect();
+            heap.push(CHeap::Array(vs));
+            JsVal::Ref(heap.len() - 1)
+        }
+        RExpr::ObjectLit(fs) => {
+            let vs: Vec<(String, JsVal)> = fs.iter().map(|(k, x)| (k.clone(), eval_rexpr(x, store, heap))).collect();
+            heap.push(CHeap::Object(vs));
+            JsVal::Ref(heap.len() - 1)
+        }
         RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
@@ -11025,6 +11058,8 @@ pub fn rexpr_is_ref_like(e: &RExpr) -> bool {
         RExpr::BoundMethod { .. } => true,
         // `__rfN` is a name; `__mkN(...)` is a call.
         RExpr::FnRef { .. } => true,
+        // `[a, b].join(",")` needs no parentheses (an object literal does).
+        RExpr::ArrayLit(_) => true,
         _ => false,
     }
 }
@@ -11089,6 +11124,10 @@ fn fmt_rexpr(e: &RExpr) -> String {
         // call position; only `do_call` reattaches the receiver.
         RExpr::BoundMethod { func, .. } => fmt_rexpr(func),
         RExpr::Yield(e) => format!("(yield {})", fmt_rexpr(e)),
+        RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(fmt_rexpr).collect::<Vec<_>>().join(", ")),
+        RExpr::ObjectLit(fs) => {
+            format!("{{{}}}", fs.iter().map(|(k, x)| format!("{k:?}: {}", fmt_rexpr(x))).collect::<Vec<_>>().join(", "))
+        }
     }
 }
 

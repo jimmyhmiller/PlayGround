@@ -7,6 +7,7 @@
 
 pub mod bf;
 pub mod coalesce;
+pub mod inline;
 pub mod engine;
 pub mod fun;
 pub mod imp;

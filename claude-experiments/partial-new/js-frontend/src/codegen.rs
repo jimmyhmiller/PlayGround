@@ -362,6 +362,8 @@ fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut Hash
             count_rexpr(func, counts, globals);
             count_rexpr(recv, counts, globals);
         }
+        RExpr::ArrayLit(xs) => xs.iter().for_each(|x| count_rexpr(x, counts, globals)),
+        RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| count_rexpr(x, counts, globals)),
     }
 }
 
@@ -560,6 +562,11 @@ fn js(e: &RExpr, min: u8) -> String {
         // callee.
         RExpr::BoundMethod { func, .. } => js(func, min),
         RExpr::Yield(x) => format!("(yield {})", js(x, P_ASSIGN)),
+        RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(js_assign).collect::<Vec<_>>().join(", ")),
+        RExpr::ObjectLit(fs) => {
+            let parts: Vec<String> = fs.iter().map(|(k, x)| format!("{}: {}", js_string(k), js_assign(x))).collect();
+            format!("{{{}}}", parts.join(", "))
+        }
     }
 }
 

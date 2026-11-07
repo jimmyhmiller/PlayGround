@@ -1,0 +1,302 @@
+//! Fold single-use temporaries into the statement that uses them.
+//!
+//! Specialization keeps every effect in program order by binding values to
+//! temporaries (`t = f(x); u = [t, 1]; return u.join(",")`). When a temporary
+//! is defined once, read once, and that read is in the very next statement at
+//! a point that statement evaluates before anything observable, the
+//! definition can move into the use without changing what runs or in what
+//! order: `return [f(x), 1].join(",")`.
+//!
+//! The position test: walking the using statement in JavaScript evaluation
+//! order, everything evaluated before the read must be a local variable, a
+//! literal or `this` (which the moved expression cannot change, since
+//! expressions do not assign locals), with no operation completed before it
+//! (a property read, a call, an operator, a global read, any of which could
+//! observe or be observed by the moved expression), and the read must not sit
+//! in an operand that is evaluated only conditionally (the right of `&&`,
+//! `||`, `??`, the arms of `?:`).
+//!
+//! Runs before variable coalescing, while each temporary still has its own
+//! name, so "defined once, read once" is a count over the function.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::js::{Cond, Op, RExpr};
+use crate::residual::{Program, Terminator};
+
+/// Fold the single-use temporaries of a function body. `keep` are variables
+/// bound from outside (parameters, the input, `arguments`).
+pub fn inline_temps(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
+    let mut defs: HashMap<usize, usize> = HashMap::new();
+    let mut uses: HashMap<usize, usize> = HashMap::new();
+    count_program(prog, &mut defs, &mut uses);
+    inline_program(prog, keep, &defs, &mut uses);
+}
+
+fn count_program(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, usize>, uses: &mut HashMap<usize, usize>) {
+    for b in &prog.blocks {
+        for op in &b.ops {
+            if let Some(d) = op_def(op) {
+                *defs.entry(d).or_insert(0) += 1;
+            }
+            if let Op::Try { body, catch_slot, catch_body } = op {
+                if let Some(c) = catch_slot {
+                    *defs.entry(*c).or_insert(0) += 1;
+                }
+                count_program(body, defs, uses);
+                count_program(catch_body, defs, uses);
+            }
+            for e in op_exprs(op) {
+                count_uses(e, uses);
+            }
+        }
+        if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &b.term {
+            count_uses(e, uses);
+        }
+    }
+}
+
+fn count_uses(e: &RExpr, uses: &mut HashMap<usize, usize>) {
+    visit(e, &mut |x| {
+        if let RExpr::Var(v) = x {
+            *uses.entry(*v).or_insert(0) += 1;
+        }
+    });
+}
+
+/// Pre-order visit of every subexpression.
+fn visit(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
+    f(e);
+    for c in children(e) {
+        visit(c, f);
+    }
+}
+
+/// The direct subexpressions of `e`, in evaluation order.
+fn children(e: &RExpr) -> Vec<&RExpr> {
+    match e {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) => {
+            vec![]
+        }
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![a, b],
+        RExpr::Get(o, _) | RExpr::Yield(o) => vec![o],
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().collect(),
+        RExpr::Call(c, xs) | RExpr::New(c, xs) => std::iter::once(&**c).chain(xs.iter()).collect(),
+        RExpr::BoundMethod { func, recv } => vec![func, recv],
+        RExpr::ObjectLit(fs) => fs.iter().map(|(_, x)| x).collect(),
+    }
+}
+
+/// The variable an op assigns (`None` for a `try`, whose catch binding is
+/// counted separately).
+fn op_def(op: &Op) -> Option<usize> {
+    match op {
+        Op::Assign { var, .. } => Some(*var),
+        Op::Eval { dst, .. } | Op::NewObject { dst, .. } | Op::NewArray { dst, .. } => Some(*dst),
+        _ => None,
+    }
+}
+
+/// The expressions an op evaluates, in order (a `try`'s sub-programs are not
+/// included).
+fn op_exprs(op: &Op) -> Vec<&RExpr> {
+    match op {
+        Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::AssignGlobal { expr, .. } => vec![expr],
+        Op::Return(e) | Op::Throw(e) => vec![e],
+        Op::NewObject { fields, .. } => fields.iter().map(|(_, e)| e).collect(),
+        Op::NewArray { elems, .. } => elems.iter().collect(),
+        Op::PushOp { arr, val } => vec![arr, val],
+        Op::SetIndex { arr, index, val } => vec![arr, index, val],
+        Op::SetProp { obj, val, .. } => vec![obj, val],
+        Op::DeleteProp { obj, .. } => vec![obj],
+        Op::DeleteIndex { arr, index } => vec![arr, index],
+        Op::Try { .. } => vec![],
+    }
+}
+
+fn op_exprs_mut(op: &mut Op) -> Vec<&mut RExpr> {
+    match op {
+        Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::AssignGlobal { expr, .. } => vec![expr],
+        Op::Return(e) | Op::Throw(e) => vec![e],
+        Op::NewObject { fields, .. } => fields.iter_mut().map(|(_, e)| e).collect(),
+        Op::NewArray { elems, .. } => elems.iter_mut().collect(),
+        Op::PushOp { arr, val } => vec![arr, val],
+        Op::SetIndex { arr, index, val } => vec![arr, index, val],
+        Op::SetProp { obj, val, .. } => vec![obj, val],
+        Op::DeleteProp { obj, .. } => vec![obj],
+        Op::DeleteIndex { arr, index } => vec![arr, index],
+        Op::Try { .. } => vec![],
+    }
+}
+
+/// The value an op binds, as an expression.
+fn op_value(op: &Op) -> Option<RExpr> {
+    match op {
+        Op::Assign { expr, .. } | Op::Eval { expr, .. } => Some(expr.clone()),
+        Op::NewArray { elems, .. } => Some(RExpr::ArrayLit(elems.clone())),
+        Op::NewObject { fields, .. } => Some(RExpr::ObjectLit(fields.clone())),
+        _ => None,
+    }
+}
+
+enum Walk {
+    /// The read was reached with nothing observable evaluated before it.
+    Found,
+    /// The read comes after an operation, or is conditionally evaluated.
+    Blocked,
+    /// The read is not in this subexpression.
+    Absent,
+}
+
+/// Walk `e` in evaluation order looking for the read of `t`; `done` records
+/// whether an operation has completed so far.
+fn walk(e: &RExpr, t: usize, done: &mut bool) -> Walk {
+    match e {
+        RExpr::Var(v) if *v == t => {
+            if *done {
+                Walk::Blocked
+            } else {
+                Walk::Found
+            }
+        }
+        RExpr::Var(_) | RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This => Walk::Absent,
+        RExpr::Global(_) => {
+            *done = true;
+            Walk::Absent
+        }
+        RExpr::Opaque(op, xs) if matches!(op.as_str(), "&&" | "||" | "??" | "?:") => {
+            match walk(&xs[0], t, done) {
+                Walk::Absent => {}
+                w => return w,
+            }
+            if xs[1..].iter().any(|x| mentions(x, t)) {
+                return Walk::Blocked;
+            }
+            *done = true;
+            Walk::Absent
+        }
+        _ => {
+            for c in children(e) {
+                match walk(c, t, done) {
+                    Walk::Absent => {}
+                    w => return w,
+                }
+            }
+            // Building a literal or a closure value observes nothing; any
+            // other node is an operation that has now run.
+            if !matches!(e, RExpr::ArrayLit(_) | RExpr::ObjectLit(_) | RExpr::FnRef { .. }) {
+                *done = true;
+            }
+            Walk::Absent
+        }
+    }
+}
+
+fn mentions(e: &RExpr, t: usize) -> bool {
+    let mut found = false;
+    visit(e, &mut |x| {
+        if matches!(x, RExpr::Var(v) if *v == t) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Is the read of `t` in `op` at a position evaluated before anything
+/// observable?
+fn use_is_first(op: &Op, t: usize) -> bool {
+    let mut done = false;
+    let exprs = op_exprs(op);
+    for (i, e) in exprs.iter().enumerate() {
+        match walk(e, t, &mut done) {
+            Walk::Found => return true,
+            Walk::Blocked => return false,
+            Walk::Absent => {}
+        }
+        // `arr.push(v)` reads `arr.push` before evaluating `v`.
+        if matches!(op, Op::PushOp { .. }) && i == 0 {
+            done = true;
+        }
+    }
+    false
+}
+
+fn cond_use_is_first(e: &RExpr, t: usize) -> bool {
+    let mut done = false;
+    matches!(walk(e, t, &mut done), Walk::Found)
+}
+
+/// Replace the read of `t` in `e` by `value`.
+fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
+    if matches!(e, RExpr::Var(v) if *v == t) {
+        *e = value.take().expect("a single-use temporary is read once");
+        return;
+    }
+    match e {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) => {}
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
+            substitute(a, t, value);
+            substitute(b, t, value);
+        }
+        RExpr::Get(o, _) | RExpr::Yield(o) => substitute(o, t, value),
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => {
+            xs.iter_mut().for_each(|x| substitute(x, t, value))
+        }
+        RExpr::Call(c, xs) | RExpr::New(c, xs) => {
+            substitute(c, t, value);
+            xs.iter_mut().for_each(|x| substitute(x, t, value));
+        }
+        RExpr::BoundMethod { func, recv } => {
+            substitute(func, t, value);
+            substitute(recv, t, value);
+        }
+        RExpr::ObjectLit(fs) => fs.iter_mut().for_each(|(_, x)| substitute(x, t, value)),
+    }
+}
+
+fn inline_program(
+    prog: &mut Program<Op, Cond>,
+    keep: &HashSet<usize>,
+    defs: &HashMap<usize, usize>,
+    uses: &mut HashMap<usize, usize>,
+) {
+    for b in &mut prog.blocks {
+        for op in b.ops.iter_mut() {
+            if let Op::Try { body, catch_body, .. } = op {
+                inline_program(body, keep, defs, uses);
+                inline_program(catch_body, keep, defs, uses);
+            }
+        }
+        let mut i = 0;
+        while i < b.ops.len() {
+            let Some(t) = op_def(&b.ops[i]) else {
+                i += 1;
+                continue;
+            };
+            let single = !keep.contains(&t) && defs.get(&t) == Some(&1) && uses.get(&t) == Some(&1);
+            let foldable = single
+                && if i + 1 < b.ops.len() {
+                    use_is_first(&b.ops[i + 1], t)
+                } else {
+                    matches!(&b.term, Terminator::Cond { cond: Cond::Falsy(e), .. } if cond_use_is_first(e, t))
+                };
+            if !foldable {
+                i += 1;
+                continue;
+            }
+            let mut value = op_value(&b.ops[i]);
+            if i + 1 < b.ops.len() {
+                for e in op_exprs_mut(&mut b.ops[i + 1]) {
+                    substitute(e, t, &mut value);
+                }
+            } else if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &mut b.term {
+                substitute(e, t, &mut value);
+            }
+            assert!(value.is_none(), "internal: the read of a folded temporary was not found");
+            b.ops.remove(i);
+            uses.remove(&t);
+            // The statement before may now fold into the merged one.
+            i = i.saturating_sub(1);
+        }
+    }
+}
