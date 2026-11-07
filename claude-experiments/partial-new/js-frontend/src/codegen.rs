@@ -218,7 +218,7 @@ fn for_each_program_expr(prog: &Program<Op, Cond>, f: &mut dyn FnMut(&RExpr)) {
         for op in &b.ops {
             match op {
                 Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::AssignGlobal { expr, .. } => f(expr),
-                Op::Return(e) | Op::Throw(e) => f(e),
+                Op::Return(e) | Op::Throw(e) | Op::Effect(e) => f(e),
                 Op::NewObject { fields, .. } => fields.iter().for_each(|(_, e)| f(e)),
                 Op::NewArray { elems, .. } => elems.iter().for_each(|e| f(e)),
                 Op::PushOp { arr, val } => {
@@ -363,6 +363,7 @@ fn collect_decls(prog: &Program<Op, Cond>, decls: &mut BTreeSet<usize>) {
                 | Op::DeleteIndex { .. }
                 | Op::AssignGlobal { .. }
                 | Op::Return(_)
+                | Op::Effect(_)
                 | Op::Throw(_) => {}
             }
         }
@@ -566,7 +567,7 @@ fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, g
                     *counts.entry(*var).or_insert(0) += 1;
                     count_rexpr(expr, counts, globals);
                 }
-                Op::Return(e) | Op::Throw(e) => count_rexpr(e, counts, globals),
+                Op::Return(e) | Op::Throw(e) | Op::Effect(e) => count_rexpr(e, counts, globals),
                 Op::NewObject { dst, fields } => {
                     *counts.entry(*dst).or_insert(0) += 1;
                     fields.iter().for_each(|(_, e)| count_rexpr(e, counts, globals));
@@ -701,6 +702,16 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
             format!("delete {}[{}];", base_js(arr), rexpr_to_js(index))
         }
         Op::Throw(e) => format!("throw {};", rexpr_to_js(e)),
+        Op::Effect(e) => {
+            // An expression statement may not start with `{`, `function`,
+            // `class` or `let [`.
+            let js = rexpr_to_js(e);
+            if js.starts_with('{') || js.starts_with("function") || js.starts_with("class") || js.starts_with("let") {
+                format!("({js});")
+            } else {
+                format!("{js};")
+            }
+        }
         Op::AssignGlobal { name, expr } => format!("{name} = {};", js_assign(expr)),
         Op::Try { body, catch_slot, catch_body } => {
             let cs = catch_slot.map(var_js).unwrap_or_else(|| "__e".to_string());

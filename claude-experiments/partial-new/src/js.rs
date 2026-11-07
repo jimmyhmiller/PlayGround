@@ -492,6 +492,9 @@ pub enum Op {
     Throw(RExpr),
     /// `name = expr` — write to a runtime global (an undeclared assignment).
     AssignGlobal { name: String, expr: RExpr },
+    /// `expr;` — evaluated for its effects, the value unused (made by
+    /// `inline::drop_dead_defs` from a definition nothing reads).
+    Effect(RExpr),
     /// A residual `try { body } catch (vN?) { catch_body }`. Emitted when a `try`
     /// body cannot fully specialize (it contains an operation that may throw at
     /// runtime), so the catch must run at runtime. `body`/`catch_body` are nested
@@ -816,6 +819,12 @@ struct Frame {
     /// recursion is the concrete program's own and terminates exactly when it
     /// does. Not part of the frame's identity.
     branched: bool,
+    /// How many runtime `yield`s this activation (a residual generator
+    /// function's body) has emitted. A `yield` hands control to the consumer,
+    /// which decides at runtime whether to resume (`next`, `throw`, `return`),
+    /// so a loop that went around a `yield` is under runtime control (see
+    /// `whistle`). Not part of the frame's identity.
+    yields: u32,
     /// The static skeleton of the arguments this activation was entered with,
     /// for the repetition test on recursive calls (see `do_call`). A snapshot,
     /// since the heap objects behind the arguments may be gone by then. Not
@@ -2794,7 +2803,9 @@ impl Js {
         let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
         keep.insert(self.input_var());
         keep.insert(ARGUMENTS_VAR_ID);
+        crate::inline::strip_bound_methods(main);
         crate::inline::drop_number_coercions(main, &keep);
+        crate::inline::drop_dead_defs(main, &keep);
         crate::inline::inline_temps(main, &keep);
         crate::coalesce::coalesce_vars(main, &keep);
         for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
@@ -2806,7 +2817,9 @@ impl Js {
             for j in 0..rf.nparams {
                 keep.insert(residual_param_var_id(rfid, j));
             }
+            crate::inline::strip_bound_methods(&mut rf.body);
             crate::inline::drop_number_coercions(&mut rf.body, &keep);
+            crate::inline::drop_dead_defs(&mut rf.body, &keep);
             crate::inline::inline_temps(&mut rf.body, &keep);
             crate::coalesce::coalesce_vars(&mut rf.body, &keep);
         }
@@ -2885,6 +2898,7 @@ impl Js {
                 ostack: Vec::new(),
                 dyn_ctl: false,
                 branched: false,
+                yields: 0,
                 // A residual function's parameters are all dynamic.
                 entry_skel: vec![Skel::Dyn; nparams + self.ncaptured[fid]],
                 // A derived constructor has no `this` until its `super(...)`.
@@ -2946,6 +2960,7 @@ impl Js {
                 ostack: Vec::new(),
                 dyn_ctl: false,
                 branched: false,
+                yields: 0,
                 entry_skel: Vec::new(),
                 this: Abs::Dyn(RExpr::This),
                 ret: RetMode::Value,
@@ -4158,6 +4173,7 @@ impl Client for Js {
                     let e = self.operand_rexpr(s, &v, &mut escaped, out);
                     let dst = Js::opaque_call_var(pc);
                     self.emit_temp(s, dst, RExpr::Yield(Box::new(e)), pc, out);
+                    s.top_mut().yields += 1;
                     return self.push(s, Abs::Dyn(RExpr::Var(dst)));
                 }
                 let Abs::Ref(g) = s.top().generator.clone() else {
@@ -5389,7 +5405,11 @@ impl Client for Js {
         // condition — an interpreter whose `pc` stays static while the tape/acc
         // grows — residualize (stabilizing the data) while keeping the dispatch
         // static, instead of unrolling forever.
-        let fired = seen != cand && (self.dynamically_controlled(cand) || self.loop_diverges(seen, cand));
+        // (A loop that went around a runtime `yield` since `seen` continues
+        // only if the consumer resumes it: runtime control, like a dynamic
+        // condition.)
+        let yielded = seen.frames.len() == cand.frames.len() && seen.top().yields != cand.top().yields;
+        let fired = seen != cand && (yielded || self.dynamically_controlled(cand) || self.loop_diverges(seen, cand));
         if fired && std::env::var_os("WHISTLE_DEBUG").is_some() {
             eprintln!(
                 "[WHISTLE] pc={} dyn_ctl={} diverges={} instr={:?}",
@@ -7300,6 +7320,7 @@ impl Js {
                 ostack: Vec::new(),
                 dyn_ctl,
                 branched: false,
+                yields: 0,
                 entry_skel,
                 this,
                 ret: RetMode::Value,
@@ -7318,6 +7339,7 @@ impl Js {
             ostack: Vec::new(),
             dyn_ctl,
             branched: false,
+            yields: 0,
             entry_skel,
             this,
             ret,
@@ -10669,6 +10691,9 @@ impl Js {
                         store.insert(*var, v);
                     }
                     Op::Return(e) => ret = eval_rexpr(e, &store, &mut heap),
+                    Op::Effect(e) => {
+                        eval_rexpr(e, &store, &mut heap);
+                    }
                     Op::NewObject { dst, fields } => {
                         let f = fields
                             .iter()
@@ -10847,6 +10872,7 @@ impl Js {
                         writeln!(s, "    delete {}[{}]", fmt_rexpr(arr), fmt_rexpr(index)).unwrap()
                     }
                     Op::Throw(e) => writeln!(s, "    throw {}", fmt_rexpr(e)).unwrap(),
+                    Op::Effect(e) => writeln!(s, "    {}", fmt_rexpr(e)).unwrap(),
                     Op::AssignGlobal { name, expr } => {
                         writeln!(s, "    {name} := {}", fmt_rexpr(expr)).unwrap()
                     }
@@ -10941,6 +10967,7 @@ fn canonicalize_state(s: &State) -> State {
             ostack: f.ostack.iter().map(&remap).collect(),
             dyn_ctl: f.dyn_ctl,
             branched: f.branched,
+            yields: f.yields,
             entry_skel: f.entry_skel.clone(),
             this: remap(&f.this),
             ret: f.ret,

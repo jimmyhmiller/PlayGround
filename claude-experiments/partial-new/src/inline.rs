@@ -30,6 +30,7 @@ pub fn inline_temps(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
     let mut defs: HashMap<usize, usize> = HashMap::new();
     let mut uses: HashMap<usize, usize> = HashMap::new();
     count_program(prog, &mut defs, &mut uses);
+
     inline_program(prog, keep, &defs, &mut uses);
 }
 
@@ -102,7 +103,7 @@ fn op_def(op: &Op) -> Option<usize> {
 fn op_exprs(op: &Op) -> Vec<&RExpr> {
     match op {
         Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::AssignGlobal { expr, .. } => vec![expr],
-        Op::Return(e) | Op::Throw(e) => vec![e],
+        Op::Return(e) | Op::Throw(e) | Op::Effect(e) => vec![e],
         Op::NewObject { fields, .. } => fields.iter().map(|(_, e)| e).collect(),
         Op::NewArray { elems, .. } => elems.iter().collect(),
         Op::PushOp { arr, val } => vec![arr, val],
@@ -117,7 +118,7 @@ fn op_exprs(op: &Op) -> Vec<&RExpr> {
 fn op_exprs_mut(op: &mut Op) -> Vec<&mut RExpr> {
     match op {
         Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::AssignGlobal { expr, .. } => vec![expr],
-        Op::Return(e) | Op::Throw(e) => vec![e],
+        Op::Return(e) | Op::Throw(e) | Op::Effect(e) => vec![e],
         Op::NewObject { fields, .. } => fields.iter_mut().map(|(_, e)| e).collect(),
         Op::NewArray { elems, .. } => elems.iter_mut().collect(),
         Op::PushOp { arr, val } => vec![arr, val],
@@ -423,6 +424,74 @@ fn rewrite_program(prog: &mut Program<Op, Cond>, num: &HashSet<usize>) {
         }
         if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &mut b.term {
             rewrite(e, num);
+        }
+    }
+}
+
+/// Remove definitions nothing reads: one whose expression may have an effect
+/// (a call, a read that may throw) keeps the evaluation as `Op::Effect`, any
+/// other is deleted, which may leave further definitions unread; repeated to
+/// a fixpoint.
+pub fn drop_dead_defs(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
+    loop {
+        let mut defs: HashMap<usize, usize> = HashMap::new();
+        let mut uses: HashMap<usize, usize> = HashMap::new();
+        count_program(prog, &mut defs, &mut uses);
+        if !drop_dead_in(prog, keep, &uses) {
+            break;
+        }
+    }
+}
+
+fn drop_dead_in(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, uses: &HashMap<usize, usize>) -> bool {
+    let mut changed = false;
+    for b in &mut prog.blocks {
+        let ops = std::mem::take(&mut b.ops);
+        for mut op in ops {
+            if let Op::Try { body, catch_body, .. } = &mut op {
+                changed |= drop_dead_in(body, keep, uses);
+                changed |= drop_dead_in(catch_body, keep, uses);
+            }
+            let dead = op_def(&op).is_some_and(|t| !keep.contains(&t) && !uses.contains_key(&t));
+            if !dead {
+                b.ops.push(op);
+                continue;
+            }
+            changed = true;
+            let value = op_value(&op).expect("a definition has a value");
+            if crate::js::may_throw(&value) {
+                b.ops.push(Op::Effect(value));
+            }
+        }
+    }
+    changed
+}
+
+/// Replace every `BoundMethod { func, recv }` by `func`: in a finished
+/// residual it is only ever a value (a call through it was emitted as
+/// `func.call(recv, ...)` by the specializer), and as a value it is `func`, so
+/// its `recv` is not a read.
+pub fn strip_bound_methods(prog: &mut Program<Op, Cond>) {
+    fn strip(e: &mut RExpr) {
+        if let RExpr::BoundMethod { func, .. } = e {
+            *e = std::mem::replace(&mut **func, RExpr::Undef);
+            strip(e);
+            return;
+        }
+        for_each_child_mut(e, &mut strip);
+    }
+    for b in &mut prog.blocks {
+        for op in b.ops.iter_mut() {
+            if let Op::Try { body, catch_body, .. } = op {
+                strip_bound_methods(body);
+                strip_bound_methods(catch_body);
+            }
+            for e in op_exprs_mut(op) {
+                strip(e);
+            }
+        }
+        if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &mut b.term {
+            strip(e);
         }
     }
 }

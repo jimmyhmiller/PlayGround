@@ -71,7 +71,7 @@ fn op_uses_def(op: &Op) -> Option<(Vec<usize>, Option<usize>)> {
             elems.iter().for_each(|e| rexpr_vars(e, &mut uses));
             Some(*dst)
         }
-        Op::Return(e) | Op::Throw(e) | Op::AssignGlobal { expr: e, .. } => {
+        Op::Return(e) | Op::Throw(e) | Op::AssignGlobal { expr: e, .. } | Op::Effect(e) => {
             rexpr_vars(e, &mut uses);
             None
         }
@@ -200,7 +200,7 @@ fn rename_op(op: &mut Op, m: &HashMap<usize, usize>) {
             r(dst);
             elems.iter_mut().for_each(|e| rename_rexpr(e, m));
         }
-        Op::Return(e) | Op::Throw(e) | Op::AssignGlobal { expr: e, .. } => rename_rexpr(e, m),
+        Op::Return(e) | Op::Throw(e) | Op::AssignGlobal { expr: e, .. } | Op::Effect(e) => rename_rexpr(e, m),
         Op::PushOp { arr, val } => {
             rename_rexpr(arr, m);
             rename_rexpr(val, m);
