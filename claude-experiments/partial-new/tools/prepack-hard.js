@@ -141,15 +141,25 @@ function abstractSources(reduced, runtime) {
   return { srcs };
 }
 
+// Run the script and call `inspect()` twice: the second call is what the
+// residual's own `inspect` (the residual function main leaves behind) must
+// give after main has run the first.
 function runPlain(src, runtime) {
   const ctx = vm.createContext({ console: { log() {}, error() {}, warn() {} }, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask });
   ctx.global = ctx;
+  let r;
   try {
     vm.runInContext(runtime.join('\n') + '\n' + src, ctx, { timeout: 5000 });
-    return { ok: String(vm.runInContext('inspect()', ctx, { timeout: 5000 })) };
+    r = { ok: String(vm.runInContext('inspect()', ctx, { timeout: 5000 })) };
   } catch (e) {
     return { threw: String((e && e.message) || e) };
   }
+  try {
+    r.second = String(vm.runInContext('inspect()', ctx, { timeout: 5000 }));
+  } catch (e) {
+    r.second = 'throw: ' + String((e && e.message) || e);
+  }
+  return r;
 }
 
 function runResidual(residual, srcs, runtime) {
@@ -160,13 +170,20 @@ function runResidual(residual, srcs, runtime) {
   } catch (e) {
     return { loaderr: String((e && e.message) || e) };
   }
+  let r;
   try {
     const inputs = srcs.map((s) => vm.runInContext(s === undefined ? 'undefined' : s, ctx));
     ctx.__inputs = inputs;
-    return { ok: String(vm.runInContext('__main(__inputs)', ctx, { timeout: 5000 })) };
+    r = { ok: String(vm.runInContext('__main(__inputs)', ctx, { timeout: 5000 })) };
   } catch (e) {
     return { threw: String((e && e.message) || e) };
   }
+  try {
+    r.second = String(vm.runInContext('inspect()', ctx, { timeout: 5000 }));
+  } catch (e) {
+    r.second = 'throw: ' + String((e && e.message) || e);
+  }
+  return r;
 }
 
 // Size without comments and whitespace (a rough stand-in for minified size).
@@ -216,6 +233,10 @@ for (const file of files) {
   } else if (!!expected.threw !== !!got.threw || (expected.ok !== undefined && expected.ok !== got.ok)) {
     status = 'WRONG';
     detail = `expected ${show(expected).slice(0, 80)}, got ${show(got).slice(0, 80)}`;
+  } else if (expected.second !== undefined && expected.second !== got.second) {
+    // The residual's escaped `inspect` (a residual function) ran wrong.
+    status = 'WRONG';
+    detail = `second inspect(): expected ${String(expected.second).slice(0, 70)}, got ${String(got.second).slice(0, 70)}`;
   } else {
     const ratio = size(residual) / Math.max(1, size(src));
     const failedMarker =
