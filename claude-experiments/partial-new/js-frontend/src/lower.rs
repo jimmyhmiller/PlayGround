@@ -3220,6 +3220,15 @@ impl Compiler {
     }
 
     fn lower_call(&mut self, c: &ast::CallExpr, ctx: &mut FnCtx) -> R<Expr> {
+        // A direct `eval(...)` runs its code in this function's scope, which
+        // specialization renames and removes.
+        if let ast::Callee::Expr(e) = &c.callee {
+            if let ast::Expr::Ident(id) = &**e {
+                if &*id.sym == "eval" && ctx.resolve_binding("eval").is_none() && !self.name_to_fid.contains_key("eval") {
+                    return Err("direct `eval(...)` (code run in the caller's scope) is not supported; an indirect `(0, eval)(...)` is".into());
+                }
+            }
+        }
         // The callee is lowered like any expression: a known function name
         // becomes `Func`/`Var` (a modeled, inlinable call); a member access
         // (`recv.method`) becomes a `Get`, and an unknown name a `Global`, both

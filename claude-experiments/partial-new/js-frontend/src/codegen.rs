@@ -1185,6 +1185,11 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::Get(o, k) => render_get(o, js(o, 0), k),
         RExpr::Call(callee, args) => {
             let a: Vec<String> = args.iter().map(|x| js(x, P_ASSIGN)).collect();
+            // A call of the global `eval` is an indirect eval (global scope):
+            // written `eval(...)` it would be a direct one, in this scope.
+            if matches!(&**callee, RExpr::Global(g) if g == "eval") {
+                return format!("(0, eval)({})", a.join(", "));
+            }
             render_call(callee, js(callee, 0), &a)
         }
         RExpr::New(callee, args) => {
