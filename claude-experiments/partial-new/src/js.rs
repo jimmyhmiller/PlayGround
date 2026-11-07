@@ -4256,12 +4256,15 @@ fn builtin_typeof(g: &str) -> Option<&'static str> {
 /// (A runtime value of unknown type is assumed not to make arithmetic throw:
 /// see the known gap about Symbols and BigInts in variables.)
 fn bigint_mix(op: Bop, a: &RExpr, b: &RExpr) -> bool {
+    if matches!(op, Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne) {
+        return false;
+    }
+    let (ta, tb) = (rexpr_typeof(a), rexpr_typeof(b));
     match op {
-        Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne => false,
         // `+` with a string concatenates.
-        Bop::Add if rexpr_typeof(a) == Some("string") || rexpr_typeof(b) == Some("string") => false,
-        Bop::UShr => rexpr_typeof(a) == Some("bigint") || rexpr_typeof(b) == Some("bigint"),
-        _ => mixes_bigint(a, b),
+        Bop::Add if ta == Some("string") || tb == Some("string") => false,
+        Bop::UShr => ta == Some("bigint") || tb == Some("bigint"),
+        _ => types_mix_bigint(ta, tb),
     }
 }
 
@@ -4315,48 +4318,54 @@ pub fn throws_by_types(e: &RExpr) -> bool {
 
 /// One operand a BigInt, the other a value of another known type.
 fn mixes_bigint(a: &RExpr, b: &RExpr) -> bool {
-    match (rexpr_typeof(a), rexpr_typeof(b)) {
+    types_mix_bigint(rexpr_typeof(a), rexpr_typeof(b))
+}
+
+fn types_mix_bigint(ta: Option<&str>, tb: Option<&str>) -> bool {
+    match (ta, tb) {
         (Some("bigint"), Some(t)) | (Some(t), Some("bigint")) => t != "bigint",
         _ => false,
     }
 }
 
 fn rexpr_typeof(e: &RExpr) -> Option<&'static str> {
+    // (Each operand's type is computed once: these trees can be deep.)
     match e {
         RExpr::Str(_) => Some("string"),
         RExpr::BigInt(_) => Some("bigint"),
-        // Arithmetic on two BigInts is a BigInt; on two Numbers a Number.
-        RExpr::Bin(Bop::Sub | Bop::Mul | Bop::BitAnd | Bop::BitOr | Bop::BitXor | Bop::Shl | Bop::Shr | Bop::Add, a, b)
-            if matches!((rexpr_typeof(a), rexpr_typeof(b)), (Some("bigint"), Some("bigint"))) =>
-        {
-            Some("bigint")
-        }
-        RExpr::Bin(Bop::Sub | Bop::Mul | Bop::BitAnd | Bop::BitOr | Bop::BitXor | Bop::Shl | Bop::Shr | Bop::Add | Bop::UShr, a, b)
-            if matches!((rexpr_typeof(a), rexpr_typeof(b)), (Some("number"), Some("number"))) =>
-        {
-            Some("number")
-        }
-        RExpr::Opaque(op, xs) if matches!(op.as_str(), "/" | "%" | "**") && xs.len() == 2 => {
-            match (rexpr_typeof(&xs[0]), rexpr_typeof(&xs[1])) {
-                (Some("bigint"), Some("bigint")) => Some("bigint"),
-                (Some("number"), Some("number")) => Some("number"),
-                _ => None,
-            }
-        }
-        // ToNumeric, `++`/`--`, unary `-` and `~` keep a BigInt or a Number.
-        RExpr::Opaque(op, xs) if matches!(op.as_str(), "tonumeric" | "inc" | "dec" | "-" | "~") && xs.len() == 1 => {
-            match rexpr_typeof(&xs[0]) {
-                t @ Some("bigint" | "number") => t,
-                _ => None,
-            }
-        }
         RExpr::Num(_) => Some("number"),
         RExpr::Bool(_) => Some("boolean"),
         RExpr::Undef => Some("undefined"),
-        RExpr::Bin(Bop::Add, a, b) if rexpr_typeof(a) == Some("string") || rexpr_typeof(b) == Some("string") => Some("string"),
-        RExpr::Bin(Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne, _, _) => Some("boolean"),
-        RExpr::Opaque(op, _) if op == "typeof" => Some("string"),
-        RExpr::Opaque(op, xs) if op == "!" && xs.len() == 1 => Some("boolean"),
+        RExpr::Bin(op, a, b) => match op {
+            Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne => Some("boolean"),
+            _ => {
+                let (ta, tb) = (rexpr_typeof(a), rexpr_typeof(b));
+                match (op, ta, tb) {
+                    // A `+` with a string operand concatenates.
+                    (Bop::Add, Some("string"), _) | (Bop::Add, _, Some("string")) => Some("string"),
+                    // Arithmetic on two BigInts is a BigInt; on two Numbers a Number.
+                    (Bop::UShr, _, _) => (ta == Some("number") && tb == Some("number")).then_some("number"),
+                    (_, Some("bigint"), Some("bigint")) => Some("bigint"),
+                    (_, Some("number"), Some("number")) => Some("number"),
+                    _ => None,
+                }
+            }
+        },
+        RExpr::Opaque(op, xs) => match (op.as_str(), xs.as_slice()) {
+            ("typeof", _) => Some("string"),
+            ("!", [_]) => Some("boolean"),
+            ("/" | "%" | "**", [a, b]) => match (rexpr_typeof(a), rexpr_typeof(b)) {
+                (Some("bigint"), Some("bigint")) => Some("bigint"),
+                (Some("number"), Some("number")) => Some("number"),
+                _ => None,
+            },
+            // ToNumeric, `++`/`--`, unary `-` and `~` keep a BigInt or a Number.
+            ("tonumeric" | "inc" | "dec" | "-" | "~", [a]) => match rexpr_typeof(a) {
+                t @ Some("bigint" | "number") => t,
+                _ => None,
+            },
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -5352,6 +5361,13 @@ impl Client for Js {
                         if intrinsic_method_expr(kind).is_some() && (k == "call" || k == "apply") && self.pristine("Function") {
                             let b = s.alloc(HeapObj::Builtin { kind: format!("Function.prototype.{k}"), data: vec![] });
                             return self.push(s, Abs::Ref(b));
+                        }
+                        // Any other property of an intrinsic function value
+                        // (`bind`, `name`, `length`, ...): read at runtime from
+                        // the intrinsic itself (it is no modeled instance with
+                        // bound methods).
+                        if let Some(f) = intrinsic_method_expr(kind) {
+                            return self.push(s, Abs::Dyn(RExpr::Get(Box::new(f), k.clone())));
                         }
                     }
                 }
@@ -8829,7 +8845,11 @@ impl Js {
         // unbounded. A context whose inlining folded to straight-line code
         // keeps being inlined: there is nothing to share.
         let dynamic_recursion = dynamic_recursion
-            || (s.top().dyn_ctl && !context.is_empty() && self.branched_contexts.borrow().contains(&(fid, now.clone())));
+            || (s.top().dyn_ctl && !context.is_empty() && self.branched_contexts.borrow().contains(&(fid, now.clone())))
+            // Static recursion deeper than the inliner goes (it may terminate
+            // deeper, or never: either way the runtime does what the original
+            // does) continues as a runtime call.
+            || s.frames.len() >= MAX_DEPTH;
         if dynamic_recursion && std::env::var_os("RESID_DEBUG").is_some() {
             eprintln!("[RESID] {} depth={}", self.names[fid], s.frames.len());
         }
@@ -8891,10 +8911,6 @@ impl Js {
             return Step::Continue;
         }
 
-        if s.frames.len() >= MAX_DEPTH {
-            let tail: Vec<String> = s.frames.iter().rev().take(8).map(|f| self.names[f.func].clone()).collect();
-            panic!("inlining depth exceeded (non-terminating static recursion?); innermost calls: {}", tail.join(" < "));
-        }
 
         // Arguments are evaluated even when the inlined callee ignores them (an
         // unused parameter, an extra arg reachable only via `arguments`, or a body
