@@ -14,11 +14,16 @@ mod codegen;
 mod lower;
 mod scope;
 mod structured;
-pub use lower::compile;
+pub use lower::{compile, compile_with_entry};
 
 /// Parse + lower + specialize `src`, then emit the residual as JavaScript text.
 pub fn to_js(src: &str) -> Result<String, String> {
-    let funcs = compile(src)?;
+    to_js_with_entry(src, "main")
+}
+
+/// `to_js` with the entry function named `entry`.
+pub fn to_js_with_entry(src: &str, entry: &str) -> Result<String, String> {
+    let funcs = compile_with_entry(src, entry)?;
     let vm = Js::new(&funcs);
     let mut prog = vm.specialize_program();
     if std::env::var_os("SPEC_STEPS").is_some() {

@@ -10,8 +10,17 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let raw: Vec<String> = std::env::args().collect();
+    let mut raw: Vec<String> = std::env::args().collect();
     let emit_js = raw.iter().any(|a| a == "--js");
+    // `--entry NAME`: specialize the function NAME (default `main`).
+    let entry = match raw.iter().position(|a| a == "--entry") {
+        Some(i) if i + 1 < raw.len() => {
+            let name = raw.remove(i + 1);
+            raw.remove(i);
+            name
+        }
+        _ => "main".to_string(),
+    };
     let args: Vec<String> = raw.into_iter().filter(|a| a != "--js").collect();
     if args.len() < 2 {
         eprintln!("usage: {} [--js] <file.js> [input ...]", args[0]);
@@ -27,6 +36,19 @@ fn main() -> ExitCode {
         }
     };
 
+    if emit_js && entry != "main" {
+        match js_frontend::to_js_with_entry(&src, &entry) {
+            Ok(js) => {
+                println!("--- residual as JavaScript ---");
+                print!("{js}");
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let (vm, prog) = match js_frontend::specialize(&src) {
         Ok(v) => v,
         Err(e) => {

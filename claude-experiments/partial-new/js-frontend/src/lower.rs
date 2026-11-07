@@ -28,6 +28,13 @@ type R<T> = Result<T, String>;
 /// Compile JS source to a list of `FuncDef`s (fid = index). Requires a
 /// `function main(input) { ... }` entry.
 pub fn compile(src: &str) -> R<Vec<FuncDef>> {
+    compile_with_entry(src, "main")
+}
+
+/// Like `compile`, with the entry function named `entry` (its parameter is
+/// the dynamic input). The entry becomes function 0, named `main` for the
+/// engine; a script's own `main` (if any) is then an ordinary function.
+pub fn compile_with_entry(src: &str, entry: &str) -> R<Vec<FuncDef>> {
     let module = crate::parse(src)?;
     let script_strict = {
         let stmts: Vec<ast::Stmt> =
@@ -35,7 +42,7 @@ pub fn compile(src: &str) -> R<Vec<FuncDef>> {
         has_use_strict(&stmts)
     };
     let mut c = Compiler::default();
-    let (module_body, explicit_main) = c.collect_fns(&module, script_strict)?;
+    let (module_body, explicit_main) = c.collect_fns(&module, script_strict, entry)?;
     if explicit_main && !module_body.is_empty() {
         // A whole script: its top-level code runs first, then `main(input)`.
         // The script is one function (top-level declarations are its locals
@@ -52,7 +59,7 @@ pub fn compile(src: &str) -> R<Vec<FuncDef>> {
         let call = ast::Expr::Call(ast::CallExpr {
             span: Default::default(),
             ctxt: Default::default(),
-            callee: ast::Callee::Expr(Box::new(ast::Expr::Ident(ident("main")))),
+            callee: ast::Callee::Expr(Box::new(ast::Expr::Ident(ident(entry)))),
             args: vec![ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Ident(ident(SCRIPT_INPUT))) }],
             type_args: None,
         });
@@ -347,7 +354,7 @@ impl Compiler {
     /// Register top-level function declarations and gather the remaining
     /// top-level statements (the module body: `var`s, IIFEs, expression
     /// statements) into `module_body` for a synthetic `main`.
-    fn collect_fns(&mut self, module: &ast::Module, script_strict: bool) -> R<(Vec<ast::Stmt>, bool)> {
+    fn collect_fns(&mut self, module: &ast::Module, script_strict: bool, entry: &str) -> R<(Vec<ast::Stmt>, bool)> {
         let mut module_body: Vec<ast::Stmt> = Vec::new();
         let mut explicit_main = false;
         for item in &module.body {
@@ -357,7 +364,7 @@ impl Compiler {
                     if self.name_to_fid.contains_key(&name) {
                         return Err(format!("duplicate function `{name}`"));
                     }
-                    if name == "main" {
+                    if name == entry {
                         explicit_main = true;
                     }
                     let fid = self.decls.len();
@@ -375,6 +382,17 @@ impl Compiler {
                 ast::ModuleItem::ModuleDecl(_) => {
                     return Err("ES module imports/exports are not supported".into());
                 }
+            }
+        }
+        // The entry is function 0 (where the engine looks for `main`).
+        if let Some(i) = self.decls.iter().position(|d| d.name == entry) {
+            let mut d = self.decls.remove(i);
+            d.name = "main".to_string();
+            self.decls.insert(0, d);
+            self.name_to_fid.clear();
+            for (fid, d) in self.decls.iter().enumerate() {
+                let key = if fid == 0 { entry.to_string() } else { d.name.clone() };
+                self.name_to_fid.insert(key, fid);
             }
         }
         Ok((module_body, explicit_main))

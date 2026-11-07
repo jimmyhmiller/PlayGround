@@ -904,6 +904,12 @@ pub struct State {
     /// every later mention. A heap reference, or the runtime value once the
     /// object has escaped. Allocated at the start of each specialization.
     fns: im::OrdMap<usize, Abs>,
+    /// Global variables the program assigned (`x = v` to an undeclared name,
+    /// `globalThis.x = v`), with whether the value is not yet written at
+    /// runtime (dirty). Reads of these names fold. Dirty values are written
+    /// out before any runtime code runs (which could read them) and at the
+    /// end; runtime code may change globals, so the map is then forgotten.
+    globals: im::OrdMap<String, (Abs, bool)>,
 }
 
 impl PartialEq for State {
@@ -913,6 +919,7 @@ impl PartialEq for State {
             && self.pending_joins == o.pending_joins
             && self.handlers == o.handlers
             && self.fns == o.fns
+            && self.globals == o.globals
     }
 }
 impl Eq for State {}
@@ -923,6 +930,7 @@ impl std::hash::Hash for State {
         self.pending_joins.hash(h);
         self.handlers.hash(h);
         self.fns.hash(h);
+        self.globals.hash(h);
     }
 }
 
@@ -950,7 +958,7 @@ impl State {
     /// reachability follows object/array/closure/built-in children.
     fn gc(&mut self) {
         let mut live = std::collections::HashSet::new();
-        for v in self.frames.iter().flat_map(|f| f.values()).chain(self.fns.values()) {
+        for v in self.frames.iter().flat_map(|f| f.values()).chain(self.fns.values()).chain(self.globals.values().map(|(v, _)| v)) {
             if let Abs::Ref(addr) = v {
                 Js::reachable(&self.heap, *addr, &mut live);
             }
@@ -2264,6 +2272,8 @@ pub struct Js {
     /// The loop head whose condition each `JmpIfFalsy` decides (the first
     /// branch after the head).
     loop_cond_of: HashMap<usize, usize>,
+    /// Specializing a residual function's body (its globals are runtime).
+    in_residual_body: std::cell::Cell<bool>,
     /// Compiled regular expressions by (source, flags).
     regex_cache: std::cell::RefCell<HashMap<(String, String), Option<std::rc::Rc<crate::jsregex::Re>>>>,
     /// Per function, the top-level functions its code can name, directly or
@@ -2676,6 +2686,7 @@ impl Js {
                 .filter_map(|(fid, f)| f.name.strip_prefix("__pe_Array_").map(|m| (m.to_string(), fid)))
                 .collect(),
             regex_cache: std::cell::RefCell::new(HashMap::new()),
+            in_residual_body: std::cell::Cell::new(false),
             loop_cond_seen: std::cell::RefCell::new(HashMap::new()),
             loop_cond_of,
             collection_prelude: program
@@ -2837,6 +2848,7 @@ impl Js {
             pending_joins: Vec::new(),
             handlers: Vec::new(),
             fns: im::OrdMap::new(),
+            globals: im::OrdMap::new(),
         };
         let mut start = start;
         // The body runs at runtime, at any point: what the top-level
@@ -2853,7 +2865,9 @@ impl Js {
         let saved_eager = self.eager_stores.replace(false);
         let saved_halt = std::mem::take(&mut *self.halt_at.borrow_mut());
         let saved_try_stack = std::mem::take(&mut *self.residual_try_stack.borrow_mut());
+        let saved_resid = self.in_residual_body.replace(true);
         let body = crate::engine::specialize(self, start);
+        self.in_residual_body.set(saved_resid);
         self.probing.set(saved_probing);
         self.try_taint.set(saved_taint);
         self.eager_stores.set(saved_eager);
@@ -2887,6 +2901,7 @@ impl Js {
             pending_joins: Vec::new(),
             handlers: Vec::new(),
             fns: im::OrdMap::new(),
+            globals: im::OrdMap::new(),
         };
         self.alloc_fn_objects(&mut s, true);
         s
@@ -3389,6 +3404,12 @@ fn set_data_prop(o: &mut HeapObj, k: &str, v: Abs) {
     }
 }
 
+/// The global object by one of its global names (`globalThis`, `global`,
+/// `window`, `self`), assumed unshadowed and pristine.
+fn is_global_object(v: &Abs) -> bool {
+    matches!(v, Abs::Dyn(RExpr::Global(g)) if matches!(g.as_str(), "globalThis" | "global" | "window" | "self"))
+}
+
 /// The modeled iterator kinds (`HeapObj::Builtin`): `ArrayIterator` holds
 /// `[array, nextIndex]` (`-1` once exhausted), `StringIterator` holds
 /// `[string, nextUtf16Index, codePointsConsumed]`.
@@ -3761,6 +3782,7 @@ fn state_reads_var(s: &State, id: usize) -> bool {
     let reads = |v: &Abs| matches!(v, Abs::Dyn(e) if rexpr_contains(e, &|x| matches!(x, RExpr::Var(w) if *w == id)));
     s.frames.iter().any(|f| f.values().any(&reads))
         || s.fns.values().any(&reads)
+        || s.globals.values().any(|(v, _)| reads(v))
         || s.heap.values().any(|o| o.children().into_iter().any(&reads))
 }
 
@@ -4019,7 +4041,13 @@ impl Client for Js {
                 };
                 self.push(s, t)
             }
-            Instr::PushGlobal(name) => self.push(s, Abs::Dyn(RExpr::Global(name.clone()))),
+            Instr::PushGlobal(name) => {
+                let v = match s.globals.get(name) {
+                    Some((v, _)) => v.clone(),
+                    None => Abs::Dyn(RExpr::Global(name.clone())),
+                };
+                self.push(s, v)
+            }
             Instr::PushHandler { catch_pc, exc_slot, body_end, end } => {
                 let frame_depth = s.frames.len();
                 let ostack_depth = s.top().ostack.len();
@@ -4228,6 +4256,13 @@ impl Client for Js {
             }
             Instr::GetProp(k) => {
                 let o = s.top_mut().ostack.pop().unwrap();
+                // `globalThis.x` for a tracked global `x`.
+                if is_global_object(&o) {
+                    if let Some((v, _)) = s.globals.get(k) {
+                        let v = v.clone();
+                        return self.push(s, v);
+                    }
+                }
                 // `Object.prototype.m` (pristine): the modeled intrinsic.
                 if let Abs::Dyn(RExpr::Get(base, p)) = &o {
                     if p == "prototype"
@@ -4428,6 +4463,11 @@ impl Client for Js {
             Instr::SetPropOp(k) => {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let o = s.top_mut().ostack.pop().unwrap();
+                // `globalThis.x = v`: a tracked global (in the entry function).
+                if is_global_object(&o) && !self.in_residual_body.get() {
+                    s.globals.insert(k.clone(), (v, true));
+                    return self.advance(s);
+                }
                 // A RegExp's `lastIndex` is a plain writable property.
                 if let Abs::Ref(addr) = &o {
                     if k == "lastIndex" {
@@ -4585,6 +4625,13 @@ impl Client for Js {
                         out.push(Op::DeleteProp { obj: obj_r, key: k.clone() });
                     }
                 }
+                self.advance(s)
+            }
+            // Only in the entry function (a residual function's globals are
+            // the runtime's): the value is tracked, written out later.
+            Instr::SetGlobalOp(name) if !self.in_residual_body.get() => {
+                let v = s.top_mut().ostack.pop().unwrap();
+                s.globals.insert(name.clone(), (v, true));
                 self.advance(s)
             }
             Instr::SetGlobalOp(name) => {
@@ -5018,6 +5065,7 @@ impl Client for Js {
                     Ok(step) => return step,
                     Err(back) => back,
                 };
+                self.sync_globals(s, true, out);
                 self.forbid_residual_in_try(s, "a `new` expression");
                 let callee_r = match callee {
                     Abs::Dyn(r) => r,
@@ -5217,6 +5265,15 @@ impl Client for Js {
                     return Step::Continue;
                 }
                 if s.frames.is_empty() {
+                    // The program's globals are written out before it ends.
+                    let mut v = v;
+                    if !s.globals.is_empty() {
+                        s.frames.push(f.clone());
+                        s.top_mut().ostack.push(v);
+                        self.sync_globals(s, false, out);
+                        v = s.top_mut().ostack.pop().unwrap();
+                        s.frames.pop();
+                    }
                     let r = self.materialize_value(&v, &s.heap, out);
                     out.push(Op::Return(r));
                     Step::Halt
@@ -5264,6 +5321,9 @@ impl Client for Js {
         // Only local primitive slots of the top frame are generalized (loop
         // induction variables). Heap divergence is out of scope.
         let mut g = from.clone();
+        if g.globals != seen.globals {
+            self.sync_globals(&mut g, true, out);
+        }
         let fi = g.frames.len() - 1;
         let slots: Vec<usize> = (0..g.frames[fi].locals.len())
             .filter(|&slot| seen.frames[fi].locals[slot] != from.frames[fi].locals[slot])
@@ -6521,7 +6581,7 @@ impl Js {
                     // array; under dynamic control a data-driven loop or
                     // recursion could keep building fresh static arrays
                     // through it, so the call stays a runtime call.)
-                    if let (Some(&fid), false) = (self.array_prelude.get(m), s.top().dyn_ctl) {
+                    if let (Some(&fid), true) = (self.array_prelude.get(m), self.may_fold_builtins(s)) {
                         let f = s.alloc(HeapObj::closure(fid, vec![]));
                         let n = args.len();
                         s.top_mut().ostack.push(Abs::Ref(f));
@@ -6925,6 +6985,10 @@ impl Js {
                 }
                 let fids = self.runtime_reachable_fns(false);
                 self.forget_fns(s, &fids, out);
+                // (A provably total built-in neither reads nor writes globals.)
+                if !nonthrow {
+                    self.sync_globals(s, true, out);
+                }
                 // A member callee read from the receiver renders as the method
                 // call `recv.m(args)` itself; any other callee with a receiver
                 // is called through `.call(recv, args)`.
@@ -7033,6 +7097,7 @@ impl Js {
             let mut fids = self.fn_reach[fid].clone();
             fids.extend(self.runtime_reachable_fns(false));
             self.forget_fns(s, &fids, out);
+            self.sync_globals(s, true, out);
             let fref = RExpr::FnRef { rfid, caps: vec![] };
             let mut call_args = caps;
             call_args.extend(arg_rs);
@@ -7388,7 +7453,7 @@ impl Js {
     /// dynamic control, the array escapes and the call happens at runtime.
     fn may_fold_builtins(&self, s: &State) -> bool {
         let f = s.top();
-        !f.dyn_ctl && !self.is_recursive[f.func] && !s.frames[..s.frames.len() - 1].iter().any(|g| g.func == f.func)
+        !self.is_recursive[f.func] && !s.frames[..s.frames.len() - 1].iter().any(|g| g.func == f.func)
     }
 
     /// An `Array.prototype` method that runs no user code, on the modeled
@@ -8093,6 +8158,29 @@ impl Js {
         }
     }
 
+    /// Write every dirty tracked global out at runtime (in assignment order of
+    /// names), keeping them known (`forget` false: the end of the program) or
+    /// forgetting all of them (`forget` true: runtime code runs next and may
+    /// read or change any global).
+    fn sync_globals(&self, s: &mut State, forget: bool, out: &mut Vec<Op>) {
+        if s.globals.is_empty() {
+            return;
+        }
+        let names: Vec<String> = s.globals.iter().filter(|(_, (_, d))| *d).map(|(k, _)| k.clone()).collect();
+        for name in names {
+            let v = s.globals.get(&name).unwrap().0.clone();
+            let mut escaped = std::collections::HashSet::new();
+            let expr = self.operand_rexpr(s, &v, &mut escaped, out);
+            let nm = name.clone();
+            self.freeze_readers(s, 0, out, &|e| matches!(e, RExpr::Global(n) if *n == nm));
+            out.push(Op::AssignGlobal { name: name.clone(), expr: expr.clone() });
+            s.globals.insert(name, (Abs::Dyn(expr), false));
+        }
+        if forget {
+            s.globals = im::OrdMap::new();
+        }
+    }
+
     /// The top-level functions runtime code may have changed once an opaque
     /// call (or, with `accessors`, a runtime property access) returns: those
     /// reachable from any closure materialized so far.
@@ -8234,6 +8322,7 @@ impl Js {
 
     /// `super(...)` at runtime: `this = Reflect.construct(parent, args, new.target)`.
     fn runtime_super(&self, s: &mut State, parent: Abs, args_r: RExpr, pc: usize, out: &mut Vec<Op>) -> Step<Js> {
+        self.sync_globals(s, true, out);
         self.forbid_residual_in_try(s, "a runtime super call");
         self.freeze_before_opaque_call(s, pc, out);
         let fids = self.runtime_reachable_fns(false);
@@ -8402,6 +8491,7 @@ impl Js {
     /// Emit a call of a runtime callee in program order (freezing what it may
     /// change first); its value is a fresh temp.
     fn runtime_call(&self, s: &mut State, callee: RExpr, args: Vec<RExpr>, pc: usize, out: &mut Vec<Op>) -> Abs {
+        self.sync_globals(s, true, out);
         self.forbid_residual_in_try(s, "an unmodeled call");
         self.freeze_before_opaque_call(s, pc, out);
         let fids = self.runtime_reachable_fns(false);
@@ -8488,6 +8578,12 @@ impl Js {
                 Step::Continue
             }
             None => {
+                let mut v = v;
+                if !s.globals.is_empty() {
+                    s.top_mut().ostack.push(v);
+                    self.sync_globals(s, false, out);
+                    v = s.top_mut().ostack.pop().unwrap();
+                }
                 let heap = s.heap.clone();
                 let r = self.materialize_value(&v, &heap, out);
                 out.push(Op::Throw(r));
@@ -9042,6 +9138,15 @@ impl Js {
                 (*fid, v)
             })
             .collect();
+        s.globals = s
+            .globals
+            .iter()
+            .map(|(k, (v, d))| {
+                let mut v = v.clone();
+                invalidate_abs(&mut v, &reach);
+                (k.clone(), (v, *d))
+            })
+            .collect();
         // (The escaped objects' abstract copies stay until the next GC: a
         // reference still held by the current step may look them up.)
         s.heap = s
@@ -9183,12 +9288,13 @@ impl Js {
         }
         let reads = |e: &RExpr| rexpr_contains(e, &|x| matches!(x, RExpr::Var(v) if ids.contains(v)));
         // Phase 1: find every live reader (location + its expression).
-        #[derive(Clone, Copy)]
+        #[derive(Clone)]
         enum Loc {
             Local(usize, usize),
             Stack(usize, usize),
             Heap(usize, usize),
             This(usize),
+            Global(String),
         }
         let mut found: Vec<(Loc, RExpr)> = Vec::new();
         for (fi, f) in s.frames.iter().enumerate() {
@@ -9217,11 +9323,18 @@ impl Js {
                 }
             }
         }
+        for (name, (v, _)) in s.globals.iter() {
+            if let Abs::Dyn(e) = v {
+                if reads(e) {
+                    found.push((Loc::Global(name.clone()), e.clone()));
+                }
+            }
+        }
         // Only live objects: an unreachable one (an escaped object's stale
         // copy) is never read again, and freezing a read inside it would
         // emit a read of a variable that may not be assigned yet.
         let mut live = std::collections::HashSet::new();
-        for v in s.frames.iter().flat_map(|f| f.values()).chain(s.fns.values()) {
+        for v in s.frames.iter().flat_map(|f| f.values()).chain(s.fns.values()).chain(s.globals.values().map(|(v, _)| v)) {
             if let Abs::Ref(a) = v {
                 Js::reachable(&s.heap, *a, &mut live);
             }
@@ -9253,6 +9366,7 @@ impl Js {
                 Loc::Stack(a, b) => (pc, 1u8, a, b),
                 Loc::Heap(a, b) => (pc, 2u8, a, b),
                 Loc::This(a) => (pc, 4u8, a, 0),
+                Loc::Global(ref n) => (pc, 5u8, n.len(), n.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))),
             };
             let interned = {
                 let mut m = self.clobber_ids.borrow_mut();
@@ -9273,6 +9387,10 @@ impl Js {
                 Loc::Local(fi, slot) => s.frames[fi].locals[slot] = fresh,
                 Loc::Stack(fi, k) => s.frames[fi].ostack[k] = fresh,
                 Loc::This(fi) => s.frames[fi].this = fresh,
+                Loc::Global(name) => {
+                    let d = s.globals.get(&name).map_or(false, |(_, d)| *d);
+                    s.globals.insert(name, (fresh, d));
+                }
                 Loc::Heap(addr, i) => {
                     if let Some(o) = s.heap.get_mut(&addr) {
                         *o.children_mut()[i] = fresh;
@@ -9496,6 +9614,8 @@ impl Js {
         ns.top_mut().pc = target;
         self.clear_dead(&mut ns);
         if self.loop_head[target] && self.dynamically_controlled(&ns) {
+            // Tracked globals become runtime ones across a residual loop.
+            self.sync_globals(&mut ns, true, out);
             // Materialize loop-modified primitive slots AND any heap-reference
             // slot (an array/object live across a dynamic loop must become a
             // residual value, else the abstract heap grows without bound).
@@ -9883,6 +10003,7 @@ impl Js {
             pending_joins: Vec::new(),
             handlers: Vec::new(),
             fns: s.fns.clone(),
+            globals: s.globals.clone(),
         }
     }
 
@@ -10622,7 +10743,7 @@ fn canonicalize_state(s: &State) -> State {
             o.push(a);
         }
     };
-    for v in s.fns.values().chain(s.frames.iter().flat_map(|f| f.values())) {
+    for v in s.fns.values().chain(s.globals.values().map(|(v, _)| v)).chain(s.frames.iter().flat_map(|f| f.values())) {
         if let Abs::Ref(a) = v {
             visit(*a, &mut mapping, &mut order);
         }
@@ -10674,6 +10795,7 @@ fn canonicalize_state(s: &State) -> State {
         pending_joins: s.pending_joins.clone(),
         handlers: s.handlers.clone(),
         fns: s.fns.iter().map(|(f, v)| (*f, remap(v))).collect(),
+        globals: s.globals.iter().map(|(k, (v, d))| (k.clone(), (remap(v), *d))).collect(),
     }
 }
 
