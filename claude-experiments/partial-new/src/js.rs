@@ -262,6 +262,13 @@ pub enum Stmt {
     /// flow: a `throw` reached during specialization becomes a jump to the
     /// catch. `finally` is not yet modeled.
     Try { body: Vec<Stmt>, catch_slot: Option<usize>, catch_body: Vec<Stmt> },
+    /// `try { body } finally { finally_body }` kept as a native JS `finally`:
+    /// only in a generator, around a `yield` (a consumer's `return()` at that
+    /// `yield` runs the `finally`, which the completion-record lowering used
+    /// for every other `finally` cannot see). Generators with a `try` always
+    /// run as residual functions, where this becomes a residual `try` with a
+    /// `finally`.
+    TryFinally { body: Vec<Stmt>, finally_body: Vec<Stmt> },
     ExprStmt(Expr),
 }
 
@@ -408,6 +415,9 @@ enum Instr {
     /// the pc just past the catch (the join after the whole try). The latter two
     /// bound the body/catch sub-programs when a try must residualize.
     PushHandler { catch_pc: usize, exc_slot: Option<usize>, body_end: usize, end: usize },
+    /// A native `try { body } finally { .. }` region (see `Stmt::TryFinally`):
+    /// the body runs to `body_end`, the finally from there to `end`.
+    TryFinally { body_end: usize, end: usize },
     PopHandler,                // end a try region (normal completion)
     Throw,                     // pop a value and unwind to the nearest handler
     PushGlobal(String),        // push an opaque runtime global by name
@@ -517,6 +527,9 @@ pub enum Op {
         body: Program<Op, Cond>,
         catch_slot: Option<usize>,
         catch_body: Program<Op, Cond>,
+        /// A native `finally` (a generator's region holding a `yield`, whose
+        /// `return()` only a real `finally` sees; see `Stmt::TryFinally`).
+        finally_body: Option<Program<Op, Cond>>,
     },
 }
 
@@ -1256,7 +1269,7 @@ fn analyze_loop_mutations(
             }
             Instr::NewRegExp { .. } => stack.push(None),
             Instr::JmpIfFalsy(_) => popn!(1),
-            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::PopHandler => {}
+            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler => {}
         }
     }
     (bases, true)
@@ -1454,7 +1467,7 @@ fn analyze_dispatch_drivers(
             Instr::DeletePropOp(_) => {
                 let _ = pop!();
             }
-            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::PopHandler => {}
+            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler => {}
         }
     }
     drivers
@@ -1719,6 +1732,15 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
                 compile_expr(e, code, aux);
                 code.push(Instr::Throw);
             }
+            Stmt::TryFinally { body, finally_body } => {
+                let at = code.len();
+                code.push(Instr::TryFinally { body_end: 0, end: 0 });
+                compile_stmts(body, code, aux);
+                let body_end = code.len();
+                compile_stmts(finally_body, code, aux);
+                let end = code.len();
+                code[at] = Instr::TryFinally { body_end, end };
+            }
             Stmt::Try { body, catch_slot, catch_body } => {
                 let ph = code.len();
                 code.push(Instr::PushHandler {
@@ -1869,6 +1891,10 @@ fn collect_heap_mods(stmts: &[Stmt], out: &mut Vec<usize>) {
             Stmt::Try { body, catch_body, .. } => {
                 collect_heap_mods(body, out);
                 collect_heap_mods(catch_body, out);
+            }
+            Stmt::TryFinally { body, finally_body } => {
+                collect_heap_mods(body, out);
+                collect_heap_mods(finally_body, out);
             }
             _ => {}
         }
@@ -2743,7 +2769,7 @@ impl Js {
             .map(|fid| {
                 let lo = entries[fid];
                 let hi = entries.get(fid + 1).copied().unwrap_or(code.len());
-                code[lo..hi].iter().any(|i| matches!(i, Instr::PushHandler { .. }))
+                code[lo..hi].iter().any(|i| matches!(i, Instr::PushHandler { .. } | Instr::TryFinally { .. }))
             })
             .collect();
 
@@ -4600,6 +4626,15 @@ impl Client for Js {
                     None => Abs::Dyn(RExpr::Global(name.clone())),
                 };
                 self.push(s, v)
+            }
+            // A native `finally` region: only in a residual generator body
+            // (generators with a `try` are never inlined), where it is a
+            // residual `try { } finally { }`.
+            Instr::TryFinally { body_end, end } => {
+                if !(s.frames.len() == 1 && self.in_residual_body.get()) {
+                    panic!("internal: a native `finally` region outside a residual generator body");
+                }
+                self.residualize_try_finally(s, *body_end, *end, out)
             }
             Instr::PushHandler { catch_pc, exc_slot, body_end, end } => {
                 let frame_depth = s.frames.len();
@@ -11374,7 +11409,34 @@ impl Js {
         self.halt_at.borrow_mut().pop();
         self.eager_stores.set(prev_eager);
         self.residual_try_stack.borrow_mut().pop();
-        out.push(Op::Try { body, catch_slot: exc_slot.map(|_| ev), catch_body });
+        out.push(Op::Try { body, catch_slot: exc_slot.map(|_| ev), catch_body, finally_body: None });
+        s.top_mut().pc = end;
+        Step::Continue
+    }
+
+    /// A residual `try { body } finally { .. }` for a native `finally` region
+    /// whose body starts after the current `TryFinally` instruction: like
+    /// `residualize_try`, the frame goes to its stable variables, then the body
+    /// (to `body_end`) and the finally (to `end`) are nested programs.
+    fn residualize_try_finally(&self, s: &mut State, body_end: usize, end: usize, out: &mut Vec<Op>) -> Step<Js> {
+        self.materialize_all(s, out);
+        let prev_eager = self.eager_stores.replace(true);
+        let body_pc = s.top().pc + 1;
+        let body_state = self.sole_frame_state(s, body_pc);
+        self.halt_at.borrow_mut().push(body_end);
+        let body = crate::engine::specialize(self, body_state);
+        self.halt_at.borrow_mut().pop();
+        let fin_state = self.sole_frame_state(s, body_end);
+        self.halt_at.borrow_mut().push(end);
+        let finally_body = crate::engine::specialize(self, fin_state);
+        self.halt_at.borrow_mut().pop();
+        self.eager_stores.set(prev_eager);
+        out.push(Op::Try {
+            body,
+            catch_slot: None,
+            catch_body: Program { blocks: vec![crate::residual::Block { ops: vec![], term: Terminator::Halt }], entry: BlockId(0) },
+            finally_body: Some(finally_body),
+        });
         s.top_mut().pc = end;
         Step::Continue
     }
@@ -11715,7 +11777,7 @@ impl Js {
                     "the Rust reference interpreter cannot resolve the runtime global \
                      `{name}`; validate pass-through programs with the Node oracle"
                 ),
-                Instr::PushHandler { .. } | Instr::PopHandler | Instr::Throw => panic!(
+                Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::Throw => panic!(
                     "the Rust reference interpreter does not model exceptions; validate \
                      try/catch programs with the Node oracle"
                 ),
@@ -11985,9 +12047,10 @@ impl Js {
                     Op::AssignGlobal { name, expr } => {
                         writeln!(s, "    {name} := {}", fmt_rexpr(expr)).unwrap()
                     }
-                    Op::Try { body, catch_slot, catch_body } => {
+                    Op::Try { body, catch_slot, catch_body, finally_body } => {
                         let cs = catch_slot.map(|v| format!("v{v}")).unwrap_or_default();
-                        writeln!(s, "    try {{ {} blocks }} catch ({cs}) {{ {} blocks }}",
+                        let fin = finally_body.as_ref().map_or(String::new(), |f| format!(" finally {{ {} blocks }}", f.blocks.len()));
+                        writeln!(s, "    try {{ {} blocks }} catch ({cs}) {{ {} blocks }}{fin}",
                             body.blocks.len(), catch_body.blocks.len()).unwrap()
                     }
                 }

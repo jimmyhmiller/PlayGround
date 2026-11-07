@@ -321,9 +321,12 @@ fn for_each_program_expr(prog: &Program<Op, Cond>, f: &mut dyn FnMut(&RExpr)) {
                     f(arr);
                     f(index);
                 }
-                Op::Try { body, catch_body, .. } => {
+                Op::Try { body, catch_body, finally_body, .. } => {
                     for_each_program_expr(body, f);
                     for_each_program_expr(catch_body, f);
+                    if let Some(fb) = finally_body {
+                        for_each_program_expr(fb, f);
+                    }
                 }
             }
         }
@@ -445,9 +448,12 @@ fn collect_decls(prog: &Program<Op, Cond>, decls: &mut BTreeSet<usize>) {
                 Op::NewObject { dst, .. } | Op::NewArray { dst, .. } | Op::Eval { dst, .. } => {
                     decls.insert(*dst);
                 }
-                Op::Try { body, catch_slot, catch_body } => {
+                Op::Try { body, catch_slot, catch_body, finally_body } => {
                     collect_decls(body, decls);
                     collect_decls(catch_body, decls);
+                    if let Some(fb) = finally_body {
+                        collect_decls(fb, decls);
+                    }
                     if let Some(cs) = catch_slot {
                         decls.remove(cs); // bound by `catch (vN)`, not `let`
                     }
@@ -707,9 +713,12 @@ fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, g
                     globals.insert(name.clone());
                     count_rexpr(expr, counts, globals);
                 }
-                Op::Try { body, catch_slot, catch_body } => {
+                Op::Try { body, catch_slot, catch_body, finally_body } => {
                     count_program(body, counts, globals);
                     count_program(catch_body, counts, globals);
+                    if let Some(fb) = finally_body {
+                        count_program(fb, counts, globals);
+                    }
                     if let Some(c) = catch_slot {
                         *counts.entry(*c).or_insert(0) += 1;
                     }
@@ -828,14 +837,19 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
             format!("globalThis{} = {};", member_suffix(name), js_assign(expr))
         }
         Op::AssignGlobal { name, expr } => format!("{name} = {};", js_assign(expr)),
-        Op::Try { body, catch_slot, catch_body } => {
-            let cs = catch_slot.map(var_js).unwrap_or_else(|| "__e".to_string());
+        Op::Try { body, catch_slot, catch_body, finally_body } => {
             let inner = format!("{ind}  ");
-            format!(
-                "try {{\n{}{ind}}} catch ({cs}) {{\n{}{ind}}}",
-                render_blocks(body, &inner, true),
-                render_blocks(catch_body, &inner, true),
-            )
+            let mut text = format!("try {{\n{}{ind}}}", render_blocks(body, &inner, true));
+            // (A native `finally` region may have no catch.)
+            let no_catch = finally_body.is_some() && catch_slot.is_none() && catch_body.blocks.iter().all(|b| b.ops.is_empty());
+            if !no_catch {
+                let cs = catch_slot.map(var_js).unwrap_or_else(|| "__e".to_string());
+                text.push_str(&format!(" catch ({cs}) {{\n{}{ind}}}", render_blocks(catch_body, &inner, true)));
+            }
+            if let Some(fb) = finally_body {
+                text.push_str(&format!(" finally {{\n{}{ind}}}", render_blocks(fb, &inner, true)));
+            }
+            text
         }
     }
 }

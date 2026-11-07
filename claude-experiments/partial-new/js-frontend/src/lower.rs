@@ -227,6 +227,12 @@ struct FnCtx {
     hoisted_fns: HashSet<String>,
     /// Lowering an async function's body (`await` is allowed).
     is_async: bool,
+    /// A generator with a `try`/`finally` around a `yield`: its `finally`
+    /// blocks stay native (see `Stmt::TryFinally`).
+    native_finally: bool,
+    /// The native `finally` regions being lowered: the break stack depth and
+    /// loop depth at each one's entry (a `break`/`continue` may not leave one).
+    native_regions: Vec<(usize, usize)>,
     /// Block-level `function` declarations already created at the entry of
     /// their block (by source span), so `lower_stmt` does not reject them.
     block_fns: HashSet<(u32, u32)>,
@@ -336,6 +342,8 @@ impl FnCtx {
             boxed_params: HashSet::new(),
             hoisted_fns: HashSet::new(),
             is_async: false,
+            native_finally: false,
+            native_regions: Vec::new(),
             block_fns: HashSet::new(),
             annex_b: HashSet::new(),
             arguments_slot: None,
@@ -1198,6 +1206,25 @@ impl Compiler {
         }
     }
 
+    /// Does this `break`/`continue` jump out of the innermost native `finally`
+    /// region?
+    fn leaves_native_region(&self, st: &ast::Stmt, ctx: &FnCtx) -> R<bool> {
+        let Some(&(depth, loops)) = ctx.native_regions.last() else { return Ok(false) };
+        let label_target = |l: &ast::Ident| -> R<usize> {
+            let name = l.sym.to_string();
+            let &(_, t, _) = ctx.labels.iter().rev().find(|(n, _, _)| *n == name).ok_or(format!("undefined label `{name}`"))?;
+            Ok(t)
+        };
+        Ok(match st {
+            ast::Stmt::Break(ast::BreakStmt { label: Some(l), .. }) | ast::Stmt::Continue(ast::ContinueStmt { label: Some(l), .. }) => {
+                label_target(l)? < depth
+            }
+            ast::Stmt::Break(_) => ctx.break_depth <= depth,
+            ast::Stmt::Continue(_) => ctx.loop_depth <= loops,
+            _ => false,
+        })
+    }
+
     /// Does this `break`/`continue` jump out of the innermost `finally` region?
     fn leaves_finally_region(&self, st: &ast::Stmt, ctx: &FnCtx) -> R<bool> {
         let Some(region) = ctx.finally_stack.last() else { return Ok(false) };
@@ -1557,6 +1584,7 @@ impl Compiler {
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.strict = self.strict_now;
         ctx.is_async = function.is_async;
+        ctx.native_finally = function.is_generator && yield_in_try_finally(&block.stmts);
         let params: Vec<&ast::Pat> = function.params.iter().map(|p| &p.pat).collect();
         let nparams = params.len();
         let body = self.lower_function_body(&mut ctx, &params, &block.stmts, false)?;
@@ -1622,6 +1650,12 @@ impl Compiler {
         };
         ctx.strict = opts.strict || enclosing.strict || own_directive;
         ctx.is_async = opts.is_async;
+        ctx.native_finally = kind == FnKind::Generator
+            && match &body {
+                ArrowBody::Block(st) => yield_in_try_finally(st),
+                ArrowBody::BlockOwned(st) => yield_in_try_finally(st),
+                _ => false,
+            };
         for (name, boxed) in &captures {
             ctx.declare_boxed(name, *boxed); // captured slots first; cell from enclosing
         }
@@ -1802,6 +1836,11 @@ impl Compiler {
             ast::Stmt::For(f) => self.lower_for(f, ctx, out)?,
             ast::Stmt::Switch(sw) => self.lower_switch(sw, ctx, out)?,
             // A jump out of a `try ... finally` region runs the `finally` first.
+            ast::Stmt::Break(_) | ast::Stmt::Continue(_) if self.leaves_native_region(s, ctx)? => {
+                return Err(
+                    "`break`/`continue` out of a `try`/`finally` around a `yield` in a generator is not supported yet".into(),
+                );
+            }
             ast::Stmt::Break(_) | ast::Stmt::Continue(_) if self.leaves_finally_region(s, ctx)? => {
                 let region = ctx.finally_stack.last_mut().unwrap();
                 region.deferred.push(s.clone());
@@ -2064,6 +2103,38 @@ impl Compiler {
     }
 
     fn lower_try(&mut self, t: &ast::TryStmt, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
+        // A generator's native `finally` (see `FnCtx::native_finally`).
+        if let (Some(fin), true) = (&t.finalizer, ctx.native_finally) {
+            ctx.native_regions.push((ctx.break_depth, ctx.loop_depth));
+            let mut body = Vec::new();
+            let r = match &t.handler {
+                Some(_) => {
+                    let without_finally = ast::TryStmt { span: t.span, block: t.block.clone(), handler: t.handler.clone(), finalizer: None };
+                    self.lower_try(&without_finally, ctx, &mut body)
+                }
+                None => {
+                    ctx.push();
+                    let r = self
+                        .block_prologue(&t.block.stmts, ctx, &mut body)
+                        .and_then(|_| t.block.stmts.iter().try_for_each(|st| self.lower_stmt(st, ctx, &mut body)));
+                    ctx.pop();
+                    r
+                }
+            };
+            let mut finally_body = Vec::new();
+            let r = r.and_then(|_| {
+                ctx.push();
+                let r = self
+                    .block_prologue(&fin.stmts, ctx, &mut finally_body)
+                    .and_then(|_| fin.stmts.iter().try_for_each(|st| self.lower_stmt(st, ctx, &mut finally_body)));
+                ctx.pop();
+                r
+            });
+            ctx.native_regions.pop();
+            r?;
+            out.push(Stmt::TryFinally { body, finally_body });
+            return Ok(());
+        }
         if let Some(fin) = &t.finalizer {
             // try { [try { B } catch (e) { C }] } catch (x) { kind = 2; val = x }
             // F; then resume the recorded completion.
@@ -3426,6 +3497,41 @@ fn annex_b_names(s: &ast::Stmt, lexical: &mut Vec<String>, in_block: bool, out: 
         }
         _ => {}
     }
+}
+
+/// Does a `try` with a `finally` in `stmts` hold a `yield` in its block or
+/// handler (not inside a nested function)?
+fn yield_in_try_finally(stmts: &[ast::Stmt]) -> bool {
+    use swc_ecma_visit::{Visit, VisitWith};
+    struct Yields(bool);
+    impl Visit for Yields {
+        fn visit_yield_expr(&mut self, _: &ast::YieldExpr) {
+            self.0 = true;
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_try_stmt(&mut self, t: &ast::TryStmt) {
+            if t.finalizer.is_some() {
+                let mut y = Yields(false);
+                t.block.visit_with(&mut y);
+                if let Some(h) = &t.handler {
+                    h.visit_with(&mut y);
+                }
+                self.0 |= y.0;
+            }
+            t.visit_children_with(self);
+        }
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+    }
+    let mut f = Finder(false);
+    stmts.iter().for_each(|s| s.visit_with(&mut f));
+    f.0
 }
 
 /// A function's `length`: the parameters before the first one with a default

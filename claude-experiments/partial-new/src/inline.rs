@@ -40,12 +40,15 @@ fn count_program(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, usize>, use
             if let Some(d) = op_def(op) {
                 *defs.entry(d).or_insert(0) += 1;
             }
-            if let Op::Try { body, catch_slot, catch_body } = op {
+            if let Op::Try { body, catch_slot, catch_body, finally_body } = op {
                 if let Some(c) = catch_slot {
                     *defs.entry(*c).or_insert(0) += 1;
                 }
                 count_program(body, defs, uses);
                 count_program(catch_body, defs, uses);
+                if let Some(f) = finally_body {
+                    count_program(f, defs, uses);
+                }
             }
             for e in op_exprs(op) {
                 count_uses(e, uses);
@@ -263,9 +266,12 @@ fn inline_program(
 ) {
     for b in &mut prog.blocks {
         for op in b.ops.iter_mut() {
-            if let Op::Try { body, catch_body, .. } = op {
+            if let Op::Try { body, catch_body, finally_body, .. } = op {
                 inline_program(body, keep, defs, uses);
                 inline_program(catch_body, keep, defs, uses);
+                if let Some(f) = finally_body {
+                    inline_program(f, keep, defs, uses);
+                }
             }
         }
         let mut i = 0;
@@ -351,12 +357,15 @@ fn collect_defs(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, Vec<Option<R
             match op {
                 Op::Assign { var, expr } | Op::Eval { dst: var, expr } => defs.entry(*var).or_default().push(Some(expr.clone())),
                 Op::NewObject { dst, .. } | Op::NewArray { dst, .. } => defs.entry(*dst).or_default().push(None),
-                Op::Try { body, catch_slot, catch_body } => {
+                Op::Try { body, catch_slot, catch_body, finally_body } => {
                     if let Some(c) = catch_slot {
                         defs.entry(*c).or_default().push(None);
                     }
                     collect_defs(body, defs);
                     collect_defs(catch_body, defs);
+                    if let Some(f) = finally_body {
+                        collect_defs(f, defs);
+                    }
                 }
                 _ => {}
             }
@@ -421,9 +430,12 @@ fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
 fn rewrite_program(prog: &mut Program<Op, Cond>, num: &HashSet<usize>) {
     for b in &mut prog.blocks {
         for op in b.ops.iter_mut() {
-            if let Op::Try { body, catch_body, .. } = op {
+            if let Op::Try { body, catch_body, finally_body, .. } = op {
                 rewrite_program(body, num);
                 rewrite_program(catch_body, num);
+                if let Some(f) = finally_body {
+                    rewrite_program(f, num);
+                }
             }
             for e in op_exprs_mut(op) {
                 rewrite(e, num);
@@ -493,9 +505,12 @@ fn drop_dead_in(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, uses: &Hash
     for b in &mut prog.blocks {
         let ops = std::mem::take(&mut b.ops);
         for mut op in ops {
-            if let Op::Try { body, catch_body, .. } = &mut op {
+            if let Op::Try { body, catch_body, finally_body, .. } = &mut op {
                 changed |= drop_dead_in(body, keep, uses, effect);
                 changed |= drop_dead_in(catch_body, keep, uses, effect);
+                if let Some(f) = finally_body {
+                    changed |= drop_dead_in(f, keep, uses, effect);
+                }
             }
             let dead = op_def(&op).is_some_and(|t| !keep.contains(&t) && !uses.contains_key(&t));
             if !dead {
@@ -527,9 +542,12 @@ pub fn strip_bound_methods(prog: &mut Program<Op, Cond>) {
     }
     for b in &mut prog.blocks {
         for op in b.ops.iter_mut() {
-            if let Op::Try { body, catch_body, .. } = op {
+            if let Op::Try { body, catch_body, finally_body, .. } = op {
                 strip_bound_methods(body);
                 strip_bound_methods(catch_body);
+                if let Some(f) = finally_body {
+                    strip_bound_methods(f);
+                }
             }
             for e in op_exprs_mut(op) {
                 strip(e);

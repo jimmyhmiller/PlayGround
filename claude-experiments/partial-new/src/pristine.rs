@@ -97,12 +97,15 @@ fn collect_defs(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, Vec<Def>>) {
             match op {
                 Op::Assign { var, expr } | Op::Eval { dst: var, expr } => defs.entry(*var).or_default().push(Def::Expr(expr.clone())),
                 Op::NewArray { dst, .. } | Op::NewObject { dst, .. } => defs.entry(*dst).or_default().push(Def::Fresh),
-                Op::Try { body, catch_slot, catch_body } => {
+                Op::Try { body, catch_slot, catch_body, finally_body } => {
                     if let Some(c) = catch_slot {
                         defs.entry(*c).or_default().push(Def::Other);
                     }
                     collect_defs(body, defs);
                     collect_defs(catch_body, defs);
+                    if let Some(f) = finally_body {
+                        collect_defs(f, defs);
+                    }
                 }
                 _ => {}
             }
@@ -233,9 +236,12 @@ fn scan_program(prog: &Program<Op, Cond>, cx: &Ctx, w: &mut Writes) {
                 }
                 Op::NewArray { elems, .. } => elems.iter().for_each(|e| scan_expr(e, defs, w)),
                 Op::NewObject { fields, .. } => fields.iter().for_each(|(_, e)| scan_expr(e, defs, w)),
-                Op::Try { body, catch_body, .. } => {
+                Op::Try { body, catch_body, finally_body, .. } => {
                     scan_program(body, cx, w);
                     scan_program(catch_body, cx, w);
+                    if let Some(f) = finally_body {
+                        scan_program(f, cx, w);
+                    }
                 }
             }
         }
