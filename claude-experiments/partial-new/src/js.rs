@@ -2879,11 +2879,22 @@ impl Js {
             }
         }
 
+        // A loop's exit test: the first conditional jump after its head that
+        // leaves the loop (its target follows the back edge `Jmp(head)`), not
+        // a short-circuit inside a compound condition (`first || test`, how a
+        // `do..while` lowers).
         let loop_cond_of: HashMap<usize, usize> = {
             let mut m = HashMap::new();
             for pc in 0..code.len() {
                 if loop_head[pc] {
-                    if let Some(j) = (pc..(pc + 64).min(code.len())).find(|&j| matches!(code[j], Instr::JmpIfFalsy(_))) {
+                    let exits = |j: usize| match code[j] {
+                        Instr::JmpIfFalsy(t) => t > 0 && t <= code.len() && matches!(code[t - 1], Instr::Jmp(h) if h == pc),
+                        _ => false,
+                    };
+                    let found = (pc..(pc + 64).min(code.len()))
+                        .find(|&j| exits(j))
+                        .or_else(|| (pc..(pc + 64).min(code.len())).find(|&j| matches!(code[j], Instr::JmpIfFalsy(_))));
+                    if let Some(j) = found {
                         m.insert(j, pc);
                     }
                 }
