@@ -78,8 +78,10 @@ pub fn compile_full(src: &str, entry: &str) -> R<(Vec<FuncDef>, Vec<Option<FnSou
     };
     let mut c = Compiler::default();
     let (module_body, explicit_main) = c.collect_fns(&module, script_strict, entry)?;
-    if explicit_main && !module_body.is_empty() {
+    if explicit_main && (!module_body.is_empty() || entry != "main") {
         // A whole script: its top-level code runs first, then `main(input)`.
+        // (Also a script of nothing but a named entry: its residual entry
+        // keeps that name.)
         // The script is one function (top-level declarations are its locals
         // and nested functions), ending in `return main(input)`.
         let mut c = Compiler::default();

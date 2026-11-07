@@ -66,9 +66,15 @@ function walk(d) {
 }
 
 function markers(src) {
-  const m = { contain: [], notContain: [], runtime: [], ratio: 2 };
+  const m = { contain: [], notContain: [], runtime: [], ratio: 2, copies: [] };
   for (const line of src.split('\n')) {
     let r;
+    // (`// Copies of <regex>:<n>`: the residual matches the pattern exactly n
+    // times, as Prepack's own test runner checks.)
+    if ((r = line.match(/^\s*\/\/ Copies of (.*):(\d+)\s*$/))) {
+      m.copies.push({ re: new RegExp(r[1].replace(/[[\]]/g, '\\$&'), 'gi'), count: Number(r[2]), text: r[1] });
+      continue;
+    }
     if ((r = line.match(/^\s*\/\/\s*does contain:(.*)$/))) m.contain.push(r[1].trim());
     else if ((r = line.match(/^\s*\/\/\s*does not contain:(.*)$/))) m.notContain.push(r[1].trim());
     else if ((r = line.match(/^\s*\/\/\s*add at runtime:(.*)$/))) m.runtime.push(r[1]);
@@ -140,25 +146,6 @@ function reduceAbstracts(src) {
     re.lastIndex = k;
   }
   return out + src.slice(i);
-}
-
-// The distinct source strings of the `__abstract` calls in first-evaluation
-// order, by running the reduced script once with a recording `__abstract`.
-// (An abstract value is one value per source: a call inside a function that
-// runs again gets the same one.)
-function abstractSources(reduced, runtime) {
-  const srcs = [];
-  const ctx = vm.createContext({ console: { log() {}, error() {}, warn() {} }, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask });
-  ctx.global = ctx;
-  ctx.__pe_abstract = abstractValues(ctx, (s) => {
-    if (!srcs.includes(s)) srcs.push(s);
-  });
-  try {
-    vm.runInContext(runtime.join('\n') + '\n' + reduced + '\n;inspect();', ctx, { timeout: 5000 });
-  } catch (e) {
-    return { error: String((e && e.message) || e) };
-  }
-  return { srcs };
 }
 
 // `__pe_abstract(type, src)` in `ctx`: an abstract value is its source
@@ -240,10 +227,55 @@ async function callInspect(ctx, st) {
   return settle(result, st);
 }
 
-async function runPlain(src, runtime) {
+// Prepack's intrinsics with their runtime meaning: an abstract value is its
+// source's value, `__evaluatePureFunction(f)` and `__residual(type, f,
+// ...args)` call `f`, the rest (annotations for Prepack) do nothing.
+const INTRINSICS = {
+  __abstract: (ctx) => abstractValues(ctx),
+  __abstractOrNull: (ctx) => abstractValues(ctx),
+  __abstractOrUndefined: (ctx) => abstractValues(ctx),
+  __abstractOrNullOrUndefined: (ctx) => abstractValues(ctx),
+  __evaluatePureFunction: () => (f) => f(),
+  __residual: () => (type, f, ...args) => f(...args),
+  __optimize: () => () => {},
+  __optimizeReactComponentTree: () => () => {},
+  __makeSimple: () => () => {},
+  __makePartial: () => () => {},
+  __makeFinal: () => () => {},
+  __assumeDataProperty: () => () => {},
+  __isIntegral: () => () => {},
+  __assume: () => () => {},
+};
+function defineIntrinsics(ctx, names) {
+  for (const n of names) ctx[n] = INTRINSICS[n](ctx);
+}
+
+// Run `src` (an original or reduced test) as the test runner does. An
+// intrinsic it calls without checking for it (a ReferenceError naming one)
+// is then defined, in `names`, and the run repeated: the residual gets the
+// same ones.
+async function runPlain(src, runtime, withAbstract, names) {
+  for (;;) {
+    const r = await runPlainOnce(src, runtime, withAbstract, names);
+    const m = r.first.threw && r.first.value.match(/^ReferenceError: (__\w+) is not defined$/);
+    if (m && INTRINSICS[m[1]] && !names.has(m[1])) {
+      names.add(m[1]);
+      continue;
+    }
+    return r;
+  }
+}
+
+async function runPlainOnce(src, runtime, withAbstract, names) {
   const { ctx, st } = makeContext();
+  if (withAbstract) ctx.__pe_abstract = abstractValues(ctx);
+  defineIntrinsics(ctx, names);
   try {
-    vm.runInContext(runtime.join('\n') + '\n' + src, ctx, { timeout: 5000 });
+    // (The `// add at runtime:` code is a script of its own: glued to the
+    // test with a newline, `var a = {...}` followed by `(function () {` would
+    // parse as a call.)
+    vm.runInContext(runtime.join('\n'), ctx, { timeout: 5000 });
+    vm.runInContext(src, ctx, { timeout: 5000 });
     drainMicrotasks();
   } catch (e) {
     return { first: { value: '' + e, threw: true } };
@@ -256,11 +288,24 @@ async function runPlain(src, runtime) {
 
 // The residual's entry (named __pe_entry, after the script's) runs the script with the inputs; then the test
 // calls the residual's `inspect()`.
-async function runResidual(residual, srcs, runtime) {
+// An outcome for comparison. V8 writes the source text of the expression at
+// fault into some TypeError messages (`x is not iterable`, `o.f is not a
+// function`); no rewrite of the program keeps that text, so for these the
+// expression is left out (the error, its kind and the rest stay compared).
+function normError(o) {
+  if (!o.threw) return o.value;
+  return o.value
+    .replace(/^TypeError: .* is not iterable( \(cannot read property Symbol\(Symbol\.iterator\)\))?$/, 'TypeError: _ is not iterable')
+    .replace(/^TypeError: .* is not (a function|a constructor|a function or its return value is not iterable)$/, 'TypeError: _ is not $1');
+}
+
+async function runResidual(residual, runtime, names) {
   const { ctx, st } = makeContext();
   ctx.__pe_abstract = abstractValues(ctx);
+  defineIntrinsics(ctx, names);
   try {
-    vm.runInContext(runtime.join('\n') + '\n' + residual + '\n;globalThis.__main = __pe_entry;', ctx, { timeout: 5000 });
+    vm.runInContext(runtime.join('\n'), ctx, { timeout: 5000 });
+    vm.runInContext(residual + '\n;globalThis.__main = __pe_entry;', ctx, { timeout: 5000 });
   } catch (e) {
     return { loaderr: String((e && e.message) || e) };
   }
@@ -306,13 +351,21 @@ const tmp = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'pphard-'));
 (async () => {
 for (const file of files) {
   const rel = path.relative(hardDir, file);
-  const src = fs.readFileSync(file, 'utf8');
-  const mk = markers(src);
-  const expected = await runPlain(src, mk.runtime);
+  const text = fs.readFileSync(file, 'utf8');
+  const mk = markers(text);
+  // A test with code added at runtime runs inside a function, as Prepack's
+  // runner runs it: its top-level declarations are then not globals the
+  // added code may declare as well (`let x` in both).
+  const src = mk.runtime.length > 0 ? `(function () {${text}\n}).call(this);\n` : text;
+  const intrinsics = new Set();
+  const expected = await runPlain(src, mk.runtime, false, intrinsics);
   const reduced = reduceAbstracts(src);
-  const rec = abstractSources(reduced, mk.runtime);
-  if (rec.error) {
-    results.push({ test: rel, status: 'SKIP', detail: 'reduced script fails in Node: ' + rec.error });
+  // The script the specializer gets (abstract values read from their
+  // sources) must behave as the original (fallbacks): outcomes are compared
+  // as strings, a thrown error included, as in Prepack's runner.
+  const asReduced = await runPlain(reduced, mk.runtime, true, intrinsics);
+  if (asReduced.first.value !== expected.first.value) {
+    results.push({ test: rel, status: 'SKIP', detail: `reduced script differs: ${JSON.stringify(asReduced.first.value.slice(0, 60))} vs ${JSON.stringify(expected.first.value.slice(0, 60))}` });
     continue;
   }
   // The test runs as a script (its top-level declarations are globals),
@@ -332,25 +385,27 @@ for (const file of files) {
     continue;
   }
   const residual = r.stdout.replace(/^--- residual as JavaScript.*\n/, '');
-  const got = await runResidual(residual, rec.srcs, mk.runtime);
+  const got = await runResidual(residual, mk.runtime, intrinsics);
   let status = 'PASS';
   let detail = '';
   if (got.loaderr) {
     status = 'CRASH';
     detail = 'residual failed to load: ' + got.loaderr;
-  } else if (expected.first.value !== got.first.value) {
+  } else if (normError(expected.first) !== normError(got.first)) {
     status = 'WRONG';
     detail = `expected ${JSON.stringify(expected.first.value.slice(0, 70))}, got ${JSON.stringify(got.first.value.slice(0, 70))}`;
     // (PPH_FULL=1: the whole of both values.)
     if (process.env.PPH_FULL) console.error(`--- ${rel}\nexpected: ${expected.first.value}\ngot:      ${got.first.value}`);
-  } else if (expected.second && got.second && expected.second.value !== got.second.value) {
+  } else if (expected.second && got.second && normError(expected.second) !== normError(got.second)) {
     status = 'WRONG';
     detail = `second inspect(): expected ${JSON.stringify(expected.second.value.slice(0, 60))}, got ${JSON.stringify(got.second.value.slice(0, 60))}`;
   } else {
     const ratio = size(residual) / Math.max(1, size(src));
+    const badCopies = mk.copies.find((c) => (residual.match(c.re) || []).length !== c.count);
     const failedMarker =
       mk.contain.find((x) => !residual.includes(x)) ? 'missing: ' + mk.contain.find((x) => !residual.includes(x)) :
-      mk.notContain.find((x) => residual.includes(x)) ? 'contains: ' + mk.notContain.find((x) => residual.includes(x)) : null;
+      mk.notContain.find((x) => residual.includes(x)) ? 'contains: ' + mk.notContain.find((x) => residual.includes(x)) :
+      badCopies ? `copies of ${badCopies.text}: ${(residual.match(badCopies.re) || []).length}, want ${badCopies.count}` : null;
     if (failedMarker) {
       status = 'BLOAT';
       detail = failedMarker;
