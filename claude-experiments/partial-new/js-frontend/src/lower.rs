@@ -183,6 +183,24 @@ struct FnCtx {
     labels: Vec<(String, usize, Option<usize>)>,
     /// Strict-mode code.
     strict: bool,
+    /// Enclosing `try ... finally` regions (innermost last).
+    finally_stack: Vec<FinRegion>,
+}
+
+/// A `try ... finally` region being lowered: a jump that leaves it records
+/// its completion in `kind` (1 return, 2 throw, 3 + i the i-th deferred
+/// `break`/`continue`) and `val`, then exits the region's block; after the
+/// `finally` code the completion resumes.
+struct FinRegion {
+    kind: usize,
+    val: usize,
+    /// The region block's index in the break stack.
+    block_index: usize,
+    /// `iter_stack` / `loop_depth` at the region's entry.
+    iter_depth: usize,
+    loop_depth: usize,
+    /// `break`/`continue` statements leaving the region, re-issued after it.
+    deferred: Vec<ast::Stmt>,
 }
 
 /// What lowering a class constructor needs to know.
@@ -242,6 +260,7 @@ impl FnCtx {
             iter_stack: Vec::new(),
             labels: Vec::new(),
             strict: false,
+            finally_stack: Vec::new(),
         }
     }
     /// The slot for this function's `arguments`, reserving one on first use.
@@ -1031,6 +1050,64 @@ impl Compiler {
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(t))))
     }
 
+    /// `return e`: inside a `try ... finally` region, record the completion
+    /// and leave the region (the `finally` code runs, then the return);
+    /// otherwise close the iterators of enclosing `for..of` loops and return.
+    fn lower_return(&mut self, e: Expr, ctx: &mut FnCtx, out: &mut Vec<Stmt>) {
+        if let Some(region) = ctx.finally_stack.last() {
+            let (kind, val, block_index, iter_depth) = (region.kind, region.val, region.block_index, region.iter_depth);
+            out.push(Stmt::Set(val, e));
+            for it in ctx.iter_stack[iter_depth..].iter().rev().flatten() {
+                out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
+            }
+            out.push(Stmt::Set(kind, Expr::Num(JsNum::int(1))));
+            out.push(Stmt::BreakOuter(ctx.break_depth - 1 - block_index));
+            return;
+        }
+        let iters: Vec<usize> = ctx.iter_stack.iter().rev().flatten().copied().collect();
+        if iters.is_empty() {
+            out.push(Stmt::Return(e));
+        } else {
+            let t = ctx.fresh_slot();
+            out.push(Stmt::Let(t, e));
+            for it in iters {
+                out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(it)))));
+            }
+            out.push(Stmt::Return(Expr::Var(t)));
+        }
+    }
+
+    /// Does this `break`/`continue` jump out of the innermost `finally` region?
+    fn leaves_finally_region(&self, st: &ast::Stmt, ctx: &FnCtx) -> R<bool> {
+        let Some(region) = ctx.finally_stack.last() else { return Ok(false) };
+        let target_of = |label: &Option<ast::Ident>, want_loop: bool| -> R<usize> {
+            match label {
+                Some(l) => {
+                    let name = l.sym.to_string();
+                    let &(_, t, _) = ctx.labels.iter().rev().find(|(n, _, _)| *n == name).ok_or(format!("undefined label `{name}`"))?;
+                    Ok(t)
+                }
+                // The innermost loop (or, for `break`, loop/switch) inside the
+                // function; a region's own block is never a target.
+                None => {
+                    if want_loop {
+                        Ok(if ctx.loop_depth > region.loop_depth { usize::MAX } else { 0 })
+                    } else {
+                        Ok(ctx.break_depth - 1)
+                    }
+                }
+            }
+        };
+        Ok(match st {
+            ast::Stmt::Break(b) => target_of(&b.label, false)? <= region.block_index,
+            ast::Stmt::Continue(c) => match &c.label {
+                None => ctx.loop_depth <= region.loop_depth,
+                Some(_) => target_of(&c.label, true)? <= region.block_index,
+            },
+            _ => false,
+        })
+    }
+
     /// `this` in the current function (the captured lexical `this` if any).
     fn lower_this(&self, ctx: &FnCtx) -> Expr {
         match ctx.resolve(scope::LEXICAL_THIS) {
@@ -1492,19 +1569,7 @@ impl Compiler {
                     Some(e) => self.lower_expr(e, ctx)?,
                     None => Expr::Undefined,
                 };
-                // Returning from inside `for..of` loops closes their
-                // iterators, after the value is computed.
-                let iters: Vec<usize> = ctx.iter_stack.iter().rev().flatten().copied().collect();
-                if iters.is_empty() {
-                    out.push(Stmt::Return(e));
-                } else {
-                    let t = ctx.fresh_slot();
-                    out.push(Stmt::Let(t, e));
-                    for it in iters {
-                        out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(it)))));
-                    }
-                    out.push(Stmt::Return(Expr::Var(t)));
-                }
+                self.lower_return(e, ctx, out);
             }
             ast::Stmt::If(i) => {
                 let cond = self.lower_expr(&i.test, ctx)?;
@@ -1539,6 +1604,18 @@ impl Compiler {
             ast::Stmt::ForIn(f) => self.lower_for_in(f, ctx, out)?,
             ast::Stmt::For(f) => self.lower_for(f, ctx, out)?,
             ast::Stmt::Switch(sw) => self.lower_switch(sw, ctx, out)?,
+            // A jump out of a `try ... finally` region runs the `finally` first.
+            ast::Stmt::Break(_) | ast::Stmt::Continue(_) if self.leaves_finally_region(s, ctx)? => {
+                let region = ctx.finally_stack.last_mut().unwrap();
+                region.deferred.push(s.clone());
+                let code = 2 + region.deferred.len();
+                let (kind, block_index, iter_depth) = (region.kind, region.block_index, region.iter_depth);
+                for it in ctx.iter_stack[iter_depth..].iter().rev().flatten() {
+                    out.push(Stmt::ExprStmt(Expr::IterClose(Box::new(Expr::Var(*it)))));
+                }
+                out.push(Stmt::Set(kind, Expr::Num(JsNum::int(code as i64))));
+                out.push(Stmt::BreakOuter(ctx.break_depth - 1 - block_index));
+            }
             ast::Stmt::Break(ast::BreakStmt { label: Some(l), .. }) => {
                 let name = l.sym.to_string();
                 let &(_, target, _) = ctx.labels.iter().rev().find(|(n, _, _)| *n == name).ok_or(format!("undefined label `{name}`"))?;
@@ -1771,12 +1848,64 @@ impl Compiler {
     }
 
     fn lower_try(&mut self, t: &ast::TryStmt, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
-        if t.finalizer.is_some() {
-            return Err("`finally` is not yet supported".into());
+        if let Some(fin) = &t.finalizer {
+            // try { [try { B } catch (e) { C }] } catch (x) { kind = 2; val = x }
+            // F; then resume the recorded completion.
+            let kind = ctx.fresh_slot();
+            let val = ctx.fresh_slot();
+            let x = ctx.fresh_slot();
+            out.push(Stmt::Let(kind, Expr::Num(JsNum::int(0))));
+            out.push(Stmt::Let(val, Expr::Undefined));
+            ctx.enter_breakable(false, None);
+            ctx.finally_stack.push(FinRegion {
+                kind,
+                val,
+                block_index: ctx.break_depth - 1,
+                iter_depth: ctx.iter_stack.len(),
+                loop_depth: ctx.loop_depth,
+                deferred: Vec::new(),
+            });
+            let mut inner = Vec::new();
+            let r = match &t.handler {
+                Some(_) => {
+                    let without_finally = ast::TryStmt { span: t.span, block: t.block.clone(), handler: t.handler.clone(), finalizer: None };
+                    self.lower_try(&without_finally, ctx, &mut inner)
+                }
+                None => {
+                    ctx.push();
+                    let r = t.block.stmts.iter().try_for_each(|st| self.lower_stmt(st, ctx, &mut inner));
+                    ctx.pop();
+                    r
+                }
+            };
+            let region = ctx.finally_stack.pop().unwrap();
+            ctx.leave_breakable(false);
+            r?;
+            out.push(Stmt::Try {
+                body: vec![Stmt::BreakableBlock(inner)],
+                catch_slot: Some(x),
+                catch_body: vec![Stmt::Set(kind, Expr::Num(JsNum::int(2))), Stmt::Set(val, Expr::Var(x))],
+            });
+            ctx.push();
+            for st in &fin.stmts {
+                self.lower_stmt(st, ctx, out)?;
+            }
+            ctx.pop();
+            let is = |k: i64| Expr::Bin(Bop::Eq, Box::new(Expr::Var(kind)), Box::new(Expr::Num(JsNum::int(k))));
+            let mut ret = Vec::new();
+            self.lower_return(Expr::Var(val), ctx, &mut ret);
+            out.push(Stmt::If(is(1), ret, vec![]));
+            out.push(Stmt::If(is(2), vec![Stmt::Throw(Expr::Var(val))], vec![]));
+            for (i, d) in region.deferred.iter().enumerate() {
+                let mut arm = Vec::new();
+                self.lower_stmt(d, ctx, &mut arm)?;
+                out.push(Stmt::If(is(3 + i as i64), arm, vec![]));
+            }
+            return Ok(());
         }
         let handler = match &t.handler {
             Some(h) => h,
-            None => return Err("a `try` without `catch` is not supported".into()),
+            None => return Err("a `try` without `catch` or `finally`".into()),
         };
         // try body, in its own scope
         ctx.push();
