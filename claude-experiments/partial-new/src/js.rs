@@ -4829,6 +4829,21 @@ impl Client for Js {
                 eprintln!("[GEN-FIELD] @{addr}[{idx}] seen={} from={} frames={}/{} callers_equal={callers_equal}", get(&seen.heap), get(&from.heap), seen.frames.len(), from.frames.len());
             }
         }
+        // Objects that changed SHAPE between the two visits (an array that
+        // grew, an object that gained a property), typically through a call
+        // in the loop body that mutates state the loop's own code never
+        // names: the loop builds them up without bound, so they become
+        // runtime values here and their mutations residualize.
+        if seen.frames.len() == from.frames.len() && seen.frames[..fi] == from.frames[..fi] {
+            for addr in self.heap_shape_changes(&seen.heap, &from.heap) {
+                if g.heap.contains_key(&addr) {
+                    if std::env::var_os("GEN_DEBUG").is_some() {
+                        eprintln!("[GEN-SHAPE] escape @{addr}");
+                    }
+                    self.escape(&mut g, addr, &mut std::collections::HashSet::new(), out);
+                }
+            }
+        }
         self.materialize_with_fields(&mut g, &slots, &fields, out);
         g
     }
@@ -4935,8 +4950,37 @@ impl Js {
         }
         match self.heap_field_changes(&seen.heap, &cand.heap) {
             Some((_, heap_grew)) => grew || heap_grew,
+            // (A structure the loop builds up, an array growing, is not taken
+            // as divergence by itself: a statically controlled loop that
+            // builds one, like a worklist traversal, unrolls to its fixpoint.
+            // When the loop residualizes for another reason, `generalize`
+            // turns such objects into runtime values.)
             None => false,
         }
+    }
+
+    /// Heap objects present in both heaps whose shape differs: an array's
+    /// length, an object's or function's property list, or the kind.
+    fn heap_shape_changes(&self, seen: &Heap, cand: &Heap) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (addr, c) in cand.iter() {
+            let Some(s) = seen.get(addr) else { continue };
+            if s == c {
+                continue;
+            }
+            let differs = match (s, c) {
+                (HeapObj::Array(a), HeapObj::Array(b)) => a.len() != b.len(),
+                (HeapObj::Object { .. }, HeapObj::Object { .. }) | (HeapObj::Closure { .. }, HeapObj::Closure { .. }) => {
+                    obj_cell_labels(s) != obj_cell_labels(c)
+                }
+                (HeapObj::Builtin { .. }, HeapObj::Builtin { .. }) => false,
+                _ => true,
+            };
+            if differs {
+                out.push(*addr);
+            }
+        }
+        out
     }
 
     /// Compare two heaps that should hold the SAME objects (same addresses, same
@@ -6036,7 +6080,11 @@ impl Js {
         // or generalize the earlier activation's work, and does not terminate
         // when the recursion follows runtime data. Its arguments escape to
         // runtime values.
-        let dynamic_recursion = self.is_recursive[fid]
+        // (Recursive: statically, through named references, or now, with an
+        // activation of `fid` already on the stack, which also covers
+        // recursion through closures and boxed variables.)
+        let recursive = self.is_recursive[fid] || s.frames.iter().any(|f| f.func == fid);
+        let dynamic_recursion = recursive
             && !args.is_empty()
             && (args.iter().all(|a| a.is_dynamic())
                 || (s.top().dyn_ctl
@@ -7823,6 +7871,41 @@ impl Js {
                 }
                 ns.frames[fi].locals[slot] = Abs::Dyn(RExpr::Var(id));
             }
+        }
+        // Each materialized object is now that runtime value: every other
+        // reference to it (a closure's capture, a field of a static object,
+        // another frame) must name the same variable, or the abstract copy and
+        // the runtime one would diverge.
+        if !seen.is_empty() {
+            let redirect = |v: &mut Abs| {
+                if let Abs::Ref(a) = v {
+                    if let Some(&var) = seen.get(a) {
+                        *v = Abs::Dyn(RExpr::Var(var));
+                    }
+                }
+            };
+            for f in &mut ns.frames {
+                f.values_mut().for_each(redirect);
+            }
+            ns.heap = ns
+                .heap
+                .iter()
+                .filter(|(a, _)| !seen.contains_key(a))
+                .map(|(a, o)| {
+                    let mut o = o.clone();
+                    o.children_mut().into_iter().for_each(redirect);
+                    (*a, o)
+                })
+                .collect();
+            ns.fns = ns
+                .fns
+                .iter()
+                .map(|(f, v)| {
+                    let mut v = v.clone();
+                    redirect(&mut v);
+                    (*f, v)
+                })
+                .collect();
         }
         // The new values are evaluated in slot order (unchanged). A value goes
         // through a temp only when a LATER value in this batch reads the slot's

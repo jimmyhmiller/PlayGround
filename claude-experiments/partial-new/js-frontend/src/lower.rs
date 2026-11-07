@@ -30,12 +30,34 @@ pub fn compile(src: &str) -> R<Vec<FuncDef>> {
     let module = crate::parse(src)?;
     let mut c = Compiler::default();
     let (module_body, explicit_main) = c.collect_fns(&module)?;
-    if explicit_main {
-        if !module_body.is_empty() {
-            return Err("top-level statements alongside an explicit `function main` \
-                        are not supported; put the code inside `main`"
-                .into());
+    if explicit_main && !module_body.is_empty() {
+        // A whole script: its top-level code runs first, then `main(input)`.
+        // The script is one function (top-level declarations are its locals
+        // and nested functions), ending in `return main(input)`.
+        let mut c = Compiler::default();
+        let mut stmts: Vec<ast::Stmt> = Vec::new();
+        for item in &module.body {
+            match item {
+                ast::ModuleItem::Stmt(st) => stmts.push(st.clone()),
+                ast::ModuleItem::ModuleDecl(_) => return Err("ES module imports/exports are not supported".into()),
+            }
         }
+        let ident = |n: &str| ast::Ident::new_no_ctxt(n.into(), Default::default());
+        let call = ast::Expr::Call(ast::CallExpr {
+            span: Default::default(),
+            ctxt: Default::default(),
+            callee: ast::Callee::Expr(Box::new(ast::Expr::Ident(ident("main")))),
+            args: vec![ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Ident(ident(SCRIPT_INPUT))) }],
+            type_args: None,
+        });
+        stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(call)) }));
+        c.name_to_fid.insert("main".to_string(), 0);
+        c.decls.push(DeclFn { name: "main".to_string(), function: None, module_body: Some(stmts) });
+        c.script_input = true;
+        c.lower_declared()?;
+        return Ok(c.finish());
+    }
+    if explicit_main {
     } else if !module_body.is_empty() {
         // Synthesize `main` from the program's top-level statements.
         let fid = c.decls.len();
@@ -52,8 +74,14 @@ fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
+/// The entry's input parameter in whole-script mode (not a JS identifier, so
+/// it cannot clash with a script binding).
+const SCRIPT_INPUT: &str = "%input";
+
 #[derive(Default)]
 struct Compiler {
+    /// Whole-script mode: the entry's parameter is `SCRIPT_INPUT`.
+    script_input: bool,
     /// Declared top-level functions, cloned from the module, indexed by fid.
     decls: Vec<DeclFn>,
     name_to_fid: HashMap<String, usize>,
@@ -293,7 +321,8 @@ impl Compiler {
     /// top-level `var`s and code run in order.
     fn lower_module_main(&mut self, stmts: &[ast::Stmt]) -> R<(usize, usize, Option<usize>, Vec<Stmt>)> {
         let mut ctx = FnCtx::new(HashSet::new());
-        let input = ast::Pat::Ident(ast::BindingIdent::from(ast::Ident::new_no_ctxt("input".into(), Default::default())));
+        let pname = if self.script_input { SCRIPT_INPUT } else { "input" };
+        let input = ast::Pat::Ident(ast::BindingIdent::from(ast::Ident::new_no_ctxt(pname.into(), Default::default())));
         let body = self.lower_function_body(&mut ctx, &[&input], stmts, false)?;
         Ok((ctx.max_slot.max(1), 1, ctx.arguments_slot, body))
     }
