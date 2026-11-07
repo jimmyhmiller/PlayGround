@@ -79,7 +79,7 @@ fn visit(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
 /// The direct subexpressions of `e`, in evaluation order.
 fn children(e: &RExpr) -> Vec<&RExpr> {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {
             vec![]
         }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![a, b],
@@ -237,7 +237,7 @@ fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
         return;
     }
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             substitute(a, t, value);
             substitute(b, t, value);
@@ -390,6 +390,7 @@ pub fn is_number(e: &RExpr, num: &HashSet<usize>) -> bool {
             ("/" | "%" | "**", [a, b]) => is_number(a, num) || is_number(b, num),
             ("+", [_]) => true,
             ("-" | "~", [a]) => is_number(a, num),
+            ("tonumeric" | "inc" | "dec", [a]) => is_number(a, num),
             ("?:", [_, a, b]) => is_number(a, num) && is_number(b, num),
             _ => false,
         },
@@ -398,17 +399,37 @@ pub fn is_number(e: &RExpr, num: &HashSet<usize>) -> bool {
 }
 
 fn rewrite(e: &mut RExpr, num: &HashSet<usize>) {
+    use crate::js::Bop;
     for_each_child_mut(e, &mut |c| rewrite(c, num));
-    if let RExpr::Bin(crate::js::Bop::Sub, a, b) = e {
+    if let RExpr::Bin(Bop::Sub, a, b) = e {
         if matches!(&**b, RExpr::Num(n) if n.f() == 0.0 && !n.f().is_sign_negative()) && is_number(a, num) {
             *e = std::mem::replace(&mut **a, RExpr::Undef);
+        }
+    }
+    // `++`/`--` (ToNumeric, then plus or minus one) of a Number is plain
+    // arithmetic; an increment applies ToNumeric itself.
+    if let RExpr::Opaque(op, xs) = e {
+        if matches!(op.as_str(), "inc" | "dec") && xs.len() == 1 {
+            if let RExpr::Opaque(inner, ys) = &mut xs[0] {
+                if inner == "tonumeric" && ys.len() == 1 {
+                    xs[0] = ys.pop().unwrap();
+                }
+            }
+        }
+        if matches!(op.as_str(), "tonumeric" | "inc" | "dec") && xs.len() == 1 && is_number(&xs[0], num) {
+            let a = xs.pop().unwrap();
+            *e = match op.as_str() {
+                "inc" => RExpr::Bin(Bop::Add, Box::new(a), Box::new(RExpr::Num(crate::jsnum::JsNum::int(1)))),
+                "dec" => RExpr::Bin(Bop::Sub, Box::new(a), Box::new(RExpr::Num(crate::jsnum::JsNum::int(1)))),
+                _ => a,
+            };
         }
     }
 }
 
 fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
@@ -492,8 +513,10 @@ fn has_effect(e: &RExpr, pure_call: &dyn Fn(&RExpr) -> bool) -> bool {
             let callee_inert = matches!(&**c, RExpr::Get(o, _) if matches!(&**o, RExpr::Global(_)));
             !callee_inert || xs.iter().any(|x| has_effect(x, pure_call))
         }
-        RExpr::Bin(_, a, b) => has_effect(a, pure_call) || has_effect(b, pure_call),
-        RExpr::Opaque(op, xs) => op == "in" || op == "instanceof" || xs.iter().any(|x| has_effect(x, pure_call)),
+        RExpr::Bin(_, a, b) => has_effect(a, pure_call) || has_effect(b, pure_call) || crate::js::throws_by_types(e),
+        RExpr::Opaque(op, xs) => {
+            op == "in" || op == "instanceof" || xs.iter().any(|x| has_effect(x, pure_call)) || crate::js::throws_by_types(e)
+        }
         RExpr::ArrayLit(xs) | RExpr::FnRef { caps: xs, .. } => xs.iter().any(|x| has_effect(x, pure_call)),
         RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| has_effect(x, pure_call)),
         other => crate::js::may_throw(other),

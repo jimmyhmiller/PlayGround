@@ -311,6 +311,6 @@ fn scan_expr(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, w: &mut Writes) {
             scan_expr(recv, defs, w);
         }
         RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| scan_expr(x, defs, w)),
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
     }
 }

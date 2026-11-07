@@ -89,6 +89,9 @@ impl Bop {
 pub enum Expr {
     Num(JsNum),
     Str(String),
+    /// A BigInt literal (its decimal digits): a runtime value here, as no
+    /// BigInt arithmetic is modeled.
+    BigInt(String),
     Bool(bool),
     Undefined,
     Null,
@@ -343,6 +346,8 @@ pub enum FnKind {
 enum Instr {
     PushNum(JsNum),
     PushStr(String),
+    /// Push the BigInt literal with these decimal digits (a runtime value).
+    PushBigInt(String),
     PushBool(bool),
     PushUndef,
     PushNull,
@@ -501,6 +506,8 @@ pub enum RExpr {
     /// `delete target` for its value (a `Get` or `Index` target): whether the
     /// property is gone. Only the rhs of an `Op::Eval` (an effect).
     Delete(Box<RExpr>),
+    /// A BigInt literal (decimal digits).
+    BigInt(String),
 }
 
 #[derive(Debug)]
@@ -1158,10 +1165,8 @@ pub fn may_throw(e: &RExpr) -> bool {
             !crate::pristine::BUILTIN_GLOBALS.contains(&head.as_str()) && !matches!(head.as_str(), "globalThis" | "new")
         }
         RExpr::Get(..) | RExpr::Index(..) | RExpr::Call(..) | RExpr::New(..) => true,
-        RExpr::Bin(_, a, b) => may_throw(a) || may_throw(b),
-        RExpr::Opaque(op, args) => {
-            op == "in" || op == "instanceof" || args.iter().any(may_throw)
-        }
+        RExpr::Bin(_, a, b) => may_throw(a) || may_throw(b) || throws_by_types(e),
+        RExpr::Opaque(op, args) => op == "in" || op == "instanceof" || args.iter().any(may_throw) || throws_by_types(e),
         RExpr::FnRef { caps, .. } => caps.iter().any(may_throw),
         RExpr::BoundMethod { func, recv } => may_throw(func) || may_throw(recv),
         RExpr::Yield(_) | RExpr::Await(_) | RExpr::Delete(_) => true,
@@ -1184,6 +1189,7 @@ fn rexpr_coercible(e: &RExpr) -> bool {
     matches!(
         e,
         RExpr::Num(_)
+            | RExpr::BigInt(_)
             | RExpr::Str(_)
             | RExpr::Bool(_)
             | RExpr::This
@@ -1262,7 +1268,7 @@ fn analyze_loop_mutations(
         }
         match &code[pc] {
             Instr::Load(s) => stack.push(Some(*s)),
-            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBool(_) | Instr::PushUndef
+            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushBool(_) | Instr::PushUndef
             | Instr::PushNull | Instr::PushThis | Instr::PushGlobal(_) | Instr::PushFunc(_) => {
                 stack.push(None)
             }
@@ -1415,7 +1421,7 @@ fn analyze_dispatch_drivers(
         }
         match &code[pc] {
             Instr::Load(s) => stack.push(Ent { slot: Some(*s), ff: BTreeSet::new() }),
-            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBool(_) | Instr::PushUndef
+            Instr::PushNum(_) | Instr::PushStr(_) | Instr::PushBigInt(_) | Instr::PushBool(_) | Instr::PushUndef
             | Instr::PushNull | Instr::PushThis | Instr::PushGlobal(_) | Instr::PushFunc(_) => {
                 stack.push(Ent::default())
             }
@@ -2004,6 +2010,7 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
     match e {
         Expr::Num(n) => code.push(Instr::PushNum(*n)),
         Expr::Str(s) => code.push(Instr::PushStr(s.clone())),
+        Expr::BigInt(d) => code.push(Instr::PushBigInt(d.clone())),
         Expr::Bool(b) => code.push(Instr::PushBool(*b)),
         Expr::Undefined => code.push(Instr::PushUndef),
         Expr::Null => code.push(Instr::PushNull),
@@ -2303,6 +2310,13 @@ fn is_pure(e: &Expr) -> bool {
 /// place is read once for the result, and the increment re-evaluates the (pure)
 /// place to write back `place ± 1`, so no extra stack-shuffling instructions are
 /// needed. Pre-increment re-reads after the store to yield the new value.
+/// `[v] -> [ToNumeric(v) ± 1]` (`op` is `Add` for `++`, `Sub` for `--`).
+fn push_increment(code: &mut Vec<Instr>, op: Bop) {
+    code.push(Instr::OpaqueOp { op: "tonumeric".into(), arity: 1 });
+    let name = if op == Bop::Add { "inc" } else { "dec" };
+    code.push(Instr::OpaqueOp { op: name.into(), arity: 1 });
+}
+
 fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>, aux: &mut CompileAux) {
     // Emit `place = place ± 1` (consumes nothing, leaves nothing).
     let emit_store = |code: &mut Vec<Instr>, aux: &mut CompileAux| match place {
@@ -2311,10 +2325,7 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>, au
             // `++`/`--` coerce the place to a number first: `obj++` stores
             // `ToNumber(obj) + 1` (NaN), not `obj + 1` (string concat). `x - 0`
             // is `ToNumber(x)` and folds to nothing when `x` is already numeric.
-            code.push(Instr::PushNum(JsNum::int(0)));
-            code.push(Instr::Bin(Bop::Sub));
-            code.push(Instr::PushNum(JsNum::int(1)));
-            code.push(Instr::Bin(op));
+            push_increment(code, op);
             code.push(Instr::Store(*slot));
         }
         Expr::Get(o, k) => {
@@ -2325,10 +2336,7 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>, au
             // `++`/`--` coerce the place to a number first: `obj++` stores
             // `ToNumber(obj) + 1` (NaN), not `obj + 1` (string concat). `x - 0`
             // is `ToNumber(x)` and folds to nothing when `x` is already numeric.
-            code.push(Instr::PushNum(JsNum::int(0)));
-            code.push(Instr::Bin(Bop::Sub));
-            code.push(Instr::PushNum(JsNum::int(1)));
-            code.push(Instr::Bin(op));
+            push_increment(code, op);
             code.push(Instr::SetPropOp(k.clone()));
         }
         Expr::Index(a, i) => {
@@ -2341,10 +2349,7 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>, au
             // `++`/`--` coerce the place to a number first: `obj++` stores
             // `ToNumber(obj) + 1` (NaN), not `obj + 1` (string concat). `x - 0`
             // is `ToNumber(x)` and folds to nothing when `x` is already numeric.
-            code.push(Instr::PushNum(JsNum::int(0)));
-            code.push(Instr::Bin(Bop::Sub));
-            code.push(Instr::PushNum(JsNum::int(1)));
-            code.push(Instr::Bin(op));
+            push_increment(code, op);
             code.push(Instr::SetIndexOp);
         }
         _ => unreachable!("compile_update place must be Var/Get/Index"),
@@ -2368,8 +2373,7 @@ fn compile_update(place: &Expr, op: Bop, prefix: bool, code: &mut Vec<Instr>, au
         // `x - 0` is exactly `ToNumber(x)` (and folds to a no-op when `x` is
         // already a number). The prefix form needs no coercion: its result is the
         // stored `place ± 1`, which the `Bin` already coerces.
-        code.push(Instr::PushNum(JsNum::int(0)));
-        code.push(Instr::Bin(Bop::Sub));
+        code.push(Instr::OpaqueOp { op: "tonumeric".into(), arity: 1 });
         // Capture it before the store: if the place residualizes, the store
         // mutates it, and an un-snapshotted dynamic old value would re-read the
         // new value at runtime.
@@ -3680,6 +3684,7 @@ fn rexpr_is_atom(e: &RExpr) -> bool {
         e,
         RExpr::Var(_)
             | RExpr::Num(_)
+            | RExpr::BigInt(_)
             | RExpr::Str(_)
             | RExpr::Bool(_)
             | RExpr::Undef
@@ -4242,11 +4247,73 @@ fn builtin_typeof(g: &str) -> Option<&'static str> {
 /// The `typeof` of a residual expression's value when its form decides it:
 /// a `+` with a string operand is a string, a comparison a boolean, `typeof`
 /// a string. (The operands still run; this is only the result's type.)
+/// An arithmetic `op` that throws a TypeError because one operand is a
+/// BigInt and the other provably is not (a comparison or equality does not).
+/// (A runtime value of unknown type is assumed not to make arithmetic throw:
+/// see the known gap about Symbols and BigInts in variables.)
+fn bigint_mix(op: Bop, a: &RExpr, b: &RExpr) -> bool {
+    match op {
+        Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne => false,
+        // `+` with a string concatenates.
+        Bop::Add if rexpr_typeof(a) == Some("string") || rexpr_typeof(b) == Some("string") => false,
+        Bop::UShr => rexpr_typeof(a) == Some("bigint") || rexpr_typeof(b) == Some("bigint"),
+        _ => mixes_bigint(a, b),
+    }
+}
+
+/// Does this operator node (not its operands) throw because of its operands'
+/// known types (a BigInt mixed with a Number)?
+pub fn throws_by_types(e: &RExpr) -> bool {
+    match e {
+        RExpr::Bin(op, a, b) => bigint_mix(*op, a, b),
+        RExpr::Opaque(op, args) => {
+            matches!((op.as_str(), args.as_slice()), ("/" | "%" | "**", [a, b]) if mixes_bigint(a, b))
+                || matches!((op.as_str(), args.as_slice()), (">>>", [a, b]) if rexpr_typeof(a) == Some("bigint") || rexpr_typeof(b) == Some("bigint"))
+        }
+        _ => false,
+    }
+}
+
+/// One operand a BigInt, the other a value of another known type.
+fn mixes_bigint(a: &RExpr, b: &RExpr) -> bool {
+    match (rexpr_typeof(a), rexpr_typeof(b)) {
+        (Some("bigint"), Some(t)) | (Some(t), Some("bigint")) => t != "bigint",
+        _ => false,
+    }
+}
+
 fn rexpr_typeof(e: &RExpr) -> Option<&'static str> {
     match e {
         RExpr::Str(_) => Some("string"),
+        RExpr::BigInt(_) => Some("bigint"),
+        // Arithmetic on two BigInts is a BigInt; on two Numbers a Number.
+        RExpr::Bin(Bop::Sub | Bop::Mul | Bop::BitAnd | Bop::BitOr | Bop::BitXor | Bop::Shl | Bop::Shr | Bop::Add, a, b)
+            if matches!((rexpr_typeof(a), rexpr_typeof(b)), (Some("bigint"), Some("bigint"))) =>
+        {
+            Some("bigint")
+        }
+        RExpr::Bin(Bop::Sub | Bop::Mul | Bop::BitAnd | Bop::BitOr | Bop::BitXor | Bop::Shl | Bop::Shr | Bop::Add | Bop::UShr, a, b)
+            if matches!((rexpr_typeof(a), rexpr_typeof(b)), (Some("number"), Some("number"))) =>
+        {
+            Some("number")
+        }
+        RExpr::Opaque(op, xs) if matches!(op.as_str(), "/" | "%" | "**") && xs.len() == 2 => {
+            match (rexpr_typeof(&xs[0]), rexpr_typeof(&xs[1])) {
+                (Some("bigint"), Some("bigint")) => Some("bigint"),
+                (Some("number"), Some("number")) => Some("number"),
+                _ => None,
+            }
+        }
+        // ToNumeric, `++`/`--`, unary `-` and `~` keep a BigInt or a Number.
+        RExpr::Opaque(op, xs) if matches!(op.as_str(), "tonumeric" | "inc" | "dec" | "-" | "~") && xs.len() == 1 => {
+            match rexpr_typeof(&xs[0]) {
+                t @ Some("bigint" | "number") => t,
+                _ => None,
+            }
+        }
         RExpr::Num(_) => Some("number"),
         RExpr::Bool(_) => Some("boolean"),
+        RExpr::Undef => Some("undefined"),
         RExpr::Bin(Bop::Add, a, b) if rexpr_typeof(a) == Some("string") || rexpr_typeof(b) == Some("string") => Some("string"),
         RExpr::Bin(Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne, _, _) => Some("boolean"),
         RExpr::Opaque(op, _) if op == "typeof" => Some("string"),
@@ -4499,6 +4566,11 @@ fn loose_eq_static(a: &Abs, b: &Abs) -> Option<bool> {
 fn fold_opaque(op: &str, xs: &[Abs]) -> Option<Abs> {
     use Abs::*;
     match (op, xs) {
+        // `++`/`--`: ToNumeric of the old value, then plus or minus one (a
+        // BigInt stays a BigInt, so this is not `x - 0` and `+ 1`).
+        ("tonumeric", [x]) => prim_to_number(x).map(Num),
+        ("inc", [x]) => prim_to_number(x).map(|n| Num(JsNum(n.f() + 1.0))),
+        ("dec", [x]) => prim_to_number(x).map(|n| Num(JsNum(n.f() - 1.0))),
         ("?:", [c, a, b]) => c.truthy().map(|t| if t { a.clone() } else { b.clone() }),
         ("!", [x]) => x.truthy().map(|t| Bool(!t)),
         ("~", [x]) => prim_to_number(x).map(|n| Num(JsNum::int(!n.to_int32() as i64))),
@@ -4924,6 +4996,7 @@ impl Client for Js {
         match &self.code[pc] {
             Instr::PushNum(n) => self.push(s, Abs::Num(*n)),
             Instr::PushStr(st) => self.push(s, Abs::Str(st.clone())),
+            Instr::PushBigInt(d) => self.push(s, Abs::Dyn(RExpr::BigInt(d.clone()))),
             Instr::PushBool(b) => self.push(s, Abs::Bool(*b)),
             Instr::PushUndef => self.push(s, Abs::Undef),
             Instr::PushNull => self.push(s, Abs::Null),
@@ -6165,6 +6238,21 @@ impl Client for Js {
             Instr::OpaqueOp { op, arity } => {
                 let base = s.top().ostack.len() - *arity;
                 let operands: Vec<Abs> = s.top_mut().ostack.split_off(base);
+                // ToNumeric of a modeled object: its ToPrimitive, as `x - 0`
+                // would (a number either way).
+                if op == "tonumeric" && matches!(operands.as_slice(), [Abs::Ref(_)]) {
+                    if let Some(folded) = self.try_fold_bin_coerced(s, Bop::Sub, &operands[0], &Abs::Num(JsNum::int(0))) {
+                        return self.push(s, folded);
+                    }
+                }
+                // (Of a number: itself.)
+                if op == "tonumeric" {
+                    if let [Abs::Dyn(e)] = operands.as_slice() {
+                        if rexpr_typeof(e) == Some("number") {
+                            return self.push(s, operands[0].clone());
+                        }
+                    }
+                }
                 // `typeof` of a standard built-in.
                 if op == "typeof" {
                     if let [Abs::Dyn(RExpr::Global(g))] = operands.as_slice() {
@@ -12185,6 +12273,9 @@ impl Js {
             match &self.code[pc] {
                 Instr::PushNum(n) => ostack.push(JsVal::Num(*n)),
                 Instr::PushStr(s) => ostack.push(JsVal::Str(s.clone())),
+                Instr::PushBigInt(_) => panic!(
+                    "the Rust reference interpreter does not model BigInt; validate with the Node oracle"
+                ),
                 Instr::PushBool(b) => ostack.push(JsVal::Bool(*b)),
                 Instr::PushUndef => ostack.push(JsVal::Undef),
                 Instr::PushNull => ostack.push(JsVal::Null),
@@ -12841,7 +12932,7 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -
             heap.push(CHeap::Object(vs));
             JsVal::Ref(heap.len() - 1)
         }
-        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) => {
+        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) | RExpr::BigInt(_) => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
                  read / call / new / residual function / bound method; validate with the Node oracle"
@@ -12952,6 +13043,7 @@ fn fmt_rexpr(e: &RExpr) -> String {
         RExpr::BoundMethod { func, .. } => fmt_rexpr(func),
         RExpr::Yield(e) => format!("(yield {})", fmt_rexpr(e)),
         RExpr::RegexLit(p, f) => format!("/{}/{f}", regex_literal_source(p)),
+        RExpr::BigInt(d) => format!("{d}n"),
         RExpr::Await(e) => format!("(await {})", fmt_rexpr(e)),
         RExpr::Delete(e) => format!("(delete {})", fmt_rexpr(e)),
         RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(fmt_rexpr).collect::<Vec<_>>().join(", ")),

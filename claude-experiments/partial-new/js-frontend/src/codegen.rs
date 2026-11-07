@@ -60,10 +60,18 @@ pub fn program_to_js(
             program_fn_refs(&fns[r].body, &mut work);
         }
     }
+    // Each function's text, and whether it is its source (which refers to
+    // no residual function): reachability is decided again after.
+    let mut segments: Vec<(usize, usize, usize)> = Vec::new();
+    let mut from_source_used: HashSet<usize> = HashSet::new();
     for (rfid, rf) in fns.iter().enumerate() {
+        if let Some(last) = segments.last_mut() {
+            last.2 = s.len();
+        }
         if !reachable.contains(&rfid) {
             continue;
         }
+        segments.push((rfid, s.len(), s.len()));
         let mut params: Vec<usize> = rf.param_vars.clone();
         if let Some(a) = rf.args_var {
             // (The flat form takes its arguments object after the captures.)
@@ -77,7 +85,8 @@ pub fn program_to_js(
             && rf.ncaptured > 0
             && !flat_refs.contains(&rfid)
             && matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator);
-        let src = rf.fid.and_then(|f| sources.get(f)).and_then(|o| o.as_ref());
+        // (`PE_NO_SOURCE_MODE` always emits the specialized form, to debug it.)
+        let src = rf.fid.and_then(|f| sources.get(f)).and_then(|o| o.as_ref()).filter(|_| std::env::var_os("PE_NO_SOURCE_MODE").is_none());
         // A closure used only as a value can be its original source instead.
         let from_source = if rf.used_as_value && rf.ncaptured > 0 && !flat_refs.contains(&rfid) {
             src.and_then(|src| crate::source_mode::factory(rfid, &rf.js_name, src))
@@ -87,7 +96,10 @@ pub fn program_to_js(
         if nested {
             let spec = nested_factory(rfid, rf, short_names);
             let pick = match from_source {
-                Some(f) if js_size(&f) < js_size(&spec) => f,
+                Some(f) if js_size(&f) < js_size(&spec) => {
+                    from_source_used.insert(rfid);
+                    f
+                }
                 _ => spec,
             };
             let _ = writeln!(s, "{pick}");
@@ -95,6 +107,7 @@ pub fn program_to_js(
         }
         if let Some(f) = from_source {
             // (The specialized form here is a flat function plus a factory.)
+            from_source_used.insert(rfid);
             let _ = writeln!(s, "{f}");
             continue;
         }
@@ -142,11 +155,34 @@ pub fn program_to_js(
             }
         };
         let value = match src.and_then(|src| crate::source_mode::value(rfid, name, src)) {
-            Some(v) if js_size(&v) < js_size(&value) => v,
+            Some(v) if js_size(&v) < js_size(&value) => {
+                from_source_used.insert(rfid);
+                v
+            }
             _ => value,
         };
         let _ = writeln!(s, "{value}\n");
     }
+    if let Some(last) = segments.last_mut() {
+        last.2 = s.len();
+    }
+    // A function only a source-emitted one referred to (in its discarded
+    // specialized body) is not needed.
+    let mut needed: HashSet<usize> = HashSet::new();
+    let mut work: Vec<usize> = Vec::new();
+    program_fn_refs(main_prog, &mut work);
+    while let Some(r) = work.pop() {
+        if needed.insert(r) && !from_source_used.contains(&r) {
+            program_fn_refs(&fns[r].body, &mut work);
+        }
+    }
+    let mut kept = String::new();
+    for (rfid, start, end) in segments {
+        if needed.contains(&rfid) {
+            kept.push_str(&s[start..end]);
+        }
+    }
+    s = kept;
     let main_head = if vm.main_is_async() { "async function main" } else { "function main" };
     let _ = write!(s, "{}", render_function(main_head, &[input_var], usize::MAX, main_prog, short_names, vm.main_is_strict()));
     // Runtime helpers the residual uses.
@@ -155,6 +191,11 @@ pub fn program_to_js(
     }
     if s.contains(&format!("{}(", partial::js::SLOPPY_ARGUMENTS_HELPER)) {
         s = format!("function {}() {{\n  return arguments;\n}}\n\n{s}", partial::js::SLOPPY_ARGUMENTS_HELPER);
+    }
+    for (op, sign) in [("inc", "++"), ("dec", "--")] {
+        if s.contains(&format!("__pe_{op}(")) {
+            s = format!("function __pe_{op}(v) {{\n  return {sign}v;\n}}\n\n{s}");
+        }
     }
     if s.contains("__pe_forInKeys(") {
         s = format!(
@@ -284,7 +325,7 @@ fn program_reads_var(prog: &Program<Op, Cond>, v: usize) -> bool {
 
 fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
@@ -748,7 +789,7 @@ fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, g
 fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut HashSet<String>) {
     match e {
         RExpr::Var(v) => *counts.entry(*v).or_insert(0) += 1,
-        RExpr::RegexLit(..) => {}
+        RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
         RExpr::Global(g) => {
             // `a.b` style global paths count by their first identifier.
             let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
@@ -950,6 +991,10 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::Index(a, i) => format!("{}[{}]", js(a, P_MEMBER), js(i, 0)),
         RExpr::Opaque(op, args) => match args.as_slice() {
             [a] if op == partial::js::TEMPLATE_TO_STRING => format!("`${{{}}}`", js(a, 0)),
+            // ToNumeric (a Number or a BigInt): negated twice.
+            [a] if op == "tonumeric" => wrap(P_UNARY, format!("-(-{})", js(a, P_UNARY))),
+            // `++`/`--` of a value that may be a BigInt: the runtime helper.
+            [a] if op == "inc" || op == "dec" => format!("__pe_{op}({})", js(a, P_ASSIGN)),
             [a] => {
                 let operand = js(a, P_UNARY);
                 let s = if op.chars().next().is_some_and(|c| c.is_alphabetic()) {
@@ -971,6 +1016,7 @@ fn js(e: &RExpr, min: u8) -> String {
         },
         RExpr::Global(name) => name.clone(),
         RExpr::RegexLit(p, f) => format!("/{}/{f}", partial::js::regex_literal_source(p)),
+        RExpr::BigInt(d) => format!("{d}n"),
         RExpr::Get(o, k) => render_get(o, js(o, 0), k),
         RExpr::Call(callee, args) => {
             let a: Vec<String> = args.iter().map(|x| js(x, P_ASSIGN)).collect();

@@ -47,7 +47,7 @@ fn rexpr_vars(e: &RExpr, out: &mut Vec<usize>) {
         | RExpr::Null
         | RExpr::This
         | RExpr::Global(_)
-        | RExpr::RegexLit(..) => {}
+        | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
     }
 }
 
@@ -174,7 +174,7 @@ fn rename_rexpr(e: &mut RExpr, m: &HashMap<usize, usize>) {
         RExpr::Yield(e) | RExpr::Await(e) | RExpr::Delete(e) => rename_rexpr(e, m),
         RExpr::ArrayLit(xs) => xs.iter_mut().for_each(|x| rename_rexpr(x, m)),
         RExpr::ObjectLit(fs) => fs.iter_mut().for_each(|(_, x)| rename_rexpr(x, m)),
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Global(_) | RExpr::RegexLit(..) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) => {}
     }
 }
 

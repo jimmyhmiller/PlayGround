@@ -2563,47 +2563,8 @@ impl Compiler {
             // result value is discarded, so pre/post doesn't matter — it's just
             // `target = target ± 1`.
             ast::Expr::Update(u) => {
-                let op = match u.op {
-                    ast::UpdateOp::PlusPlus => Bop::Add,
-                    ast::UpdateOp::MinusMinus => Bop::Sub,
-                };
-                let one = Box::new(Expr::Num(JsNum::int(1)));
-                // `t++` is `t = ToNumber(t) + 1`, not `t = t + 1` (which would
-                // *concatenate* for a string/object `t`: `"3"++` is 4, not "31";
-                // `obj++` is NaN, not "[object Object]1"). `x - 0` is ToNumber(x)
-                // and folds to nothing when `x` is already numeric. (The `--`/Sub
-                // form already coerces, but applying it uniformly is harmless.)
-                let to_num = |e: Expr| Expr::Bin(Bop::Sub, Box::new(e), Box::new(Expr::Num(JsNum::int(0))));
-                match &*u.arg {
-                    ast::Expr::Ident(id) => {
-                        let name = id.sym.as_str();
-                        let b = ctx
-                            .resolve_binding(name)
-                            .ok_or_else(|| format!("update of unbound variable `{name}`"))?;
-                        out.push(b.write(Expr::Bin(op, Box::new(to_num(b.read())), one)));
-                    }
-                    ast::Expr::Member(m) => {
-                        let obj = self.lower_expr(&m.obj, ctx)?;
-                        match &m.prop {
-                            ast::MemberProp::Ident(id) => {
-                                let key = id.sym.to_string();
-                                let cur = Expr::Get(Box::new(obj.clone()), key.clone());
-                                out.push(Stmt::SetProp(obj, key, Expr::Bin(op, Box::new(to_num(cur)), one)));
-                            }
-                            ast::MemberProp::Computed(c) => {
-                                let idx = self.lower_expr(&c.expr, ctx)?;
-                                let cur =
-                                    Expr::Index(Box::new(obj.clone()), Box::new(idx.clone()));
-                                out.push(Stmt::SetIndex(obj, idx, Expr::Bin(op, Box::new(to_num(cur)), one)));
-                            }
-                            ast::MemberProp::PrivateName(p) => {
-                                let e = self.private_update(obj, &p.name, op, true, ctx)?;
-                                out.push(Stmt::ExprStmt(e));
-                            }
-                        }
-                    }
-                    _ => return Err("`++`/`--` on an unsupported target".into()),
-                }
+                let (stmts, _) = self.lower_update(u, false, ctx)?;
+                out.extend(stmts);
             }
             ast::Expr::Assign(a)
                 if matches!(a.op, ast::AssignOp::Assign)
@@ -2621,6 +2582,15 @@ impl Compiler {
             // `x ||= e`, `x &&= e`, `x ??= e`: the expression form, its value
             // dropped.
             ast::Expr::Assign(a) if matches!(a.op, ast::AssignOp::OrAssign | ast::AssignOp::AndAssign | ast::AssignOp::NullishAssign) => {
+                let e = self.lower_assign_expr(a, ctx)?;
+                out.push(Stmt::ExprStmt(e));
+            }
+            // A compound assignment to a member: its base and key evaluated
+            // once (the expression form keeps them in slots).
+            ast::Expr::Assign(a)
+                if !matches!(a.op, ast::AssignOp::Assign)
+                    && matches!(&a.left, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(_))) =>
+            {
                 let e = self.lower_assign_expr(a, ctx)?;
                 out.push(Stmt::ExprStmt(e));
             }
@@ -3150,34 +3120,8 @@ impl Compiler {
             }
             ast::Expr::Update(u) => {
                 // `place++` / `++place` used for its value.
-                let op = match u.op {
-                    ast::UpdateOp::PlusPlus => Bop::Add,
-                    ast::UpdateOp::MinusMinus => Bop::Sub,
-                };
-                let place = match &*u.arg {
-                    ast::Expr::Ident(id) => {
-                        let name = id.sym.as_str();
-                        let b = ctx
-                            .resolve_binding(name)
-                            .ok_or_else(|| format!("update of unbound variable `{name}`"))?;
-                        b.read()
-                    }
-                    ast::Expr::Member(m) => {
-                        let obj = self.lower_expr(&m.obj, ctx)?;
-                        match &m.prop {
-                            ast::MemberProp::Ident(id) => {
-                                Expr::Get(Box::new(obj), id.sym.to_string())
-                            }
-                            ast::MemberProp::Computed(c) => {
-                                let idx = self.lower_expr(&c.expr, ctx)?;
-                                Expr::Index(Box::new(obj), Box::new(idx))
-                            }
-                            ast::MemberProp::PrivateName(p) => return self.private_update(obj, &p.name, op, u.prefix, ctx),
-                        }
-                    }
-                    _ => return Err("`++`/`--` on an unsupported target".into()),
-                };
-                Ok(Expr::Update { place: Box::new(place), op, prefix: u.prefix })
+                let (stmts, v) = self.lower_update(u, true, ctx)?;
+                Ok(Expr::Seq(stmts, Box::new(v)))
             }
             ast::Expr::Assign(a) => self.lower_assign_expr(a, ctx),
             // `a, b, c`: evaluate each, the value is the last.
@@ -3374,6 +3318,78 @@ impl Compiler {
         })
     }
 
+    /// `place++` / `--place` ...: the place's base and key evaluated once, its
+    /// value read once (ToNumeric), the new value (plus or minus one, which
+    /// keeps a BigInt a BigInt) written once. The statements, and the value
+    /// (the new one for a prefix update, the old one for a postfix one;
+    /// `undefined` when `value` is false and it is not computed).
+    fn lower_update(&mut self, u: &ast::UpdateExpr, value: bool, ctx: &mut FnCtx) -> R<(Vec<Stmt>, Expr)> {
+        let op = match u.op {
+            ast::UpdateOp::PlusPlus => Bop::Add,
+            ast::UpdateOp::MinusMinus => Bop::Sub,
+        };
+        let incr = if op == Bop::Add { "inc" } else { "dec" };
+        let mut stmts = Vec::new();
+        // The place: how to read it and write it (base and key in slots).
+        enum Place {
+            Binding(Binding),
+            Global(String),
+            Prop(usize, String),
+            Index(usize, usize),
+        }
+        let place = match unparen(&u.arg) {
+            ast::Expr::Ident(id) => match ctx.resolve_binding(id.sym.as_str()) {
+                Some(b) => Place::Binding(b),
+                None => Place::Global(id.sym.to_string()),
+            },
+            ast::Expr::Member(m) => {
+                let obj = self.lower_expr(&m.obj, ctx)?;
+                match &m.prop {
+                    ast::MemberProp::PrivateName(p) => {
+                        let e = self.private_update(obj, &p.name, op, u.prefix, ctx)?;
+                        return Ok(if value { (vec![], e) } else { (vec![Stmt::ExprStmt(e)], Expr::Undefined) });
+                    }
+                    ast::MemberProp::Ident(id) => {
+                        let o = ctx.fresh_slot();
+                        stmts.push(Stmt::Let(o, obj));
+                        Place::Prop(o, id.sym.to_string())
+                    }
+                    ast::MemberProp::Computed(c) => {
+                        let o = ctx.fresh_slot();
+                        stmts.push(Stmt::Let(o, obj));
+                        let k = self.lower_expr(&c.expr, ctx)?;
+                        let ks = ctx.fresh_slot();
+                        stmts.push(Stmt::Let(ks, k));
+                        Place::Index(o, ks)
+                    }
+                }
+            }
+            _ => return Err("`++`/`--` on an unsupported target".into()),
+        };
+        let read = match &place {
+            Place::Binding(b) => b.read(),
+            Place::Global(n) => Expr::Global(n.clone()),
+            Place::Prop(o, k) => Expr::Get(Box::new(Expr::Var(*o)), k.clone()),
+            Place::Index(o, k) => Expr::Index(Box::new(Expr::Var(*o)), Box::new(Expr::Var(*k))),
+        };
+        let write = |v: Expr| match &place {
+            Place::Binding(b) => b.write(v),
+            Place::Global(n) => Stmt::SetGlobal(n.clone(), v),
+            Place::Prop(o, k) => Stmt::SetProp(Expr::Var(*o), k.clone(), v),
+            Place::Index(o, k) => Stmt::SetIndex(Expr::Var(*o), Expr::Var(*k), v),
+        };
+        let old = Expr::Opaque("tonumeric".into(), vec![read]);
+        if !value {
+            stmts.push(write(Expr::Opaque(incr.into(), vec![old])));
+            return Ok((stmts, Expr::Undefined));
+        }
+        let (o, n) = (ctx.fresh_slot(), ctx.fresh_slot());
+        stmts.push(Stmt::Let(o, old));
+        stmts.push(Stmt::Let(n, Expr::Opaque(incr.into(), vec![Expr::Var(o)])));
+        stmts.push(write(Expr::Var(n)));
+        Ok((stmts, Expr::Var(if u.prefix { n } else { o })))
+    }
+
     /// The private name `#name` here: what it is and its binding.
     fn private_binding(&self, name: &str, ctx: &FnCtx) -> R<(PrivInfo, Binding)> {
         let n = format!("#{name}");
@@ -3493,8 +3509,9 @@ impl Compiler {
         let mut stmts = vec![Stmt::Let(t, obj)];
         let (pre, cur) = self.private_get_on(t, name, ctx)?;
         stmts.extend(pre);
-        stmts.push(Stmt::Let(old, Expr::Bin(Bop::Sub, Box::new(cur), Box::new(Expr::Num(JsNum::int(0))))));
-        stmts.push(Stmt::Let(new, Expr::Bin(op, Box::new(Expr::Var(old)), Box::new(Expr::Num(JsNum::int(1))))));
+        stmts.push(Stmt::Let(old, Expr::Opaque("tonumeric".into(), vec![cur])));
+        let incr = if op == Bop::Add { "inc" } else { "dec" };
+        stmts.push(Stmt::Let(new, Expr::Opaque(incr.into(), vec![Expr::Var(old)])));
         stmts.extend(self.private_set_on(t, name, new, ctx)?);
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(if prefix { new } else { old }))))
     }
@@ -4373,7 +4390,7 @@ fn lower_lit(lit: &ast::Lit) -> R<Expr> {
         ast::Lit::Str(s) => Ok(Expr::Str(s.value.to_string_lossy().into_owned())),
         ast::Lit::Bool(b) => Ok(Expr::Bool(b.value)),
         ast::Lit::Null(_) => Ok(Expr::Null),
-        ast::Lit::BigInt(_) => Err("BigInt literals are not supported".into()),
+        ast::Lit::BigInt(b) => Ok(Expr::BigInt(b.value.to_string())),
         ast::Lit::Regex(r) => Ok(Expr::Regex(r.exp.to_string(), r.flags.to_string())),
         ast::Lit::JSXText(_) => Err("JSX is not supported".into()),
     }
