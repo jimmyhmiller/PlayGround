@@ -496,7 +496,14 @@ enum HeapObj {
     /// A function object: the code (`fid`) with its captured values, plus its
     /// own properties (`prototype` once materialized, anything assigned) and
     /// `[[Prototype]]` (a superclass for `class B extends A`).
-    Closure { fid: usize, captured: Vec<Abs>, props: Vec<Prop>, proto: Abs },
+    ///
+    /// `known` is false for a top-level function's object whose properties
+    /// and prototype this specialization cannot know: inside a residual
+    /// function's body (which runs at any time, after any changes), and in
+    /// the entry function once code that could change it has run at runtime.
+    /// Its code is still known (calls inline); every property access happens
+    /// at runtime on the residual function object.
+    Closure { fid: usize, captured: Vec<Abs>, props: Vec<Prop>, proto: Abs, known: bool },
     /// A modeled built-in value (e.g. a `TextDecoder` instance, or a bound
     /// method like `TextDecoder.decode`). `kind` selects the Rust model and
     /// `data` carries any captured static state. Built-ins fold at
@@ -510,7 +517,7 @@ impl HeapObj {
         HeapObj::Object { props, proto: INTRINSIC_PROTO }
     }
     fn closure(fid: usize, captured: Vec<Abs>) -> HeapObj {
-        HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO }
+        HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: true }
     }
     /// Every value this object holds, in a fixed order: an object's property
     /// values (a getter then a setter for an accessor) then its prototype; an
@@ -1885,6 +1892,19 @@ pub struct Js {
     fn_kinds: Vec<FnKind>,
     /// The top-level functions mentioned by `PushFunc`, ascending.
     pushed_fns: Vec<usize>,
+    /// Per function, the top-level functions its code can name, directly or
+    /// through the functions it names (transitively). Code that runs at
+    /// runtime can change exactly these functions' objects.
+    fn_reach: Vec<Vec<usize>>,
+    /// Functions whose closures have been materialized as runtime values:
+    /// runtime code (an opaque call) may call them at any time.
+    materialized_fids: std::cell::RefCell<std::collections::BTreeSet<usize>>,
+    /// Top-level functions whose object has been materialized somewhere (see
+    /// `forget_fns`).
+    exposed_fns: std::cell::RefCell<std::collections::BTreeSet<usize>>,
+    /// An accessor whose getter or setter is a modeled closure has been
+    /// materialized, so a runtime property access may run user code too.
+    escaped_accessors: std::cell::Cell<bool>,
     /// Per function, whether it is strict-mode code.
     fn_strict: Vec<bool>,
     is_recursive: Vec<bool>,
@@ -2206,6 +2226,7 @@ impl Js {
         }
 
         let is_recursive = compute_recursive(&entries, &code, program.len());
+        let fn_reach = compute_fn_reach(&entries, &code, program.len());
         let pushed_fns: Vec<usize> = {
             let set: std::collections::BTreeSet<usize> =
                 code.iter().filter_map(|i| if let Instr::PushFunc(f) = i { Some(*f) } else { None }).collect();
@@ -2243,6 +2264,10 @@ impl Js {
             arguments_slot,
             fn_kinds: program.iter().map(|f| f.kind).collect(),
             pushed_fns,
+            fn_reach,
+            materialized_fids: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+            exposed_fns: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+            escaped_accessors: std::cell::Cell::new(false),
             fn_strict: program.iter().map(|f| f.strict).collect(),
             is_recursive,
             has_try,
@@ -2386,7 +2411,9 @@ impl Js {
             fns: im::OrdMap::new(),
         };
         let mut start = start;
-        self.alloc_fn_objects(&mut start);
+        // The body runs at runtime, at any point: what the top-level
+        // functions' objects hold then is not known here.
+        self.alloc_fn_objects(&mut start, false);
         // The body is an independent program: specialize it in a clean context.
         // `residual_fn_for` can be reached *while* the caller is mid-probe or
         // mid-residual-try (e.g. `f.call(x)` inside a `try`), and the inherited
@@ -2431,15 +2458,19 @@ impl Js {
             handlers: Vec::new(),
             fns: im::OrdMap::new(),
         };
-        self.alloc_fn_objects(&mut s);
+        self.alloc_fn_objects(&mut s, true);
         s
     }
 
     /// Allocate the object of every top-level function the program mentions
     /// (see `State::fns`), in fid order.
-    fn alloc_fn_objects(&self, s: &mut State) {
+    fn alloc_fn_objects(&self, s: &mut State, known: bool) {
         for &fid in &self.pushed_fns {
-            let addr = s.alloc(HeapObj::closure(fid, Vec::new()));
+            let mut obj = HeapObj::closure(fid, Vec::new());
+            if let HeapObj::Closure { known: k, .. } = &mut obj {
+                *k = known;
+            }
+            let addr = s.alloc(obj);
             self.creation_pc.borrow_mut().insert(addr, self.code.len() + 2 * fid);
             s.fns.insert(fid, Abs::Ref(addr));
         }
@@ -2755,6 +2786,9 @@ fn lookup_prop(heap: &Heap, addr: usize, k: &str) -> Found {
     let mut cur = addr;
     for _ in 0..10_000 {
         let o = &heap[&cur];
+        if matches!(o, HeapObj::Closure { known: false, .. }) {
+            return Found::Unknown;
+        }
         if let Some(p) = o.own(k) {
             return match &p.val {
                 PVal::Data(v) => Found::Data(v.clone()),
@@ -2811,6 +2845,9 @@ fn set_resolves_statically(heap: &Heap, addr: usize, k: &str) -> bool {
     let mut cur = addr;
     for _ in 0..10_000 {
         let o = &heap[&cur];
+        if matches!(o, HeapObj::Closure { known: false, .. }) {
+            return false;
+        }
         if let Some(p) = o.own(k) {
             return matches!(p.val, PVal::Data(_)) && p.attrs & WRITABLE != 0;
         }
@@ -2842,7 +2879,7 @@ fn set_resolves_statically(heap: &Heap, addr: usize, k: &str) -> bool {
 fn delete_resolves_statically(heap: &Heap, addr: usize, k: &str) -> bool {
     match &heap[&addr] {
         o @ HeapObj::Object { .. } => o.own(k).map_or(true, |p| p.attrs & CONFIGURABLE != 0),
-        o @ HeapObj::Closure { .. } => {
+        o @ HeapObj::Closure { known: true, .. } => {
             !matches!(k, "name" | "length") && o.own(k).map_or(true, |p| p.attrs & CONFIGURABLE != 0)
         }
         _ => false,
@@ -3222,6 +3259,45 @@ fn compute_liveness(
         }
     }
     live
+}
+
+/// For each function, the top-level functions (`PushFunc` targets) its code
+/// names directly or through any function it names (`PushFunc` /
+/// `MakeClosure` edges, transitively).
+fn compute_fn_reach(entries: &[usize], code: &[Instr], nfuncs: usize) -> Vec<Vec<usize>> {
+    use std::collections::BTreeSet;
+    let mut edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nfuncs];
+    let mut pushes: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nfuncs];
+    for f in 0..nfuncs {
+        let lo = entries[f];
+        let hi = if f + 1 < nfuncs { entries[f + 1] } else { code.len() };
+        for ins in &code[lo..hi] {
+            match ins {
+                Instr::PushFunc(g) => {
+                    edges[f].insert(*g);
+                    pushes[f].insert(*g);
+                }
+                Instr::MakeClosure(g, _) => {
+                    edges[f].insert(*g);
+                }
+                _ => {}
+            }
+        }
+    }
+    (0..nfuncs)
+        .map(|f| {
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![f];
+            let mut out = BTreeSet::new();
+            while let Some(g) = stack.pop() {
+                if seen.insert(g) {
+                    out.extend(pushes[g].iter().copied());
+                    stack.extend(edges[g].iter().copied());
+                }
+            }
+            out.into_iter().collect()
+        })
+        .collect()
 }
 
 fn compute_recursive(entries: &[usize], code: &[Instr], nfuncs: usize) -> Vec<bool> {
@@ -3935,6 +4011,22 @@ impl Client for Js {
             }
             Instr::PushFunc(fid) => {
                 let v = s.fns.get(fid).cloned().expect("every mentioned top-level function has an object");
+                // Once its object has escaped, the function is the residual
+                // function object at runtime: keep calling its known code, with
+                // its properties unknown.
+                let v = match v {
+                    Abs::Ref(_) => v,
+                    _ => {
+                        let mut obj = HeapObj::closure(*fid, Vec::new());
+                        if let HeapObj::Closure { known, .. } = &mut obj {
+                            *known = false;
+                        }
+                        let fresh = s.alloc(obj);
+                        self.creation_pc.borrow_mut().insert(fresh, self.code.len() + 2 * fid);
+                        s.fns.insert(*fid, Abs::Ref(fresh));
+                        Abs::Ref(fresh)
+                    }
+                };
                 self.push(s, v)
             }
             Instr::MakeClosure(fid, ncap) => {
@@ -3976,9 +4068,25 @@ impl Client for Js {
                     let addr = *addr;
                     if let HeapObj::Closure { fid, .. } = &s.heap[&addr] {
                         if matches!(self.fn_kinds[*fid], FnKind::Normal | FnKind::ClassCtor { derived: false }) {
+                            let fid = *fid;
                             self.ensure_prototype(s, addr);
                             let proto = match lookup_prop(&s.heap, addr, "prototype") {
-                                Found::Data(p @ Abs::Ref(_)) => p,
+                                Found::Data(p @ (Abs::Ref(_) | Abs::Dyn(_))) => p,
+                                // A function whose properties are not known
+                                // here: its runtime `prototype`, read now.
+                                Found::Unknown => {
+                                    // A runtime read of the function's
+                                    // properties: it is exposed.
+                                    self.exposed_fns.borrow_mut().insert(fid);
+                                    let rfid = self.residual_fn_for(fid);
+                                    let t = self.aux_var(5, pc, 0);
+                                    let get = RExpr::Get(
+                                        Box::new(RExpr::FnRef { rfid, caps: vec![] }),
+                                        "prototype".to_string(),
+                                    );
+                                    self.emit_temp(s, t, get, pc, out);
+                                    Abs::Dyn(RExpr::Var(t))
+                                }
                                 _ => INTRINSIC_PROTO,
                             };
                             let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto });
@@ -4446,6 +4554,8 @@ impl Js {
     /// `Object.defineProperty(dst, k, descriptor)`.
     fn emit_props(&self, dst: usize, addr: usize, obj: &HeapObj, kids: &[RExpr], heap: &Heap, out: &mut Vec<Op>) {
         let (props, proto_r, skip) = match obj {
+            // The residual function object itself: nothing known to add.
+            HeapObj::Closure { known: false, .. } => return,
             HeapObj::Object { props, .. } => (props, &kids[kids.len() - 1], 0),
             HeapObj::Closure { captured, props, .. } => (props, &kids[kids.len() - 1], captured.len()),
             _ => return,
@@ -4510,6 +4620,7 @@ impl Js {
                     k += 1;
                 }
                 PVal::Accessor { .. } => {
+                    self.escaped_accessors.set(true);
                     fields.push(("get".to_string(), kids[k].clone()));
                     fields.push(("set".to_string(), kids[k + 1].clone()));
                     k += 2;
@@ -4570,7 +4681,7 @@ impl Js {
     /// read, write or `new`), which nothing can observe: every access goes
     /// through here first.
     fn ensure_prototype(&self, s: &mut State, addr: usize) {
-        let HeapObj::Closure { fid, props, .. } = &s.heap[&addr] else { return };
+        let HeapObj::Closure { fid, props, known: true, .. } = &s.heap[&addr] else { return };
         let fid = *fid;
         let kind = self.fn_kinds[fid];
         if !matches!(kind, FnKind::Normal | FnKind::ClassCtor { .. }) || props.iter().any(|p| p.key == "prototype") {
@@ -5417,6 +5528,8 @@ impl Js {
                 for a in args {
                     arg_rs.push(self.operand_rexpr(s, &a, &mut escaped, out));
                 }
+                let fids = self.runtime_reachable_fns(false);
+                self.forget_fns(s, &fids, out);
                 // A member callee read from the receiver renders as the method
                 // call `recv.m(args)` itself; any other callee with a receiver
                 // is called through `.call(recv, args)`.
@@ -5510,6 +5623,11 @@ impl Js {
             // A residual function takes its captures as leading parameters, so
             // a direct call passes them before the arguments (and a receiver
             // through `.call`).
+            // The callee runs at runtime: what it (or any escaped closure it
+            // calls) can change about top-level functions is unknown after.
+            let mut fids = self.fn_reach[fid].clone();
+            fids.extend(self.runtime_reachable_fns(false));
+            self.forget_fns(s, &fids, out);
             let fref = RExpr::FnRef { rfid, caps: vec![] };
             let mut call_args = caps;
             call_args.extend(arg_rs);
@@ -5601,6 +5719,7 @@ impl Js {
             let mut out = vec![];
             for _ in 0..10_000 {
                 let proto = match &s.heap[&cur] {
+                    HeapObj::Closure { known: false, .. } => return None,
                     HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto.clone(),
                     HeapObj::Array(_) => return Some((out, Abs::Undef)),
                     HeapObj::Builtin { .. } => return None,
@@ -5684,7 +5803,9 @@ impl Js {
                 let enumerable = method == "propertyIsEnumerable";
                 match obj {
                     HeapObj::Object { .. } | HeapObj::Closure { .. } => {
-                        if matches!(obj, HeapObj::Closure { .. }) && matches!(k.as_str(), "name" | "length" | "prototype") {
+                        if matches!(obj, HeapObj::Closure { known: false, .. })
+                            || matches!(obj, HeapObj::Closure { .. }) && matches!(k.as_str(), "name" | "length" | "prototype")
+                        {
                             return None;
                         }
                         Some(Abs::Bool(obj.own(&k).is_some_and(|p| !enumerable || p.attrs & ENUMERABLE != 0)))
@@ -5737,6 +5858,58 @@ impl Js {
             "valueOf" => Some(this.clone()),
             _ => None,
         }
+    }
+
+    /// Before runtime code runs that may change top-level function objects
+    /// (`fids`), hand what this specialization knows about them to the
+    /// runtime: a function object with properties is materialized onto its
+    /// residual function (and its modeled objects escape), and every one of
+    /// them becomes `known: false` from here on (calls still inline; property
+    /// accesses happen at runtime).
+    fn forget_fns(&self, s: &mut State, fids: &[usize], out: &mut Vec<Op>) {
+        for &fid in fids {
+            // Runtime code can read or change a top-level function's object
+            // only once it has been materialized somewhere (any property
+            // access to it in residual code materializes it first). Until
+            // then this specialization's view of it stays exact.
+            if !self.exposed_fns.borrow().contains(&fid) {
+                continue;
+            }
+            let Some(Abs::Ref(addr)) = s.fns.get(&fid).cloned() else { continue };
+            let (has_props, known) = match &s.heap[&addr] {
+                HeapObj::Closure { props, proto, known, .. } => (!props.is_empty() || *proto != INTRINSIC_PROTO, *known),
+                _ => continue,
+            };
+            if !known {
+                continue;
+            }
+            if has_props {
+                self.escape(s, addr, &mut std::collections::HashSet::new(), out);
+                let mut obj = HeapObj::closure(fid, Vec::new());
+                if let HeapObj::Closure { known, .. } = &mut obj {
+                    *known = false;
+                }
+                let fresh = s.alloc(obj);
+                self.creation_pc.borrow_mut().insert(fresh, self.code.len() + 2 * fid);
+                s.fns.insert(fid, Abs::Ref(fresh));
+            } else if let Some(HeapObj::Closure { known, .. }) = s.heap.get_mut(&addr) {
+                *known = false;
+            }
+        }
+    }
+
+    /// The top-level functions runtime code may have changed once an opaque
+    /// call (or, with `accessors`, a runtime property access) returns: those
+    /// reachable from any closure materialized so far.
+    fn runtime_reachable_fns(&self, accessors: bool) -> Vec<usize> {
+        if accessors && !self.escaped_accessors.get() {
+            return Vec::new();
+        }
+        let mut out = std::collections::BTreeSet::new();
+        for &f in self.materialized_fids.borrow().iter() {
+            out.extend(self.fn_reach[f].iter().copied());
+        }
+        out.into_iter().collect()
     }
 
     /// Hand a call's result `v` to the caller per `ret` (a call that completed
@@ -5937,6 +6110,10 @@ impl Js {
                 let caps: Vec<RExpr> =
                     captured.iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
                 let rfid = self.residual_fn_for(fid);
+                self.materialized_fids.borrow_mut().insert(fid);
+                if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
+                    self.exposed_fns.borrow_mut().insert(fid);
+                }
                 out.push(Op::Assign { var: dst, expr: RExpr::FnRef { rfid, caps } });
                 let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
                 self.emit_props(dst, addr, &o, &kids, heap, out);
@@ -6033,6 +6210,10 @@ impl Js {
                     .map(|c| self.mat_value(c, heap, shells, fills, seen))
                     .collect();
                 let rfid = self.residual_fn_for(fid);
+                self.materialized_fids.borrow_mut().insert(fid);
+                if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
+                    self.exposed_fns.borrow_mut().insert(fid);
+                }
                 fills.push(Op::Assign { var: dst, expr: RExpr::FnRef { rfid, caps } });
                 let kids: Vec<RExpr> =
                     o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
