@@ -392,7 +392,11 @@ impl Compiler {
                 nparams,
                 slot_names: vec![],
                 arguments_slot,
-                kind: FnKind::Normal,
+                kind: if self.decls[i].function.as_ref().is_some_and(|f| f.is_generator) {
+                    FnKind::Generator
+                } else {
+                    FnKind::Normal
+                },
                 strict: self.decls[i].strict,
                 body,
             });
@@ -1072,8 +1076,9 @@ impl Compiler {
                         ast::MethodKind::Getter => "get ",
                         ast::MethodKind::Setter => "set ",
                     });
+                    let mkind = if m.function.is_generator { FnKind::Generator } else { FnKind::Method };
                     let (fid, caps) =
-                        self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Method).strict(true).named(fname))?;
+                        self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(mkind).strict(true).named(fname))?;
                     let func = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
                     ctx.pop();
                     let def = match m.kind {
@@ -1163,7 +1168,12 @@ impl Compiler {
                 None => return Err(format!("function `{name}` without a body")),
             };
             let (fid, captures) =
-                self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Normal).named(name.clone()))?;
+                self.lift_arrow(
+                    &params,
+                    ArrowBody::BlockOwned(body),
+                    ctx,
+                    LiftOpts::new(if f.function.is_generator { FnKind::Generator } else { FnKind::Normal }).named(name.clone()),
+                )?;
             let caps = self.capture_exprs(&captures, ctx)?;
             let closure = Expr::Closure(fid, caps);
             let b = ctx
@@ -2035,7 +2045,8 @@ impl Compiler {
                                 let key = self.lower_prop_key(&m.key, ctx)?;
                                 let params: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
                                 let body = m.function.body.as_ref().map(|b| b.stmts.clone()).unwrap_or_default();
-                                let (fid, caps) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(FnKind::Method).named(method_name(&key, "")))?;
+                                let mkind = if m.function.is_generator { FnKind::Generator } else { FnKind::Method };
+                                let (fid, caps) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, LiftOpts::new(mkind).named(method_name(&key, "")))?;
                                 let value = Expr::Closure(fid, self.capture_exprs(&caps, ctx)?);
                                 defs.push(PropDef::Data { key, value, attrs: DEFAULT_ATTRS });
                             }
@@ -2103,7 +2114,8 @@ impl Compiler {
                     {
                         let hint = ctx.name_hint.take().unwrap_or_default();
                         let name = f.ident.as_ref().map(|i| i.sym.to_string()).unwrap_or(hint);
-                        self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx, LiftOpts::new(FnKind::Normal).named(name))?
+                        let kind = if f.function.is_generator { FnKind::Generator } else { FnKind::Normal };
+                        self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx, LiftOpts::new(kind).named(name))?
                     };
                 let caps = self.capture_exprs(&captures, ctx)?;
                 Ok(Expr::Closure(fid, caps))
@@ -2156,6 +2168,44 @@ impl Compiler {
                 })
             }
             ast::Expr::MetaProp(m) if matches!(m.kind, ast::MetaPropKind::NewTarget) => Ok(Expr::NewTarget),
+            ast::Expr::Yield(y) if !y.delegate => {
+                let v = match &y.arg {
+                    Some(e) => self.lower_expr(e, ctx)?,
+                    None => Expr::Undefined,
+                };
+                Ok(Expr::Yield(Box::new(v)))
+            }
+            // `yield* e`: yield each value of `e`'s iterator, passing what each
+            // `next(v)` brings back into the inner iterator; the value is the
+            // inner iterator's return value.
+            ast::Expr::Yield(y) => {
+                let inner = self.lower_expr(y.arg.as_ref().ok_or("`yield*` without an operand")?, ctx)?;
+                let it = ctx.fresh_slot();
+                let received = ctx.fresh_slot();
+                let r = ctx.fresh_slot();
+                let result = ctx.fresh_slot();
+                let stmts = vec![
+                    Stmt::Let(it, Expr::GetIter(Box::new(inner))),
+                    Stmt::Let(received, Expr::Undefined),
+                    Stmt::Let(result, Expr::Undefined),
+                    Stmt::While(
+                        Expr::Bool(true),
+                        vec![
+                            Stmt::Let(
+                                r,
+                                Expr::Call(Box::new(Expr::Get(Box::new(Expr::Var(it)), "next".into())), vec![Expr::Var(received)]),
+                            ),
+                            Stmt::If(
+                                Expr::Get(Box::new(Expr::Var(r)), "done".into()),
+                                vec![Stmt::Set(result, Expr::Get(Box::new(Expr::Var(r)), "value".into())), Stmt::Break],
+                                vec![],
+                            ),
+                            Stmt::Set(received, Expr::Yield(Box::new(Expr::Get(Box::new(Expr::Var(r)), "value".into())))),
+                        ],
+                    ),
+                ];
+                Ok(Expr::Seq(stmts, Box::new(Expr::Var(result))))
+            }
             ast::Expr::Update(u) => {
                 // `place++` / `++place` used for its value.
                 let op = match u.op {

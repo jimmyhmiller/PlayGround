@@ -149,6 +149,9 @@ pub enum Expr {
     /// `IteratorClose(it)`: call `it.return()` if the iterator has one (a
     /// loop or pattern that stops before the iterator is done).
     IterClose(Box<Expr>),
+    /// `yield e` in a generator: suspend with `e`; the value is what the
+    /// resuming `next(v)` passes.
+    Yield(Box<Expr>),
 }
 
 /// A property key in a definition: static, or computed at runtime.
@@ -302,6 +305,9 @@ pub enum FnKind {
     /// A class constructor: may only be called with `new`; `derived` when the
     /// class has an `extends` clause (then `this` is bound by `super(...)`).
     ClassCtor { derived: bool },
+    /// A generator function (`function*`): a call creates a generator object
+    /// holding the suspended activation; `next()` runs it to the next `yield`.
+    Generator,
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +381,8 @@ enum Instr {
     GetIter,
     /// `[iterator] -> []`: `IteratorClose`.
     IterClose,
+    /// `[v] -> [received]`: suspend the generator activation with `v`.
+    Yield,
     /// `recv.m(args)`: pops the args, the method value and the receiver below
     /// it (pushed by `Dup` before the member read), and calls with
     /// `this = recv`.
@@ -594,7 +602,16 @@ enum HeapObj {
     /// specialization time when their inputs are static; they have no residual
     /// form, so one reaching a runtime (escape) context is a hard error.
     Builtin { kind: String, data: Vec<Abs> },
+    /// A generator object: its suspended activation (`None` while running or
+    /// once completed) and state (`GEN_START`, `GEN_SUSPENDED`, `GEN_RUNNING`,
+    /// `GEN_DONE`). Its prototype is `%GeneratorPrototype%`.
+    Generator { frame: Option<Box<Frame>>, state: u8 },
 }
+
+const GEN_START: u8 = 0;
+const GEN_SUSPENDED: u8 = 1;
+const GEN_RUNNING: u8 = 2;
+const GEN_DONE: u8 = 3;
 
 impl HeapObj {
     fn object(props: Vec<Prop>) -> HeapObj {
@@ -632,6 +649,11 @@ impl HeapObj {
                 props(ps, &mut out);
                 out.push(proto);
             }
+            HeapObj::Generator { frame, .. } => {
+                if let Some(f) = frame {
+                    out.extend(f.values());
+                }
+            }
         }
         out
     }
@@ -659,6 +681,11 @@ impl HeapObj {
                 out.extend(captured.iter_mut());
                 props(ps, &mut out);
                 out.push(proto);
+            }
+            HeapObj::Generator { frame, .. } => {
+                if let Some(f) = frame {
+                    out.extend(f.values_mut());
+                }
             }
         }
         out
@@ -745,6 +772,9 @@ struct Frame {
     /// activation (and the parent constructors `super(...)` runs); otherwise
     /// `undefined`.
     new_target: Abs,
+    /// In a running generator activation, its generator object (where a
+    /// `yield` suspends it and a `return` completes it); otherwise `undefined`.
+    generator: Abs,
 }
 
 /// How a returning activation hands its value to the caller.
@@ -770,6 +800,7 @@ impl Frame {
             .chain(self.ostack.iter())
             .chain(std::iter::once(&self.this))
             .chain(std::iter::once(&self.new_target))
+            .chain(std::iter::once(&self.generator))
     }
     fn values_mut(&mut self) -> impl Iterator<Item = &mut Abs> {
         self.locals
@@ -777,6 +808,7 @@ impl Frame {
             .chain(self.ostack.iter_mut())
             .chain(std::iter::once(&mut self.this))
             .chain(std::iter::once(&mut self.new_target))
+            .chain(std::iter::once(&mut self.generator))
     }
 }
 impl PartialEq for Frame {
@@ -788,6 +820,7 @@ impl PartialEq for Frame {
             && self.this == o.this
             && self.ret == o.ret
             && self.new_target == o.new_target
+            && self.generator == o.generator
     }
 }
 impl Eq for Frame {}
@@ -800,6 +833,7 @@ impl std::hash::Hash for Frame {
         self.this.hash(h);
         self.ret.hash(h);
         self.new_target.hash(h);
+        self.generator.hash(h);
     }
 }
 
@@ -1121,6 +1155,10 @@ fn analyze_loop_mutations(
                 stack.push(None);
             }
             Instr::IterClose => popn!(1),
+            Instr::Yield => {
+                popn!(1);
+                stack.push(None);
+            }
             Instr::JmpIfFalsy(_) => popn!(1),
             Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::PopHandler => {}
         }
@@ -1307,6 +1345,10 @@ fn analyze_dispatch_drivers(
             }
             Instr::IterClose => {
                 let _ = pop!();
+            }
+            Instr::Yield => {
+                let _ = pop!();
+                stack.push(Ent::default());
             }
             Instr::SetPropOp(_) | Instr::PushArr | Instr::DeleteIndexOp => {
                 let _ = pop!();
@@ -1912,6 +1954,10 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
             compile_expr(e, code, aux);
             code.push(Instr::IterClose);
             code.push(Instr::PushUndef);
+        }
+        Expr::Yield(e) => {
+            compile_expr(e, code, aux);
+            code.push(Instr::Yield);
         }
         Expr::Update { place, op, prefix } => compile_update(place, *op, *prefix, code, aux),
     }
@@ -2720,6 +2766,7 @@ impl Js {
                 ret: RetMode::Value,
                 // The runtime `new.target` meta-property.
                 new_target: Abs::Dyn(RExpr::Global("new.target".to_string())),
+                generator: Abs::Undef,
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -2769,6 +2816,7 @@ impl Js {
                 this: Abs::Dyn(RExpr::This),
                 ret: RetMode::Value,
                 new_target: Abs::Undef,
+                generator: Abs::Undef,
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -3138,6 +3186,16 @@ fn lookup_prop(heap: &Heap, addr: usize, k: &str) -> Found {
                 };
             }
             HeapObj::Builtin { .. } => return Found::Unknown,
+            // `%GeneratorPrototype%` (next/return/throw, served by `GetProp`),
+            // `%IteratorPrototype%` (its helpers) and `Object.prototype`.
+            HeapObj::Generator { .. } => {
+                let iterator_helper = matches!(
+                    k,
+                    "next" | "return" | "throw" | "map" | "filter" | "take" | "drop" | "flatMap" | "reduce"
+                        | "toArray" | "forEach" | "some" | "every" | "find" | "constructor"
+                );
+                return if iterator_helper || is_object_proto_member(k) { Found::Unknown } else { Found::Missing };
+            }
         };
         match proto {
             Abs::Null => return Found::Missing,
@@ -3913,28 +3971,29 @@ impl Client for Js {
             }
             Instr::Throw => {
                 let v = s.top_mut().ostack.pop().unwrap();
-                match s.handlers.pop() {
-                    // Transfer to the nearest handler: unwind inlined frames,
-                    // restore that frame's operand stack, bind the exception, and
-                    // jump to the catch. This becomes ordinary control flow.
-                    Some(h) => {
-                        s.frames.truncate(h.frame_depth);
-                        let f = s.frames.last_mut().unwrap();
-                        f.ostack.truncate(h.ostack_depth);
-                        if let Some(slot) = h.exc_slot {
-                            f.locals[slot] = v;
-                        }
-                        f.pc = h.catch_pc;
-                        Step::Continue
-                    }
-                    // No handler on this path: the exception is uncaught.
-                    None => {
-                        let heap = s.heap.clone();
-                        let r = self.materialize_value(&v, &heap, out);
-                        out.push(Op::Throw(r));
-                        Step::Halt
-                    }
+                self.do_throw(s, v, out)
+            }
+            Instr::Yield => {
+                let v = s.top_mut().ostack.pop().unwrap();
+                let Abs::Ref(g) = s.top().generator.clone() else {
+                    panic!("`yield` outside a running generator activation");
+                };
+                let depth = s.frames.len();
+                if s.handlers.iter().any(|h| h.frame_depth >= depth) {
+                    panic!("`yield` inside `try` is not supported yet");
                 }
+                // Suspend: the activation goes back into its generator object
+                // (resuming after the `yield`, where `next(v)` pushes `v`).
+                let mut f = s.frames.pop().unwrap();
+                f.pc += 1;
+                f.generator = Abs::Undef;
+                if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(&g) {
+                    *frame = Some(Box::new(f));
+                    *state = GEN_SUSPENDED;
+                }
+                let r = self.iter_result(s, v, false, pc);
+                s.top_mut().ostack.push(r);
+                Step::Continue
             }
             Instr::Load(slot) => {
                 let v = s.top().locals[*slot].clone();
@@ -4117,6 +4176,15 @@ impl Client for Js {
                         self.ensure_prototype(s, addr);
                     }
                     let needs_escape = match &s.heap[&addr] {
+                        // A generator's `next`/`return`/`throw`.
+                        HeapObj::Generator { .. } if matches!(k.as_str(), "next" | "return" | "throw") => {
+                            let b = s.alloc(HeapObj::Builtin { kind: format!("Generator.prototype.{k}"), data: vec![] });
+                            return self.push(s, Abs::Ref(b));
+                        }
+                        HeapObj::Generator { .. } => match lookup_prop(&s.heap, addr, k) {
+                            Found::Missing => return self.push(s, Abs::Undef),
+                            _ => true,
+                        },
                         HeapObj::Array(_) => {
                             // `length` stays modeled. The mutating accessors we
                             // model (`pop`, `shift`) become a bound-array-method
@@ -4717,8 +4785,11 @@ impl Client for Js {
                             data: vec![v.clone(), Abs::Num(JsNum::int(0)), Abs::Str(mode.into()), Abs::Num(JsNum::int(0))],
                         })
                     }
-                    // An iterator is its own iterable.
-                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Builtin { kind, .. } if is_iterator_kind(kind)) => {
+                    // An iterator (a generator too) is its own iterable.
+                    Abs::Ref(a)
+                        if matches!(&s.heap[a], HeapObj::Builtin { kind, .. } if is_iterator_kind(kind))
+                            || matches!(&s.heap[a], HeapObj::Generator { .. }) =>
+                    {
                         return self.push(s, v);
                     }
                     _ => None,
@@ -4744,6 +4815,14 @@ impl Client for Js {
                 match &it {
                     // Array and string iterators have no `return`.
                     Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Builtin { kind, .. } if is_iterator_kind(kind)) => {}
+                    // A generator's `return()`: it completes (no `finally` runs).
+                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Generator { state, .. } if *state != GEN_RUNNING) => {
+                        let a = *a;
+                        if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(&a) {
+                            *frame = None;
+                            *state = GEN_DONE;
+                        }
+                    }
                     _ => {
                         let mut escaped = std::collections::HashSet::new();
                         let it_r = self.operand_rexpr(s, &it, &mut escaped, out);
@@ -4985,6 +5064,16 @@ impl Client for Js {
                 let depth = s.frames.len();
                 s.handlers.retain(|h| h.frame_depth < depth);
                 let f = s.frames.pop().unwrap();
+                if let Abs::Ref(g) = &f.generator {
+                    // A generator's `return`: it completes with `{value, done: true}`.
+                    if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(g) {
+                        *frame = None;
+                        *state = GEN_DONE;
+                    }
+                    let r = self.iter_result(s, v, true, pc);
+                    s.top_mut().ostack.push(r);
+                    return Step::Continue;
+                }
                 if s.frames.is_empty() {
                     let r = self.materialize_value(&v, &s.heap, out);
                     out.push(Op::Return(r));
@@ -5277,6 +5366,14 @@ impl Js {
                 (HeapObj::Object { .. }, HeapObj::Object { .. }) | (HeapObj::Closure { .. }, HeapObj::Closure { .. }) => {
                     obj_cell_labels(s) == obj_cell_labels(c)
                 }
+                // A generator that moved to another suspension point (or
+                // finished) made static progress.
+                (HeapObj::Generator { frame: f1, state: s1 }, HeapObj::Generator { frame: f2, state: s2 }) => {
+                    if s1 != s2 || f1.as_ref().map(|f| f.pc) != f2.as_ref().map(|f| f.pc) {
+                        return true;
+                    }
+                    f1.as_ref().map(|f| f.values().count()) == f2.as_ref().map(|f| f.values().count())
+                }
                 _ => false,
             };
             if same_shape
@@ -5303,6 +5400,7 @@ impl Js {
                     obj_cell_labels(s) != obj_cell_labels(c)
                 }
                 (HeapObj::Builtin { kind: k1, data: d1 }, HeapObj::Builtin { kind: k2, data: d2 }) => k1 != k2 || d1.len() != d2.len(),
+                (HeapObj::Generator { .. }, HeapObj::Generator { .. }) => false,
                 _ => true,
             };
             if differs {
@@ -6265,6 +6363,57 @@ impl Js {
                 }
             }
         }
+        // `next` / `return` / `throw` of a modeled generator.
+        if let (Abs::Ref(addr), Abs::Ref(g)) = (&callee, &this) {
+            if let (HeapObj::Builtin { kind, .. }, HeapObj::Generator { frame, state }) = (&s.heap[addr], &s.heap[g]) {
+                if let Some(m) = kind.strip_prefix("Generator.prototype.") {
+                    let (m, g, frame, state) = (m.to_string(), *g, frame.clone(), *state);
+                    let arg = args.first().cloned().unwrap_or(Abs::Undef);
+                    s.top_mut().pc += 1;
+                    let done = |s: &mut State| {
+                        if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(&g) {
+                            *frame = None;
+                            *state = GEN_DONE;
+                        }
+                    };
+                    match (m.as_str(), state) {
+                        (_, GEN_RUNNING) => panic!("a generator resumed while it is running (a TypeError) is not supported"),
+                        ("next", GEN_DONE) | ("return", _) => {
+                            // (No `finally` to run: `return` just completes.)
+                            done(s);
+                            let v = if m == "return" { arg } else { Abs::Undef };
+                            let r = self.iter_result(s, v, true, pc);
+                            self.finish_call(s, r, Abs::Undef, ret, pc, out);
+                            return Step::Continue;
+                        }
+                        ("throw", GEN_DONE) | ("throw", GEN_START) => {
+                            done(s);
+                            return self.do_throw(s, arg, out);
+                        }
+                        (_, _) => {
+                            // Resume the activation; `next(v)` makes the paused
+                            // `yield` evaluate to `v`, `throw(e)` throws there.
+                            let mut f = *frame.expect("a suspended generator has its activation");
+                            f.generator = Abs::Ref(g);
+                            f.ret = ret;
+                            if let Some(HeapObj::Generator { frame, state }) = s.heap.get_mut(&g) {
+                                *frame = None;
+                                *state = GEN_RUNNING;
+                            }
+                            let resume_with = state == GEN_SUSPENDED;
+                            s.frames.push(f);
+                            if m == "throw" {
+                                return self.do_throw(s, arg, out);
+                            }
+                            if resume_with {
+                                s.top_mut().ostack.push(arg);
+                            }
+                            return Step::Continue;
+                        }
+                    }
+                }
+            }
+        }
         // A method of a modeled Map/Set.
         if let (Abs::Ref(addr), Abs::Ref(recv)) = (&callee, &this) {
             if let (HeapObj::Builtin { kind: mk, .. }, HeapObj::Builtin { kind: ck, .. }) = (&s.heap[addr], &s.heap[recv]) {
@@ -6651,6 +6800,12 @@ impl Js {
         if dynamic_recursion && std::env::var_os("RESID_DEBUG").is_some() {
             eprintln!("[RESID] {} depth={}", self.names[fid], s.frames.len());
         }
+        if (self.has_try[fid] || dynamic_recursion) && self.fn_kinds[fid] == FnKind::Generator {
+            panic!(
+                "a generator function that would become a residual function (it contains `try`, or recurses \
+                 under runtime control) is not supported yet: residual generators are not implemented"
+            );
+        }
         if self.has_try[fid] || dynamic_recursion {
             self.forbid_residual_in_try(s, "a call to a residual function");
             self.freeze_before_opaque_call(s, pc, out);
@@ -6745,6 +6900,26 @@ impl Js {
         // An arrow's `this` is lexical (captured by the lowerer); calling it
         // passes none.
         let this = if self.fn_kinds[fid] == FnKind::Arrow { Abs::Undef } else { this };
+        // Calling a generator function creates its generator object, holding
+        // the activation suspended at the start.
+        if self.fn_kinds[fid] == FnKind::Generator {
+            let frame = Frame {
+                pc: self.entries[fid],
+                func: fid,
+                locals,
+                ostack: Vec::new(),
+                dyn_ctl,
+                entry_skel,
+                this,
+                ret: RetMode::Value,
+                new_target: Abs::Undef,
+                generator: Abs::Undef,
+            };
+            let g = s.alloc(HeapObj::Generator { frame: Some(Box::new(frame)), state: GEN_START });
+            self.creation_pc.borrow_mut().insert(g, pc);
+            self.finish_call(s, Abs::Ref(g), Abs::Undef, ret, pc, out);
+            return Step::Continue;
+        }
         s.frames.push(Frame {
             pc: self.entries[fid],
             func: fid,
@@ -6755,6 +6930,7 @@ impl Js {
             this,
             ret,
             new_target,
+            generator: Abs::Undef,
         });
         Step::Continue
     }
@@ -6775,7 +6951,7 @@ impl Js {
             let mut out = vec![];
             for _ in 0..10_000 {
                 let proto = match &s.heap[&cur] {
-                    HeapObj::Closure { known: false, .. } => return None,
+                    HeapObj::Closure { known: false, .. } | HeapObj::Generator { .. } => return None,
                     HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto.clone(),
                     HeapObj::Array(_) => return Some((out, Abs::Undef)),
                     HeapObj::Builtin { .. } => return None,
@@ -7343,7 +7519,7 @@ impl Js {
                 }
                 match &s.heap[a] {
                     HeapObj::Closure { .. } => return Some(false),
-                    HeapObj::Builtin { .. } => return None,
+                    HeapObj::Builtin { .. } | HeapObj::Generator { .. } => return None,
                     HeapObj::Array(xs) => {
                         // (Arrays have no own `toJSON`; `Array.prototype` has none.)
                         stack.push(*a);
@@ -7435,7 +7611,7 @@ impl Js {
                             None => Some(Abs::Bool(false)),
                         }
                     }
-                    HeapObj::Builtin { .. } => None,
+                    HeapObj::Builtin { .. } | HeapObj::Generator { .. } => None,
                 }
             }
             "isPrototypeOf" => {
@@ -7462,6 +7638,7 @@ impl Js {
                 None
             }
             "toString" => match obj {
+                HeapObj::Generator { .. } => Some(Abs::Str("[object Generator]".into())),
                 HeapObj::Array(_) => Some(Abs::Str("[object Array]".into())),
                 HeapObj::Closure { .. } => Some(Abs::Str("[object Function]".into())),
                 // (`Symbol.toStringTag` is not modeled; a modeled object has none.)
@@ -7890,6 +8067,37 @@ impl Js {
         Err((callee, args))
     }
 
+    /// `throw v`: transfer to the nearest handler (unwinding inlined frames,
+    /// restoring that frame's operand stack, binding the exception) as
+    /// ordinary control flow, or, with none on this path, an uncaught throw.
+    fn do_throw(&self, s: &mut State, v: Abs, out: &mut Vec<Op>) -> Step<Js> {
+        match s.handlers.pop() {
+            Some(h) => {
+                s.frames.truncate(h.frame_depth);
+                let f = s.frames.last_mut().unwrap();
+                f.ostack.truncate(h.ostack_depth);
+                if let Some(slot) = h.exc_slot {
+                    f.locals[slot] = v;
+                }
+                f.pc = h.catch_pc;
+                Step::Continue
+            }
+            None => {
+                let heap = s.heap.clone();
+                let r = self.materialize_value(&v, &heap, out);
+                out.push(Op::Throw(r));
+                Step::Halt
+            }
+        }
+    }
+
+    /// A fresh `{value, done}` iterator result object.
+    fn iter_result(&self, s: &mut State, value: Abs, done: bool, pc: usize) -> Abs {
+        let r = s.alloc(HeapObj::object(vec![Prop::data("value".into(), value), Prop::data("done".into(), Abs::Bool(done))]));
+        self.creation_pc.borrow_mut().insert(r, pc);
+        Abs::Ref(r)
+    }
+
     /// Hand a call's result `v` to the caller per `ret` (a call that completed
     /// without pushing a frame: residual or opaque).
     fn finish_call(&self, s: &mut State, v: Abs, this: Abs, ret: RetMode, pc: usize, out: &mut Vec<Op>) {
@@ -8062,6 +8270,10 @@ impl Js {
         seen: &mut HashMap<usize, usize>,
     ) {
         match &heap[&addr] {
+            HeapObj::Generator { .. } => panic!(
+                "a generator object reaching runtime code (returned, stored in a runtime value, or used \
+                 under a loop the specializer generalizes) is not supported yet: residual generators are not implemented"
+            ),
             o @ HeapObj::Object { props, .. } if o.is_plain_object() => {
                 let rf: Vec<(String, RExpr)> = props
                     .clone()
@@ -8199,6 +8411,10 @@ impl Js {
         seen: &mut HashMap<usize, usize>,
     ) {
         match &heap[&addr] {
+            HeapObj::Generator { .. } => panic!(
+                "a generator object reaching runtime code (returned, stored in a runtime value, or used \
+                 under a loop the specializer generalizes) is not supported yet: residual generators are not implemented"
+            ),
             o @ HeapObj::Object { proto, .. } => {
                 let o = o.clone();
                 if o.is_plain_object() {
@@ -8349,6 +8565,7 @@ impl Js {
                 HeapObj::Object { props, .. } => format!("Object{:?}", props.iter().map(|p| p.key.clone()).collect::<Vec<_>>()),
                 HeapObj::Array(e) => format!("Array[{}]", e.len()),
                 HeapObj::Closure { fid, .. } => format!("Closure(fid={fid})"),
+                HeapObj::Generator { .. } => "Generator".to_string(),
                 HeapObj::Builtin { kind, .. } => format!("Builtin({kind})"),
             };
             eprintln!(
@@ -8861,6 +9078,7 @@ impl Js {
                                         Some(HeapObj::Object { .. }) => "obj",
                                         Some(HeapObj::Array(_)) => "arr",
                                         Some(HeapObj::Closure { .. }) => "clo",
+                                        Some(HeapObj::Generator { .. }) => "gen",
                                         Some(HeapObj::Builtin { .. }) => "bui",
                                         None => "?",
                                     }
@@ -9645,7 +9863,8 @@ impl Js {
                 | Instr::SuperCallSpread
                 | Instr::PushNewTarget
                 | Instr::GetIter
-                | Instr::IterClose => panic!(
+                | Instr::IterClose
+                | Instr::Yield => panic!(
                     "the Rust reference interpreter does not model property definitions or \
                      prototypes; validate such programs with the Node oracle"
                 ),
@@ -9985,6 +10204,7 @@ fn canonicalize_state(s: &State) -> State {
             this: remap(&f.this),
             ret: f.ret,
             new_target: remap(&f.new_target),
+            generator: remap(&f.generator),
         })
         .collect();
     State {
