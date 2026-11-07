@@ -277,6 +277,9 @@ pub struct FuncDef {
     pub ncaptured: usize,
     /// how many slots after captures are parameters
     pub nparams: usize,
+    /// The function's `length`: its parameters before the first one with a
+    /// default value or a rest parameter (ExpectedArgumentCount).
+    pub length: usize,
     #[allow(dead_code)] // documentation for demo readers
     pub slot_names: Vec<&'static str>,
     /// If this function references `arguments`, the slot the lowerer reserved
@@ -2285,6 +2288,8 @@ pub struct Js {
     arguments_slot: Vec<Option<usize>>,
     /// Per function, its kind (how it binds `this`, whether `new` applies).
     fn_kinds: Vec<FnKind>,
+    /// Each function's JS `length`.
+    lengths: Vec<usize>,
     /// The top-level functions mentioned by `PushFunc`, ascending.
     pushed_fns: Vec<usize>,
     /// Self-hosted array methods (`__pe_Array_<m>` in the prelude), by name.
@@ -2463,6 +2468,11 @@ pub struct ResidualFn {
     pub body: Program<Op, Cond>,
     /// The function's JS `name` (what `f.name` reads in the original).
     pub js_name: String,
+    /// The function's JS `length`.
+    pub js_length: usize,
+    /// What kind of function it is (whether it can be constructed, how it
+    /// binds `this`).
+    pub kind: FnKind,
     /// The function is materialized as a runtime value somewhere (so its
     /// residual form needs its `name`, and a factory when it captures).
     pub used_as_value: bool,
@@ -2707,6 +2717,7 @@ impl Js {
             nparams,
             arguments_slot,
             fn_kinds: program.iter().map(|f| f.kind).collect(),
+            lengths: program.iter().map(|f| f.length).collect(),
             pushed_fns,
             array_prelude: program
                 .iter()
@@ -2824,6 +2835,8 @@ impl Js {
             nparams: self.nparams[fid],
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
             js_name: self.names[fid].clone(),
+            js_length: self.lengths[fid],
+            kind: self.fn_kinds[fid],
             used_as_value: false,
             generator: self.fn_kinds[fid] == FnKind::Generator,
         });
@@ -11066,10 +11079,21 @@ pub fn rexpr_is_ref_like(e: &RExpr) -> bool {
 
 /// Render `base.key`, parenthesizing the base only when needed.
 pub fn render_get(base: &RExpr, base_str: String, key: &str) -> String {
-    if rexpr_is_ref_like(base) {
-        format!("{base_str}.{key}")
+    let b = if rexpr_is_ref_like(base) { base_str } else { format!("({base_str})") };
+    format!("{b}{}", member_suffix(key))
+}
+
+/// `.key` for a key that is an IdentifierName, else `["key"]`.
+pub fn member_suffix(key: &str) -> String {
+    let mut cs = key.chars();
+    let ident = matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if ident {
+        format!(".{key}")
     } else {
-        format!("({base_str}).{key}")
+        let mut q = String::new();
+        json_quote(key, &mut q);
+        format!("[{q}]")
     }
 }
 
@@ -11219,6 +11243,7 @@ mod tests {
             nslots: 2,
             ncaptured: 0,
             nparams: 2,
+            length: 2,
             slot_names: vec!["node", "env"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11276,6 +11301,7 @@ mod tests {
             nslots: 1,
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["input"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11314,6 +11340,7 @@ mod tests {
             nslots: 2,
             ncaptured: 0,
             nparams: 2,
+            length: 2,
             slot_names: vec!["node", "env"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11377,6 +11404,7 @@ mod tests {
             nslots: 1,
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["input"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11422,6 +11450,7 @@ mod tests {
             nslots: 2, // slot 0 = x (input), slot 1 = r
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["x", "r"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11465,6 +11494,7 @@ mod tests {
             nslots: 1,
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["a"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11505,6 +11535,7 @@ mod tests {
             nslots: 1,
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["x"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11516,6 +11547,7 @@ mod tests {
             nslots: 4,
             ncaptured: 0,
             nparams: 2,
+            length: 2,
             slot_names: vec!["xs", "f", "result", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11538,6 +11570,7 @@ mod tests {
             nslots: 1,
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["a"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11579,6 +11612,7 @@ mod tests {
             nslots: 3,
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["n", "r", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11627,6 +11661,7 @@ mod tests {
             nslots: 1,
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["x"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11638,6 +11673,7 @@ mod tests {
             nslots: 4,
             ncaptured: 0,
             nparams: 2,
+            length: 2,
             slot_names: vec!["xs", "pred", "result", "i"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11665,6 +11701,7 @@ mod tests {
             nslots: 1,
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["a"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11802,6 +11839,7 @@ mod tests {
             nslots: 8,
             ncaptured: 0,
             nparams: 6,
+            length: 6,
             slot_names: vec!["node", "tape", "ptr", "out", "input", "inptr", "i", "r"],
             arguments_slot: None,
             kind: FnKind::Normal,
@@ -11876,6 +11914,7 @@ mod tests {
             nslots: 5,
             ncaptured: 0,
             nparams: 1,
+            length: 1,
             slot_names: vec!["input", "tape", "out", "input_arr", "r"],
             arguments_slot: None,
             kind: FnKind::Normal,

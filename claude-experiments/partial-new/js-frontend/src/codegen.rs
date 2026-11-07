@@ -11,8 +11,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use partial::js::{
-    render_call, render_fnref, render_get, render_new, residual_cap_var_id,
-    residual_param_var_id, rexpr_is_ref_like, Bop, Cond, Js, Op, RExpr,
+    member_suffix, render_call, render_fnref, render_get, render_new, residual_cap_var_id,
+    residual_param_var_id, rexpr_is_ref_like, Bop, Cond, FnKind, Js, Op, RExpr, ResidualFn,
 };
 use partial::residual::{Program, Terminator};
 
@@ -37,30 +37,50 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
     for (rfid, rf) in vm.residual_fns().iter().enumerate() {
         let mut params: Vec<usize> = (0..rf.ncaptured).map(|i| residual_cap_var_id(rfid, i)).collect();
         params.extend((0..rf.nparams).map(|j| residual_param_var_id(rfid, j)));
-        let f = render_function(&format!("__rf{rfid}"), &params, &rf.body, short_names);
-        let f = if rf.generator { f.replacen("function ", "function* ", 1) } else { f };
-        let _ = writeln!(s, "{f}");
-        if !rf.used_as_value {
+        let star = if rf.generator { "*" } else { "" };
+        let flat = format!("function{star} __rf{rfid}");
+        if !rf.used_as_value || rf.ncaptured > 0 {
+            let _ = writeln!(s, "{}", render_function(&flat, &params, usize::MAX, &rf.body, short_names));
+            if rf.used_as_value {
+                let _ = writeln!(s, "{}", closure_factory(rfid, rf));
+            }
             continue;
         }
-        let name = js_string(&rf.js_name);
-        if rf.ncaptured == 0 {
-            // The function itself is the value: give it its JS name.
-            let _ = writeln!(s, "Object.defineProperty(__rf{rfid}, \"name\", {{ value: {name} }});\n");
-        } else {
-            // A closure value: a function that passes its captures as the
-            // leading arguments, with the runtime `this` (or as a construct,
-            // with `new.target`), named and sized like the original.
-            let caps: Vec<String> = (0..rf.ncaptured).map(|i| format!("c{i}")).collect();
-            let cs = caps.join(", ");
-            let _ = writeln!(
-                s,
-                "function __mk{rfid}({cs}) {{\n  const f = function (...a) {{\n    return new.target ? Reflect.construct(__rf{rfid}, [{cs}, ...a], new.target) : __rf{rfid}.call(this, {cs}, ...a);\n  }};\n  Object.defineProperty(f, \"name\", {{ value: {name} }});\n  Object.defineProperty(f, \"length\", {{ value: {} }});\n  return f;\n}}\n",
-                rf.nparams
-            );
-        }
+        // The function itself is the runtime value: its `name` and `length`
+        // must be the original's. Parameters from `length` on get a default,
+        // which leaves them out of `length` without changing what they bind.
+        let globals = program_globals(&rf.body);
+        let name = rf.js_name.as_str();
+        let len = rf.js_length;
+        let value = match rf.kind {
+            // Arrows and methods are not constructors and have no
+            // `prototype`: a method of a literal is the same kind of function,
+            // and its key gives it any name.
+            FnKind::Arrow | FnKind::Method => {
+                let (key, access) = method_key(name);
+                let f = render_function(&format!("{star}{key}"), &params, len, &rf.body, short_names);
+                format!("var __rf{rfid} = {{{}}}{access};", f.trim_end())
+            }
+            _ if name.is_empty() => {
+                let f = render_function(&format!("function{star}"), &params, len, &rf.body, short_names);
+                format!("var __rf{rfid} = (0, {});", f.trim_end())
+            }
+            _ if binding_name_ok(name) && !globals.contains(name) => {
+                let f = render_function(&format!("function{star} {name}"), &params, len, &rf.body, short_names);
+                format!("var __rf{rfid} = {};", f.trim_end())
+            }
+            _ => {
+                let f = render_function(&flat, &params, len, &rf.body, short_names);
+                format!(
+                    "{}\nObject.defineProperty(__rf{rfid}, \"name\", {{ value: {} }});",
+                    f.trim_end(),
+                    js_string(name)
+                )
+            }
+        };
+        let _ = writeln!(s, "{value}\n");
     }
-    let _ = write!(s, "{}", render_function("main", &[input_var], main_prog, short_names));
+    let _ = write!(s, "{}", render_function("function main", &[input_var], usize::MAX, main_prog, short_names));
     // Runtime helpers the residual uses.
     if s.contains("__pe_forInKeys(") {
         s = format!(
@@ -68,6 +88,91 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, s
         );
     }
     s
+}
+
+/// `__mk<rfid>(captures...)`: the runtime value of a closure whose residual
+/// function takes its captures as leading arguments. It returns a function of
+/// the original's kind, `name` and `length` that forwards its `this` and
+/// arguments (and, for a constructor, `new.target`).
+fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
+    let caps: Vec<String> = (0..rf.ncaptured).map(|i| format!("c{i}")).collect();
+    let cs = caps.join(", ");
+    let name = rf.js_name.as_str();
+    // Parameter names that only set `length` (the call forwards `arguments`).
+    let mut taken: HashSet<String> = caps.iter().cloned().collect();
+    taken.insert(name.to_string());
+    let mut ps = Vec::new();
+    let mut k = 0;
+    while ps.len() < rf.js_length {
+        let n = nth_ident(k);
+        k += 1;
+        if !taken.contains(&n) && !RESERVED.contains(&n.as_str()) {
+            ps.push(n);
+        }
+    }
+    let params = ps.join(", ");
+    let fwd = format!("__rf{rfid}.call(this, {cs}, ...arguments)");
+    let (head, body) = match rf.kind {
+        FnKind::Arrow | FnKind::Method => {
+            let (key, access) = method_key(name);
+            let star = if rf.generator { "*" } else { "" };
+            let body = if rf.generator { format!("return yield* {fwd};") } else { format!("return {fwd};") };
+            return format!("function __mk{rfid}({cs}) {{\n  return {{{star}{key}({params}) {{ {body} }}}}{access};\n}}\n");
+        }
+        FnKind::Generator => ("function*", format!("return yield* {fwd};")),
+        // Called without `new`, `Reflect.construct` throws its TypeError.
+        FnKind::ClassCtor { .. } => {
+            ("function", format!("return Reflect.construct(__rf{rfid}, [{cs}, ...arguments], new.target);"))
+        }
+        FnKind::Normal => (
+            "function",
+            format!("return new.target ? Reflect.construct(__rf{rfid}, [{cs}, ...arguments], new.target) : {fwd};"),
+        ),
+    };
+    let reserved_here = ["Reflect", "arguments", "eval"];
+    if name.is_empty() || (binding_name_ok(name) && !reserved_here.contains(&name) && !name.starts_with("__")) {
+        let sp = if name.is_empty() { String::new() } else { format!(" {name}") };
+        format!("function __mk{rfid}({cs}) {{\n  return {head}{sp}({params}) {{ {body} }};\n}}\n")
+    } else {
+        format!(
+            "function __mk{rfid}({cs}) {{\n  const f = {head} ({params}) {{ {body} }};\n  Object.defineProperty(f, \"name\", {{ value: {} }});\n  return f;\n}}\n",
+            js_string(name)
+        )
+    }
+}
+
+/// A method key giving a function the name `name`, and the member access that
+/// reads it back: `name`/`.name` for an identifier name, else a string key.
+fn method_key(name: &str) -> (String, String) {
+    if is_identifier_name(name) {
+        (name.to_string(), format!(".{name}"))
+    } else {
+        let k = js_string(name);
+        (k.clone(), format!("[{k}]"))
+    }
+}
+
+/// An IdentifierName (ASCII subset): letters, digits, `_`, `$`, not starting
+/// with a digit.
+fn is_identifier_name(name: &str) -> bool {
+    let mut cs = name.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Usable as a function expression's own name: an identifier that is not a
+/// reserved word and not one of the residual's own names (`__rf...`).
+fn binding_name_ok(name: &str) -> bool {
+    is_identifier_name(name) && !RESERVED.contains(&name) && !name.starts_with("__")
+}
+
+/// The globals a residual function body refers to (a local of the same name,
+/// such as the function expression's own name, would shadow them).
+fn program_globals(prog: &Program<Op, Cond>) -> HashSet<String> {
+    let mut counts = HashMap::new();
+    let mut globals = HashSet::new();
+    count_program(prog, &mut counts, &mut globals);
+    globals
 }
 
 /// Collect every residual variable that needs a `let` declaration, recursing
@@ -184,7 +289,10 @@ fn render_blocks(prog: &Program<Op, Cond>, ind: &str, in_try: bool) -> String {
 }
 
 /// Render one residual program as `function {name}(params...) { body }`.
-fn render_function(name: &str, params: &[usize], prog: &Program<Op, Cond>, short_names: bool) -> String {
+/// Render one residual program as `{head}(params...) { body }` (`head` is
+/// `function name`, `function*`, a method key, ...). Parameters from index
+/// `defaults_from` on are written `p = void 0`.
+fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Program<Op, Cond>, short_names: bool) -> String {
     let mut decls: BTreeSet<usize> = BTreeSet::new();
     collect_decls(prog, &mut decls);
     for p in params {
@@ -194,8 +302,12 @@ fn render_function(name: &str, params: &[usize], prog: &Program<Op, Cond>, short
         SHORT.with(|n| *n.borrow_mut() = Some(ShortNames::for_function(params, prog)));
     }
     let mut s = String::new();
-    let param_list: Vec<String> = params.iter().map(|v| var_js(*v)).collect();
-    let _ = writeln!(s, "function {name}({}) {{", param_list.join(", "));
+    let param_list: Vec<String> = params
+        .iter()
+        .enumerate()
+        .map(|(i, v)| if i >= defaults_from { format!("{} = void 0", var_js(*v)) } else { var_js(*v) })
+        .collect();
+    let _ = writeln!(s, "{head}({}) {{", param_list.join(", "));
     if !decls.is_empty() {
         let names: Vec<String> = decls.iter().map(|v| var_js(*v)).collect();
         let _ = writeln!(s, "  let {};", names.join(", "));
@@ -421,9 +533,9 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
         }
         Op::Eval { dst, expr } => format!("{} = {};", var_js(*dst), js_assign(expr)),
         Op::SetProp { obj, key, val } => {
-            format!("{}.{key} = {};", base_js(obj), js_assign(val))
+            format!("{}{} = {};", base_js(obj), member_suffix(key), js_assign(val))
         }
-        Op::DeleteProp { obj, key } => format!("delete {}.{key};", base_js(obj)),
+        Op::DeleteProp { obj, key } => format!("delete {}{};", base_js(obj), member_suffix(key)),
         Op::DeleteIndex { arr, index } => {
             format!("delete {}[{}];", base_js(arr), rexpr_to_js(index))
         }

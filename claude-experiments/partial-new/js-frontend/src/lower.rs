@@ -456,6 +456,9 @@ impl Compiler {
         for i in 0..self.decls.len() {
             let name = self.decls[i].name.clone();
             self.strict_now = self.decls[i].strict;
+            let length = self.decls[i].function.as_ref().map_or(0, |f| {
+                expected_argument_count(&f.params.iter().map(|p| p.pat.clone()).collect::<Vec<_>>())
+            });
             let (nslots, nparams, arguments_slot, body) = match self.decls[i].function.clone() {
                 Some(func) => self.lower_fn(&func)?,
                 None => {
@@ -468,6 +471,7 @@ impl Compiler {
                 nslots,
                 ncaptured: 0,
                 nparams,
+                length,
                 slot_names: vec![],
                 arguments_slot,
                 kind: if self.decls[i].function.as_ref().is_some_and(|f| f.is_generator) {
@@ -1614,6 +1618,7 @@ impl Compiler {
             nslots: ctx.max_slot.max(ncaptured + nparams),
             ncaptured,
             nparams,
+            length: expected_argument_count(params),
             slot_names: vec![],
             arguments_slot: ctx.arguments_slot,
             kind,
@@ -2816,9 +2821,18 @@ fn field_value_stmts(fs: &[(&ast::PropName, Option<&ast::Expr>)]) -> Vec<ast::St
 
 /// The `name` of a method, getter (`prefix` "get ") or setter ("set ") with
 /// this key (empty for a computed key: its name is decided at runtime).
+/// The `name` a method, getter or setter gets from its key (SetFunctionName):
+/// the key string, `[description]` for a well-known symbol, with the
+/// `get `/`set ` prefix. A computed key known only at runtime gives `""` here
+/// (a known gap: its name is not set at runtime).
 fn method_name(key: &PropKey, prefix: &str) -> String {
     match key {
         PropKey::Static(k) => format!("{prefix}{k}"),
+        PropKey::Computed(Expr::Str(k)) => format!("{prefix}{k}"),
+        PropKey::Computed(Expr::Num(n)) => format!("{prefix}{}", n.to_js_string()),
+        PropKey::Computed(Expr::Get(base, sym)) if matches!(&**base, Expr::Global(g) if g == "Symbol") => {
+            format!("{prefix}[Symbol.{sym}]")
+        }
         PropKey::Computed(_) => String::new(),
     }
 }
@@ -3332,6 +3346,12 @@ fn annex_b_names(s: &ast::Stmt, lexical: &mut Vec<String>, in_block: bool, out: 
         }
         _ => {}
     }
+}
+
+/// A function's `length`: the parameters before the first one with a default
+/// value or a rest parameter.
+fn expected_argument_count(params: &[ast::Pat]) -> usize {
+    params.iter().take_while(|p| !matches!(p, ast::Pat::Assign(_) | ast::Pat::Rest(_))).count()
 }
 
 fn hoist_vars(stmts: &[ast::Stmt], ctx: &mut FnCtx) {
