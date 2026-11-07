@@ -1108,6 +1108,11 @@ fn inc_dec_into(v: &str, expr: &RExpr) -> Option<String> {
         _ => return None,
     };
     let [x] = xs.as_slice() else { return None };
+    // (`++` converts with ToNumeric itself.)
+    let x = match x {
+        RExpr::Opaque(op, ys) if op == "tonumeric" && ys.len() == 1 => &ys[0],
+        x => x,
+    };
     let xs = js_assign(x);
     Some(if xs == v { format!("{sign}{v};") } else { format!("{v} = {xs}; {sign}{v};") })
 }
@@ -1137,6 +1142,12 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
             format!("{}[{}] = {};", base_js(arr), rexpr_to_js(index), js_assign(val))
         }
         Op::Eval { dst, expr } => format!("{} = {};", var_js(*dst), js_assign(expr)),
+        // `o.k = inc(o.k)` of a variable `o`: `++o.k;`.
+        Op::SetProp { obj: obj @ RExpr::Var(_), key, val }
+            if inc_dec_into(&format!("{}{}", base_js(obj), member_suffix(key)), val).is_some_and(|t| !t.contains(" = ")) =>
+        {
+            inc_dec_into(&format!("{}{}", base_js(obj), member_suffix(key)), val).unwrap()
+        }
         Op::SetProp { obj, key, val } => {
             format!("{}{} = {};", base_js(obj), member_suffix(key), js_assign(val))
         }
