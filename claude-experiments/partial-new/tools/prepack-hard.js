@@ -130,7 +130,7 @@ function abstractSources(reduced, runtime) {
   ctx.global = ctx;
   ctx.__abstract = (t, s) => {
     srcs.push(s);
-    return vm.runInContext(s === undefined ? 'undefined' : s, ctx);
+    return evalSource(s, ctx);
   };
   ctx.__optimize = () => {};
   try {
@@ -144,6 +144,18 @@ function abstractSources(reduced, runtime) {
 // Run the script and call `inspect()` twice: the second call is what the
 // residual's own `inspect` (the residual function main leaves behind) must
 // give after main has run the first.
+// An abstract value's source string evaluated in `ctx`. A source naming a
+// binding not defined yet (a nested `__abstract` inside an outer one's
+// template, such as "obj1.x" while obj1 is being defined) is undefined: the
+// reduced script ignores templates, so that value is never used.
+function evalSource(s, ctx) {
+  try {
+    return vm.runInContext(s === undefined ? 'undefined' : s, ctx);
+  } catch (e) {
+    return undefined;
+  }
+}
+
 function runPlain(src, runtime) {
   const ctx = vm.createContext({ console: { log() {}, error() {}, warn() {} }, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask });
   ctx.global = ctx;
@@ -172,7 +184,7 @@ function runResidual(residual, srcs, runtime) {
   }
   let r;
   try {
-    const inputs = srcs.map((s) => vm.runInContext(s === undefined ? 'undefined' : s, ctx));
+    const inputs = srcs.map((s) => evalSource(s, ctx));
     ctx.__inputs = inputs;
     r = { ok: String(vm.runInContext('__main(__inputs)', ctx, { timeout: 5000 })) };
   } catch (e) {
