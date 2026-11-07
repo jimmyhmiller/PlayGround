@@ -779,6 +779,25 @@ struct PendingJoin {
     globals: Vec<String>,
 }
 
+/// How much data a static loop may build before it is a runtime loop (see
+/// `Js::loop_diverges`).
+const LOOP_GROWTH_LIMIT: usize = 64;
+
+/// The elements and properties objects present in both heaps gained from
+/// `seen` to `cand`.
+fn heap_growth(seen: &Heap, cand: &Heap) -> usize {
+    let mut n = 0;
+    for (addr, c) in cand.iter() {
+        let Some(s) = seen.get(addr) else { continue };
+        n += match (s, c) {
+            (HeapObj::Array(a), HeapObj::Array(b)) => b.len().saturating_sub(a.len()),
+            (HeapObj::Object { props: a, .. }, HeapObj::Object { props: b, .. }) => b.len().saturating_sub(a.len()),
+            _ => 0,
+        };
+    }
+    n
+}
+
 /// Drop the pending joins `s`'s control has left (see `PendingJoin`).
 fn prune_joins(s: &mut State) {
     let depth = s.frames.len();
@@ -1077,6 +1096,10 @@ pub struct State {
     /// a reference a step still holds after an escape names the same runtime
     /// object, not a second copy. NOT part of the state's identity.
     escaped: im::OrdSet<usize>,
+    /// Whether this path has taken a dynamic branch since it last passed a
+    /// loop head (see `Js::counter_only_loop`). NOT part of the state's
+    /// identity.
+    branched_since_head: bool,
 }
 
 impl PartialEq for State {
@@ -2474,6 +2497,9 @@ pub struct Js {
     /// Per loop-head pc: the globals its header condition reads (a guard that
     /// is a script's global).
     loop_guard_globals: Vec<Vec<String>>,
+    /// Per loop-head pc: its counters, guards used only by its test and
+    /// their own increments (see `Js::new`).
+    loop_counters: Vec<Vec<usize>>,
     /// Per function, the slots that guard some loop in it (the union of its
     /// loop heads' `loop_guards`).
     fn_guards: Vec<Vec<bool>>,
@@ -2481,6 +2507,8 @@ pub struct Js {
     /// STATIC across a residualizing loop (keeps a tree-walk interpreter's AST
     /// static). Empty for a loop the mutation analysis couldn't attribute.
     loop_invariant: Vec<Vec<bool>>,
+    /// Per loop-head pc, per slot: the loop reads the slot.
+    loop_reads: Vec<Vec<bool>>,
     /// Per loop-head pc: slots that are the base of a mutation in the loop body.
     /// At materialize time these resolve to the heap ids mutated in the loop; a
     /// candidate-invariant slot is only kept static if its transitive heap closure
@@ -2815,6 +2843,21 @@ impl Js {
         // materialized. `analyze_loop_mutations` bails (→ no invariants → original
         // behavior) on any loop it can't analyze precisely.
         let max_slots = nslots.iter().copied().max().unwrap_or(0);
+        // Per loop head: the slots the loop reads.
+        let mut loop_reads: Vec<Vec<bool>> = vec![Vec::new(); code.len()];
+        for pc in 0..code.len() {
+            if loop_head[pc] {
+                let mut read = vec![false; max_slots];
+                for ins in &code[pc..=loop_back[pc]] {
+                    if let Instr::Load(sl) = ins {
+                        if *sl < max_slots {
+                            read[*sl] = true;
+                        }
+                    }
+                }
+                loop_reads[pc] = read;
+            }
+        }
         let mut loop_invariant: Vec<Vec<bool>> = vec![Vec::new(); code.len()];
         let mut loop_mut_bases: Vec<Vec<usize>> = vec![Vec::new(); code.len()];
         for pc in 0..code.len() {
@@ -2830,19 +2873,8 @@ impl Js {
                     // so its literal is emitted once, not duplicated at every use.
                     let drivers =
                         analyze_dispatch_drivers(&code, pc, loop_back[pc] + 1, &leaders, max_slots);
-                    // (One the loop never reads stays static too: there is no
-                    // use in it to duplicate. A script's entry function held
-                    // across the script's loops.)
-                    let mut read = vec![false; max_slots];
-                    for ins in &code[pc..=loop_back[pc]] {
-                        if let Instr::Load(sl) = ins {
-                            if *sl < max_slots {
-                                read[*sl] = true;
-                            }
-                        }
-                    }
                     let inv: Vec<bool> = (0..max_slots)
-                        .map(|slot| !bases[slot] && !modified.contains(&slot) && (drivers[slot] || !read[slot]))
+                        .map(|slot| !bases[slot] && !modified.contains(&slot) && drivers[slot])
                         .collect();
                     loop_invariant[pc] = inv;
                     loop_mut_bases[pc] = (0..max_slots).filter(|&s| bases[s]).collect();
@@ -3019,6 +3051,37 @@ impl Js {
                 }
             }
         }
+        // Per loop head: the guard slots used for nothing but the loop's test
+        // and their own `++`/`--`/`+= c` (a counter that only bounds the
+        // loop: `for (var k = 0; k < 8; k++)` around a body not reading k).
+        let mut loop_counters: Vec<Vec<usize>> = vec![Vec::new(); code.len()];
+        for (&test, &head) in &loop_cond_of {
+            let back = loop_back[head];
+            for &g in &loop_guards[head] {
+                let mut only_counting = true;
+                let mut j = head;
+                while j <= back {
+                    if let Instr::Load(sl) = &code[j] {
+                        if *sl == g && j > test {
+                            let step = |a: &Instr, b: &Instr, c: &Instr| {
+                                matches!((a, b, c), (Instr::OpaqueOp { op: o1, .. }, Instr::OpaqueOp { op: o2, .. }, Instr::Store(s2)) if o1 == "tonumeric" && (o2 == "inc" || o2 == "dec") && *s2 == g)
+                                    || matches!((a, b, c), (Instr::PushNum(_), Instr::Bin(Bop::Add | Bop::Sub), Instr::Store(s2)) if *s2 == g)
+                            };
+                            if j + 3 <= back && step(&code[j + 1], &code[j + 2], &code[j + 3]) {
+                                j += 4;
+                                continue;
+                            }
+                            only_counting = false;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if only_counting {
+                    loop_counters[head].push(g);
+                }
+            }
+        }
         let fn_guards: Vec<Vec<bool>> = (0..program.len())
             .map(|f| {
                 let lo = entries[f];
@@ -3067,8 +3130,10 @@ impl Js {
             drives_dispatch,
             loop_guards,
             loop_guard_globals,
+            loop_counters,
             fn_guards,
             loop_invariant,
+            loop_reads,
             loop_mut_bases,
             entries,
             nslots,
@@ -3334,6 +3399,7 @@ impl Js {
             fns: im::OrdMap::new(),
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
+            branched_since_head: false,
         };
         let mut start = start;
         // The body runs at runtime, at any point: what the top-level
@@ -3420,6 +3486,7 @@ impl Js {
             fns: im::OrdMap::new(),
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
+            branched_since_head: false,
         };
         self.alloc_fn_objects(&mut start, false);
         let saved_probing = self.probing.replace(false);
@@ -3661,6 +3728,7 @@ impl Js {
             fns: im::OrdMap::new(),
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
+            branched_since_head: false,
         };
         self.alloc_fn_objects(&mut s, true);
         s
@@ -5256,6 +5324,10 @@ impl Client for Js {
         if at_entry && s.pending_joins.last().map(|j| j.end) == Some(pc) {
             self.consume_pending_joins(s, pc, out);
         }
+        // (Passing a loop head starts a new iteration.)
+        if self.loop_head[pc] {
+            s.branched_since_head = false;
+        }
         // Straight-line code reaching a pending join (the fall-through path
         // of an `if` reaching the target of a `continue` in it): a block
         // boundary there, where the paths merge.
@@ -6788,10 +6860,12 @@ impl Client for Js {
                         tstate.top_mut().pc = *t; // falsy branch
                         tstate.top_mut().dyn_ctl = true;
                         tstate.top_mut().branched = true;
+                        tstate.branched_since_head = true;
                         let mut fstate = s.clone();
                         fstate.top_mut().pc = pc + 1; // truthy branch
                         fstate.top_mut().dyn_ctl = true;
                         fstate.top_mut().branched = true;
+                        fstate.branched_since_head = true;
                         // Only schedule a join merge when arms assign primitive
                         // slots differently. With nothing to merge (e.g. an empty
                         // else, or arms that only push to an already-escaped
@@ -7085,6 +7159,35 @@ impl Js {
     /// condition, e.g. `i` in `i < 10`) means the loop is statically bounded —
     /// return false so it keeps unrolling. This is what distinguishes an
     /// accumulator (generalize) from an inductor (unroll).
+    /// Two visits of a loop head that differ only in the loop's counters (see
+    /// `loop_counters`), on a path that took a dynamic branch in the
+    /// iteration: each unrolled iteration would be the same residual code
+    /// (nothing in the body reads the counter), so the loop runs at runtime.
+    fn counter_only_loop(&self, seen: &State, cand: &State) -> bool {
+        if !cand.branched_since_head || seen.frames.len() != cand.frames.len() {
+            return false;
+        }
+        let fi = cand.frames.len() - 1;
+        let (sf, cf) = (&seen.frames[fi], &cand.frames[fi]);
+        let counters = match self.loop_counters.get(cf.pc) {
+            Some(c) if !c.is_empty() => c,
+            _ => return false,
+        };
+        if seen.frames[..fi] != cand.frames[..fi] || sf.locals.len() != cf.locals.len() || sf.ostack != cf.ostack {
+            return false;
+        }
+        let mut differs = false;
+        for slot in 0..cf.locals.len() {
+            if sf.locals[slot] != cf.locals[slot] {
+                if !counters.contains(&slot) {
+                    return false;
+                }
+                differs = true;
+            }
+        }
+        differs && seen.globals == cand.globals && seen.heap == cand.heap
+    }
+
     fn loop_diverges(&self, seen: &State, cand: &State) -> bool {
         // Cheap structural checks first; the O(heap) `heap ==` is done LAST.
         if seen.frames.len() != cand.frames.len() {
@@ -7095,6 +7198,17 @@ impl Js {
         let cf = &cand.frames[fi];
         if sf.pc != cf.pc || sf.locals.len() != cf.locals.len() || sf.ostack != cf.ostack {
             return false;
+        }
+        // A loop that has built LOOP_GROWTH_LIMIT elements or properties of
+        // data since an earlier visit (in the same calling context): even
+        // when bounded, unrolling it spells the data out element by element
+        // in the residual (a 1000-entry table as a 1000-element literal),
+        // where the loop itself is a few lines. It runs at runtime.
+        if seen.frames[..fi] == cand.frames[..fi] && heap_growth(&seen.heap, &cand.heap) >= LOOP_GROWTH_LIMIT {
+            return true;
+        }
+        if self.counter_only_loop(seen, cand) {
+            return true;
         }
         let guards = self.loop_guards.get(cf.pc).map(Vec::as_slice).unwrap_or(&[]);
         let dispatch = self.drives_dispatch.get(cf.func).map(Vec::as_slice).unwrap_or(&[]);
@@ -12240,6 +12354,32 @@ impl Js {
                 }
             }
             let disable_inv = std::env::var_os("DISABLE_INV").is_some();
+            // What the loop can reach at all: the objects reachable from the
+            // slots it reads, the stack, `this`, the globals and the
+            // function objects. An object held only in slots it never reads
+            // is out of its reach (a script's entry function across the
+            // script's loops): it stays static.
+            let reads = &self.loop_reads[target];
+            let mut reach: std::collections::HashSet<usize> = std::collections::HashSet::new();
+            {
+                let f = &ns.frames[fi];
+                let roots = f
+                    .locals
+                    .iter()
+                    .enumerate()
+                    .filter(|(sl, _)| reads.get(*sl).copied().unwrap_or(true))
+                    .map(|(_, v)| v)
+                    .chain(f.ostack.iter())
+                    .chain(std::iter::once(&f.this))
+                    .chain(std::iter::once(&f.new_target))
+                    .chain(ns.globals.values().map(|(v, _)| v))
+                    .chain(ns.fns.values());
+                for v in roots {
+                    if let Abs::Ref(a) = v {
+                        Js::reachable(&ns.heap, *a, &mut reach);
+                    }
+                }
+            }
             for slot in 0..ns.frames[fi].locals.len() {
                 if matches!(ns.frames[fi].locals[slot], Abs::Ref(_)) && !slots.contains(&slot) {
                     if !disable_inv && invariant.get(slot).copied().unwrap_or(false) {
@@ -12265,6 +12405,11 @@ impl Js {
                                 );
                             }
                             continue; // provably frozen — keep static
+                        }
+                    }
+                    if let Abs::Ref(id) = ns.frames[fi].locals[slot] {
+                        if !reads.get(slot).copied().unwrap_or(true) && !reach.contains(&id) {
+                            continue;
                         }
                     }
                     slots.push(slot);
@@ -12666,6 +12811,7 @@ impl Js {
             fns: s.fns.clone(),
             globals: s.globals.clone(),
             escaped: s.escaped.clone(),
+            branched_since_head: s.branched_since_head,
         }
     }
 
@@ -13504,6 +13650,7 @@ fn canonicalize_state(s: &State) -> State {
         fns: s.fns.iter().map(|(f, v)| (*f, remap(v))).collect(),
         globals: s.globals.iter().map(|(k, (v, d))| (k.clone(), (remap(v), *d))).collect(),
         escaped: im::OrdSet::new(),
+        branched_since_head: false,
     }
 }
 
