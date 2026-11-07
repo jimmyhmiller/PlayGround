@@ -6,11 +6,12 @@
 //! when its graph is reducible (see `structured`), and otherwise as a
 //! `switch`-on-program-counter trampoline, which is correct for any graph.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use partial::js::{
-    render_call, render_fnref, render_get, render_new, render_opaque, residual_cap_var_id,
+    render_call, render_fnref, render_get, render_new, residual_cap_var_id,
     residual_param_var_id, rexpr_is_ref_like, Bop, Cond, Js, Op, RExpr,
 };
 use partial::residual::{Program, Terminator};
@@ -26,26 +27,17 @@ fn base_js(e: &RExpr) -> String {
     }
 }
 
-/// Render the base of a computed member access `base[index]`. Member access
-/// binds tighter than unary minus, so a negative number literal base must be
-/// parenthesized: `-1[i]` parses as `-(1[i])`, not `(-1)[i]`. Every other base
-/// either renders as a primary / member / call expression or self-parenthesizes
-/// (`Bin`, `Opaque`), so it is already safe before `[`.
-fn index_base_js(e: &RExpr) -> String {
-    match e {
-        RExpr::Num(n) if n.f().is_sign_negative() => format!("({})", rexpr_to_js(e)),
-        _ => rexpr_to_js(e),
-    }
-}
-
 /// Render the whole residual program: every generated residual function (for
 /// escaped closures) plus `main`.
-pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize) -> String {
+///
+/// With `short_names`, each function's variables and labels get the shortest
+/// names free in it (see `ShortNames`); otherwise variables print as `v<id>`.
+pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize, short_names: bool) -> String {
     let mut s = String::new();
     for (rfid, rf) in vm.residual_fns().iter().enumerate() {
         let mut params: Vec<usize> = (0..rf.ncaptured).map(|i| residual_cap_var_id(rfid, i)).collect();
         params.extend((0..rf.nparams).map(|j| residual_param_var_id(rfid, j)));
-        let f = render_function(&format!("__rf{rfid}"), &params, &rf.body);
+        let f = render_function(&format!("__rf{rfid}"), &params, &rf.body, short_names);
         let f = if rf.generator { f.replacen("function ", "function* ", 1) } else { f };
         let _ = writeln!(s, "{f}");
         if !rf.used_as_value {
@@ -68,7 +60,7 @@ pub fn program_to_js(vm: &Js, main_prog: &Program<Op, Cond>, input_var: usize) -
             );
         }
     }
-    let _ = write!(s, "{}", render_function("main", &[input_var], main_prog));
+    let _ = write!(s, "{}", render_function("main", &[input_var], main_prog, short_names));
     // Runtime helpers the residual uses.
     if s.contains("__pe_forInKeys(") {
         s = format!(
@@ -192,23 +184,212 @@ fn render_blocks(prog: &Program<Op, Cond>, ind: &str, in_try: bool) -> String {
 }
 
 /// Render one residual program as `function {name}(params...) { body }`.
-fn render_function(name: &str, params: &[usize], prog: &Program<Op, Cond>) -> String {
+fn render_function(name: &str, params: &[usize], prog: &Program<Op, Cond>, short_names: bool) -> String {
     let mut decls: BTreeSet<usize> = BTreeSet::new();
     collect_decls(prog, &mut decls);
     for p in params {
         decls.remove(p); // parameters are not `let`-declared locals
     }
-
+    if short_names {
+        SHORT.with(|n| *n.borrow_mut() = Some(ShortNames::for_function(params, prog)));
+    }
     let mut s = String::new();
-    let param_list: Vec<String> = params.iter().map(|v| format!("v{v}")).collect();
+    let param_list: Vec<String> = params.iter().map(|v| var_js(*v)).collect();
     let _ = writeln!(s, "function {name}({}) {{", param_list.join(", "));
     if !decls.is_empty() {
-        let names: Vec<String> = decls.iter().map(|v| format!("v{v}")).collect();
+        let names: Vec<String> = decls.iter().map(|v| var_js(*v)).collect();
         let _ = writeln!(s, "  let {};", names.join(", "));
     }
     s.push_str(&render_blocks(prog, "  ", false));
     let _ = writeln!(s, "}}");
+    SHORT.with(|n| *n.borrow_mut() = None);
     s
+}
+
+thread_local! {
+    /// The short names of the function being rendered, when enabled.
+    static SHORT: RefCell<Option<ShortNames>> = const { RefCell::new(None) };
+}
+
+/// Short names for one residual function: its variables, most used first,
+/// take the shortest identifiers that are not reserved words and not a global
+/// the function refers to (which a local of that name would shadow); its
+/// labels (a separate namespace) take short names of their own, one per
+/// distinct label so nesting stays legal.
+struct ShortNames {
+    vars: HashMap<usize, String>,
+    labels: HashMap<String, String>,
+    taken_labels: usize,
+}
+
+const RESERVED: &[&str] = &[
+    "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum",
+    "export", "extends", "false", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "null",
+    "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
+    "let", "static", "implements", "interface", "package", "private", "protected", "public", "await", "async",
+    "undefined", "NaN", "Infinity", "eval", "arguments", "of", "get", "set", "main",
+];
+
+/// The `k`-th identifier of the sequence a..z, A..Z, aa, ab, ...
+fn nth_ident(mut k: usize) -> String {
+    const FIRST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const REST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    if k < FIRST.len() {
+        return (FIRST[k] as char).to_string();
+    }
+    k -= FIRST.len();
+    let mut tail = Vec::new();
+    // Two or more characters: a first character, then base-62 digits.
+    let mut width = 1;
+    let mut span = FIRST.len() * REST.len();
+    while k >= span {
+        k -= span;
+        width += 1;
+        span *= REST.len();
+    }
+    for _ in 0..width {
+        tail.push(REST[k % REST.len()] as char);
+        k /= REST.len();
+    }
+    let mut out = String::new();
+    out.push(FIRST[k % FIRST.len()] as char);
+    out.extend(tail.into_iter().rev());
+    out
+}
+
+impl ShortNames {
+    fn for_function(params: &[usize], prog: &Program<Op, Cond>) -> ShortNames {
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        let mut globals: HashSet<String> = HashSet::new();
+        for p in params {
+            *counts.entry(*p).or_insert(0) += 1;
+        }
+        count_program(prog, &mut counts, &mut globals);
+        counts.remove(&partial::js::ARGUMENTS_VAR_ID);
+        let mut order: Vec<(usize, usize)> = counts.into_iter().collect();
+        // Most used first; ties by id, for a deterministic result.
+        order.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut vars = HashMap::new();
+        let mut k = 0;
+        for (v, _) in order {
+            let name = loop {
+                let n = nth_ident(k);
+                k += 1;
+                if !RESERVED.contains(&n.as_str()) && !globals.contains(&n) {
+                    break n;
+                }
+            };
+            vars.insert(v, name);
+        }
+        ShortNames { vars, labels: HashMap::new(), taken_labels: 0 }
+    }
+}
+
+fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, globals: &mut HashSet<String>) {
+    for b in &prog.blocks {
+        for op in &b.ops {
+            match op {
+                Op::Assign { var, expr } | Op::Eval { dst: var, expr } => {
+                    *counts.entry(*var).or_insert(0) += 1;
+                    count_rexpr(expr, counts, globals);
+                }
+                Op::Return(e) | Op::Throw(e) => count_rexpr(e, counts, globals),
+                Op::NewObject { dst, fields } => {
+                    *counts.entry(*dst).or_insert(0) += 1;
+                    fields.iter().for_each(|(_, e)| count_rexpr(e, counts, globals));
+                }
+                Op::NewArray { dst, elems } => {
+                    *counts.entry(*dst).or_insert(0) += 1;
+                    elems.iter().for_each(|e| count_rexpr(e, counts, globals));
+                }
+                Op::PushOp { arr, val } => {
+                    count_rexpr(arr, counts, globals);
+                    count_rexpr(val, counts, globals);
+                }
+                Op::SetIndex { arr, index, val } => {
+                    count_rexpr(arr, counts, globals);
+                    count_rexpr(index, counts, globals);
+                    count_rexpr(val, counts, globals);
+                }
+                Op::SetProp { obj, val, .. } => {
+                    count_rexpr(obj, counts, globals);
+                    count_rexpr(val, counts, globals);
+                }
+                Op::DeleteProp { obj, .. } => count_rexpr(obj, counts, globals),
+                Op::DeleteIndex { arr, index } => {
+                    count_rexpr(arr, counts, globals);
+                    count_rexpr(index, counts, globals);
+                }
+                Op::AssignGlobal { name, expr } => {
+                    globals.insert(name.clone());
+                    count_rexpr(expr, counts, globals);
+                }
+                Op::Try { body, catch_slot, catch_body } => {
+                    count_program(body, counts, globals);
+                    count_program(catch_body, counts, globals);
+                    if let Some(c) = catch_slot {
+                        *counts.entry(*c).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &b.term {
+            count_rexpr(e, counts, globals);
+        }
+    }
+}
+
+fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut HashSet<String>) {
+    match e {
+        RExpr::Var(v) => *counts.entry(*v).or_insert(0) += 1,
+        RExpr::Global(g) => {
+            // `a.b` style global paths count by their first identifier.
+            let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+            globals.insert(head);
+        }
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This => {}
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
+            count_rexpr(a, counts, globals);
+            count_rexpr(b, counts, globals);
+        }
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } => xs.iter().for_each(|x| count_rexpr(x, counts, globals)),
+        RExpr::Get(o, _) | RExpr::Yield(o) => count_rexpr(o, counts, globals),
+        RExpr::Call(c, xs) | RExpr::New(c, xs) => {
+            count_rexpr(c, counts, globals);
+            xs.iter().for_each(|x| count_rexpr(x, counts, globals));
+        }
+        RExpr::BoundMethod { func, recv } => {
+            count_rexpr(func, counts, globals);
+            count_rexpr(recv, counts, globals);
+        }
+    }
+}
+
+/// A residual variable as JS.
+pub(crate) fn var_js(v: usize) -> String {
+    if v == partial::js::ARGUMENTS_VAR_ID {
+        return "arguments".to_string();
+    }
+    SHORT.with(|n| match &*n.borrow() {
+        Some(names) => names.vars.get(&v).cloned().unwrap_or_else(|| panic!("internal: no short name for v{v}")),
+        None => format!("v{v}"),
+    })
+}
+
+/// A structured-control-flow label as JS.
+pub(crate) fn label_js(l: &str) -> String {
+    SHORT.with(|n| match &mut *n.borrow_mut() {
+        Some(names) => {
+            if let Some(x) = names.labels.get(l) {
+                return x.clone();
+            }
+            let x = nth_ident(names.taken_labels);
+            names.taken_labels += 1;
+            names.labels.insert(l.to_string(), x.clone());
+            x
+        }
+        None => l.to_string(),
+    })
 }
 
 fn ends_with_return(b: &partial::residual::Block<Op, Cond>) -> bool {
@@ -217,37 +398,37 @@ fn ends_with_return(b: &partial::residual::Block<Op, Cond>) -> bool {
 
 pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
     match op {
-        Op::Assign { var, expr } => format!("v{var} = {};", rexpr_to_js(expr)),
+        Op::Assign { var, expr } => format!("{} = {};", var_js(*var), js_assign(expr)),
         Op::Return(e) => format!("return {};", rexpr_to_js(e)),
         Op::NewObject { dst, fields } => {
             let fs: Vec<String> = fields
                 .iter()
-                .map(|(k, e)| format!("{}: {}", js_string(k), rexpr_to_js(e)))
+                .map(|(k, e)| format!("{}: {}", js_string(k), js_assign(e)))
                 .collect();
-            format!("v{dst} = {{{}}};", fs.join(", "))
+            format!("{} = {{{}}};", var_js(*dst), fs.join(", "))
         }
         Op::NewArray { dst, elems } => {
-            let es: Vec<String> = elems.iter().map(rexpr_to_js).collect();
-            format!("v{dst} = [{}];", es.join(", "))
+            let es: Vec<String> = elems.iter().map(js_assign).collect();
+            format!("{} = [{}];", var_js(*dst), es.join(", "))
         }
         Op::PushOp { arr, val } => {
-            format!("{}.push({});", base_js(arr), rexpr_to_js(val))
+            format!("{}.push({});", base_js(arr), js_assign(val))
         }
         Op::SetIndex { arr, index, val } => {
-            format!("{}[{}] = {};", base_js(arr), rexpr_to_js(index), rexpr_to_js(val))
+            format!("{}[{}] = {};", base_js(arr), rexpr_to_js(index), js_assign(val))
         }
-        Op::Eval { dst, expr } => format!("v{dst} = {};", rexpr_to_js(expr)),
+        Op::Eval { dst, expr } => format!("{} = {};", var_js(*dst), js_assign(expr)),
         Op::SetProp { obj, key, val } => {
-            format!("{}.{key} = {};", base_js(obj), rexpr_to_js(val))
+            format!("{}.{key} = {};", base_js(obj), js_assign(val))
         }
         Op::DeleteProp { obj, key } => format!("delete {}.{key};", base_js(obj)),
         Op::DeleteIndex { arr, index } => {
             format!("delete {}[{}];", base_js(arr), rexpr_to_js(index))
         }
         Op::Throw(e) => format!("throw {};", rexpr_to_js(e)),
-        Op::AssignGlobal { name, expr } => format!("{name} = {};", rexpr_to_js(expr)),
+        Op::AssignGlobal { name, expr } => format!("{name} = {};", js_assign(expr)),
         Op::Try { body, catch_slot, catch_body } => {
-            let cs = catch_slot.map(|v| format!("v{v}")).unwrap_or_else(|| "__e".to_string());
+            let cs = catch_slot.map(var_js).unwrap_or_else(|| "__e".to_string());
             let inner = format!("{ind}  ");
             format!(
                 "try {{\n{}{ind}}} catch ({cs}) {{\n{}{ind}}}",
@@ -269,36 +450,107 @@ fn num_to_js(x: f64) -> String {
     }
 }
 
+/// An expression in a context that takes any expression (a statement, a
+/// condition, a parenthesized position).
 pub(crate) fn rexpr_to_js(e: &RExpr) -> String {
+    js(e, 0)
+}
+
+/// JS precedence levels used here (higher binds tighter).
+const P_ASSIGN: u8 = 2; // an AssignmentExpression: call arguments, elements, right-hand sides
+const P_UNARY: u8 = 15;
+const P_MEMBER: u8 = 17;
+const P_ATOM: u8 = 20;
+
+/// The precedence of a binary operator token, `None` for one this printer
+/// does not know (it is then printed fully parenthesized).
+fn binary_prec(op: &str) -> Option<u8> {
+    Some(match op {
+        "??" => 3,
+        "||" => 4,
+        "&&" => 5,
+        "|" => 6,
+        "^" => 7,
+        "&" => 8,
+        "==" | "!=" | "===" | "!==" => 9,
+        "<" | ">" | "<=" | ">=" | "in" | "instanceof" => 10,
+        "<<" | ">>" | ">>>" => 11,
+        "+" | "-" => 12,
+        "*" | "/" | "%" => 13,
+        "**" => 14,
+        _ => return None,
+    })
+}
+
+/// Render a binary expression `a op b` at precedence `p`: operands of a
+/// left-associative operator bind at `p` on the left and above `p` on the
+/// right (`a - (b - c)`, and `a + (b + c)`, which is not associative for
+/// strings); `**` is right-associative and its left operand may not be a
+/// unary expression. `??` does not mix with `||`/`&&` unparenthesized, which
+/// its operands binding above `|` ensures (and theirs above `??`).
+fn binary(op: &str, p: u8, a: &RExpr, b: &RExpr, min: u8) -> String {
+    let (lmin, rmin) = match op {
+        "**" => (P_UNARY + 1, p),
+        "??" => (6, 6),
+        _ => (p, p + 1),
+    };
+    let inner = format!("{} {op} {}", js(a, lmin), js(b, rmin));
+    if p < min { format!("({inner})") } else { inner }
+}
+
+/// Render `e` where the context requires precedence at least `min`.
+fn js(e: &RExpr, min: u8) -> String {
+    let wrap = |p: u8, s: String| if p < min { format!("({s})") } else { s };
     match e {
-        RExpr::Num(n) => num_to_js(n.f()),
+        RExpr::Num(n) => {
+            let s = num_to_js(n.f());
+            // A negative literal is a unary minus.
+            if s.starts_with('-') { wrap(P_UNARY, s) } else { s }
+        }
         RExpr::Str(s) => js_string(s),
         RExpr::Bool(b) => b.to_string(),
         RExpr::Undef => "undefined".to_string(),
         RExpr::Null => "null".to_string(),
         RExpr::This => "this".to_string(),
-        RExpr::Var(v) if *v == partial::js::ARGUMENTS_VAR_ID => "arguments".to_string(),
-        RExpr::Var(v) => format!("v{v}"),
+        RExpr::Var(v) => var_js(*v),
         RExpr::Bin(op, a, b) => {
-            format!("({} {} {})", rexpr_to_js(a), bop(*op), rexpr_to_js(b))
+            let t = bop(*op);
+            binary(t, binary_prec(t).expect("every Bop has a precedence"), a, b, min)
         }
-        RExpr::Index(a, i) => format!("{}[{}]", index_base_js(a), rexpr_to_js(i)),
-        RExpr::Opaque(op, args) => {
-            let parts: Vec<String> = args.iter().map(rexpr_to_js).collect();
-            render_opaque(op, &parts)
-        }
+        RExpr::Index(a, i) => format!("{}[{}]", js(a, P_MEMBER), js(i, 0)),
+        RExpr::Opaque(op, args) => match args.as_slice() {
+            [a] if op == partial::js::TEMPLATE_TO_STRING => format!("`${{{}}}`", js(a, 0)),
+            [a] => {
+                let operand = js(a, P_UNARY);
+                let s = if op.chars().next().is_some_and(|c| c.is_alphabetic()) {
+                    format!("{op} {operand}")
+                } else if (op == "-" || op == "+") && operand.starts_with(op.as_str()) {
+                    // `- -x`, not the decrement `--x`.
+                    format!("{op} {operand}")
+                } else {
+                    format!("{op}{operand}")
+                };
+                wrap(P_UNARY, s)
+            }
+            [a, b] => match binary_prec(op) {
+                Some(p) => binary(op, p, a, b, min),
+                None => format!("({} {op} {})", js(a, P_ATOM), js(b, P_ATOM)),
+            },
+            [a, b, c] if op == "?:" => wrap(P_ASSIGN, format!("{} ? {} : {}", js(a, 3), js(b, P_ASSIGN), js(c, P_ASSIGN))),
+            _ => panic!("opaque operator `{op}` with unexpected arity {}", args.len()),
+        },
         RExpr::Global(name) => name.clone(),
-        RExpr::Get(o, k) => render_get(o, rexpr_to_js(o), k),
+        RExpr::Get(o, k) => render_get(o, js(o, 0), k),
         RExpr::Call(callee, args) => {
-            let a: Vec<String> = args.iter().map(rexpr_to_js).collect();
-            render_call(callee, rexpr_to_js(callee), &a)
+            let a: Vec<String> = args.iter().map(|x| js(x, P_ASSIGN)).collect();
+            render_call(callee, js(callee, 0), &a)
         }
         RExpr::New(callee, args) => {
-            let a: Vec<String> = args.iter().map(rexpr_to_js).collect();
-            render_new(callee, rexpr_to_js(callee), &a)
+            let a: Vec<String> = args.iter().map(|x| js(x, P_ASSIGN)).collect();
+            render_new(callee, js(callee, 0), &a)
         }
         RExpr::FnRef { rfid, caps } => {
-            let cs: Vec<String> = caps.iter().map(rexpr_to_js).collect();
+            let cs: Vec<String> = caps.iter().map(|x| js(x, P_ASSIGN)).collect();
             render_fnref(*rfid, &cs)
         }
         // Outside call position a bound method decays to its function value (JS
@@ -306,9 +558,15 @@ pub(crate) fn rexpr_to_js(e: &RExpr) -> String {
         // only place that reattaches the receiver, and it emits a plain
         // `RExpr::Call`/`Get` — a `BoundMethod` never reaches codegen as a
         // callee.
-        RExpr::BoundMethod { func, .. } => rexpr_to_js(func),
-        RExpr::Yield(e) => format!("(yield {})", rexpr_to_js(e)),
+        RExpr::BoundMethod { func, .. } => js(func, min),
+        RExpr::Yield(x) => format!("(yield {})", js(x, P_ASSIGN)),
     }
+}
+
+/// An expression in an AssignmentExpression position (a right-hand side, an
+/// argument, an element).
+fn js_assign(e: &RExpr) -> String {
+    js(e, P_ASSIGN)
 }
 
 fn bop(op: Bop) -> &'static str {

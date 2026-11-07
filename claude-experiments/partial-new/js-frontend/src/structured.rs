@@ -26,7 +26,7 @@ use std::fmt::Write as _;
 use partial::js::{may_throw, Bop, Cond, Op, RExpr};
 use partial::residual::{Program, Terminator};
 
-use crate::codegen::{op_to_js, rexpr_to_js};
+use crate::codegen::{label_js, op_to_js, rexpr_to_js};
 
 /// A structured statement. Labels are strings unique within the output.
 enum Stmt<'a> {
@@ -494,13 +494,13 @@ fn print(stmts: &[Stmt], ind: &str, loops: &mut Vec<String>, need: &HashSet<Stri
                 let _ = writeln!(out, "{ind}{text}");
             }
             Stmt::Break(l) => {
-                let _ = writeln!(out, "{ind}break {l};");
+                let _ = writeln!(out, "{ind}break {};", label_js(l));
             }
             Stmt::Continue(l) => {
                 if loops.last() == Some(l) {
                     let _ = writeln!(out, "{ind}continue;");
                 } else {
-                    let _ = writeln!(out, "{ind}continue {l};");
+                    let _ = writeln!(out, "{ind}continue {};", label_js(l));
                 }
             }
             Stmt::If { cond, then, els } => {
@@ -531,7 +531,7 @@ fn print(stmts: &[Stmt], ind: &str, loops: &mut Vec<String>, need: &HashSet<Stri
                 }
             }
             Stmt::Block { label, body } => {
-                let _ = writeln!(out, "{ind}{label}: {{");
+                let _ = writeln!(out, "{ind}{}: {{", label_js(label));
                 print(body, &inner, loops, need, out);
                 let _ = writeln!(out, "{ind}}}");
             }
@@ -541,7 +541,7 @@ fn print(stmts: &[Stmt], ind: &str, loops: &mut Vec<String>, need: &HashSet<Stri
                     None => "while (true)".to_string(),
                 };
                 if need.contains(label) {
-                    let _ = writeln!(out, "{ind}{label}: {head} {{");
+                    let _ = writeln!(out, "{ind}{}: {head} {{", label_js(label));
                 } else {
                     let _ = writeln!(out, "{ind}{head} {{");
                 }

@@ -23,6 +23,12 @@ pub fn to_js(src: &str) -> Result<String, String> {
 
 /// `to_js` with the entry function named `entry`.
 pub fn to_js_with_entry(src: &str, entry: &str) -> Result<String, String> {
+    to_js_opts(src, entry, false)
+}
+
+/// `to_js_with_entry`, with each function's variables and labels given short
+/// names when `short_names` (see `codegen::program_to_js`).
+pub fn to_js_opts(src: &str, entry: &str, short_names: bool) -> Result<String, String> {
     let funcs = compile_with_entry(src, entry)?;
     let vm = Js::new(&funcs);
     let mut prog = vm.specialize_program();
@@ -36,7 +42,7 @@ pub fn to_js_with_entry(src: &str, entry: &str) -> Result<String, String> {
     }
     partial::residual::simplify(&mut prog);
     vm.coalesce(&mut prog);
-    Ok(codegen::program_to_js(&vm, &prog, vm.input_var()))
+    Ok(codegen::program_to_js(&vm, &prog, vm.input_var(), short_names))
 }
 
 /// Parse + lower + specialize a JS source file. Returns the built `Js` client
@@ -70,7 +76,7 @@ pub fn specialize_with_budget(
 
 /// Emit an already-specialized (and simplified) residual as JavaScript text.
 pub fn residual_to_js(vm: &Js, prog: &Program<Op, Cond>) -> String {
-    codegen::program_to_js(vm, prog, vm.input_var())
+    codegen::program_to_js(vm, prog, vm.input_var(), false)
 }
 
 /// Run the residual program produced from `src` on a single dynamic input.
@@ -578,7 +584,7 @@ mod tests {
     #[test]
     fn emits_clean_straight_line_js() {
         let js = to_js("function main(x) { return (x + 3) * 2; }").unwrap();
-        assert!(js.contains("return ((v0 + 3) * 2);"), "got:\n{js}");
+        assert!(js.contains("return (v0 + 3) * 2;"), "got:\n{js}");
         assert!(!js.contains("switch"), "straight-line should not use a trampoline:\n{js}");
         assert_valid_js(&js);
     }
@@ -644,7 +650,7 @@ mod tests {
             vm.set_force_escape_all(true);
             let mut prog = vm.specialize_program();
             partial::residual::simplify(&mut prog);
-            let js = codegen::program_to_js(&vm, &prog, vm.input_var());
+            let js = codegen::program_to_js(&vm, &prog, vm.input_var(), false);
             assert_valid_js(&js);
             ran |= run_under_node(&js, &vm, &[0, 1, 2, 3, 5, 8, 13]);
         }
@@ -670,7 +676,7 @@ mod tests {
                 return evalNode(ast, { x: x });
             }"#;
         let js = to_js(src).unwrap();
-        assert!(js.contains("return ((v0 + 3) * (v0 + v0));"), "got:\n{js}");
+        assert!(js.contains("return (v0 + 3) * (v0 + v0);"), "got:\n{js}");
         assert_valid_js(&js);
         let vm = Js::new(&compile(src).unwrap());
         run_under_node(&js, &vm, &[-3, 0, 7, 42]);
@@ -726,6 +732,32 @@ mod tests {
         let js = to_js(src).unwrap();
         assert!(js.contains(r#"encodeURIComponent("a b")"#), "got:\n{js}");
         assert_node_equiv(src, &[0, 5, -3, 100]);
+    }
+
+    /// Residual expressions print with only the parentheses precedence needs:
+    /// non-associative right operands, `**` operands, `??` beside `||`/`&&`,
+    /// unary minus on a negative operand, ternaries inside operators.
+    #[test]
+    fn minimal_parentheses_keep_meaning() {
+        let src = r#"function main(x) {
+            var s = "s" + (x + 1);
+            var t = x - (x - 3);
+            var p = (-x) ** 2;
+            var q = 2 ** (x ** 0);
+            var n = (x ?? 1) || 2;
+            var m = x || (x ?? 3);
+            var u = -(-x);
+            var c = (x > 1 ? 10 : 20) + 1;
+            var d = (x, x) > 1;
+            var e = !(x < 2) === true;
+            var f = typeof (x + 1);
+            var g = (x + "a").length;
+            var h = [x + 1, (x > 2) ? x : -x];
+            return [s, t, p, q, n, m, u, c, d, e, f, g, h.join("/")].join(",");
+        }"#;
+        let js = to_js(src).unwrap();
+        assert!(js.contains("\"s\" + (v0 + 1)"), "got:\n{js}");
+        assert_node_equiv(src, &[0, 1, 2, 3, -4]);
     }
 
     /// `parseInt`/`parseFloat`/`isNaN` and the `Number.*` predicates fold on
@@ -920,7 +952,7 @@ mod tests {
     fn array_escapes_into_call() {
         let src = "function main(x) { let xs = [x, x + 1]; return JSON.stringify(xs); }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("[v0, (v0 + 1)]"), "array should materialize:\n{js}");
+        assert!(js.contains("[v0, v0 + 1]"), "array should materialize:\n{js}");
         assert_node_equiv(src, &[0, 7, -2]);
     }
 
@@ -930,7 +962,7 @@ mod tests {
     fn read_after_escape() {
         let src = "function main(x) { let o = { a: x }; let s = JSON.stringify(o); return o.a + 1; }";
         let js = to_js(src).unwrap();
-        assert!(js.contains(".a + 1)") || js.contains(".a) + 1)"), "read should be opaque:\n{js}");
+        assert!(js.contains(".a + 1;"), "read should be opaque:\n{js}");
         assert_node_equiv(src, &[0, 9, -4]);
     }
 
@@ -1131,7 +1163,7 @@ mod tests {
             return a(x);
         }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("(v0 * 2) + 1"), "should fold to (x*2)+1:\n{js}");
+        assert!(js.contains("v0 * 2 + 1"), "should fold to (x*2)+1:\n{js}");
         assert_node_equiv(src, &[0, 1, 2, 7, -3]);
     }
 
@@ -1246,7 +1278,7 @@ mod tests {
     fn passthrough_mod_then_fold() {
         let src = "function main(x) { return (x % 10) + 1; }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("((v0 % 10) + 1)"), "got:\n{js}");
+        assert!(js.contains("v0 % 10 + 1"), "got:\n{js}");
         assert_node_equiv(src, &[0, 7, 10, 13, 99, -4]);
     }
 
@@ -1287,7 +1319,7 @@ mod tests {
         let (_, prog) = specialize(src).unwrap();
         assert_eq!(prog.blocks.len(), 1, "interpreter did not specialize away");
         let js = to_js(src).unwrap();
-        assert!(js.contains("/ 4)"), "the `/` should pass through into the residual:\n{js}");
+        assert!(js.contains("/ 4"), "the `/` should pass through into the residual:\n{js}");
         assert_node_equiv(src, &[0, 8, 13, -20]);
     }
 
@@ -1309,7 +1341,7 @@ mod tests {
         let (_, prog) = specialize(src).unwrap();
         assert_eq!(prog.blocks.len(), 1, "exception control flow should flatten:\n{}", "");
         let js = to_js(src).unwrap();
-        assert!(js.contains("return (7 + v0)"), "got:\n{js}");
+        assert!(js.contains("return 7 + v0"), "got:\n{js}");
         assert_node_equiv(src, &[0, 5, -3]);
     }
 
@@ -1336,7 +1368,7 @@ mod tests {
                 try { fail(x); return 0; } catch (e) { return e + 100; }
             }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("return ((v0 + 1) + 100)"), "got:\n{js}");
+        assert!(js.contains("return v0 + 1 + 100"), "got:\n{js}");
         assert_node_equiv(src, &[0, 7, -9]);
     }
 
@@ -1352,7 +1384,7 @@ mod tests {
     fn uncaught_throw_residualizes() {
         let src = "function main(x) { throw x + 1; }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("throw (v0 + 1);"), "got:\n{js}");
+        assert!(js.contains("throw v0 + 1;"), "got:\n{js}");
     }
 
     /// A `try` whose body has a may-throw residual op (an unmodeled call that
@@ -1450,7 +1482,7 @@ mod tests {
     fn var_redeclaration() {
         let src = "function main(x) { var a = x; var a = a + 1; return a; }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("return (v0 + 1)"), "redeclared var should reuse the slot:\n{js}");
+        assert!(js.contains("return v0 + 1"), "redeclared var should reuse the slot:\n{js}");
         assert_node_equiv(src, &[0, 9, -2]);
     }
 
@@ -1463,7 +1495,7 @@ mod tests {
             return d.getTime();           // method call on the result passes through
         }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("new Date((v0 * 1000))"), "got:\n{js}");
+        assert!(js.contains("new Date(v0 * 1000)"), "got:\n{js}");
         // (Node would run it, but Date is time-dependent; just check structure +
         // that the residual is well-formed JS.)
         assert!(parse(&js).is_ok(), "emitted invalid JS:\n{js}");
@@ -1590,8 +1622,8 @@ mod tests {
             return count + input;
         }"#;
         let js = to_js(src).unwrap();
-        assert!(!js.contains("while") && !js.contains("switch") && js.contains("return (3 + v0)"),
-            "the memo traversal should fully fold to `return (3 + v0)`:\n{js}");
+        assert!(!js.contains("while") && !js.contains("switch") && js.contains("return 3 + v0"),
+            "the memo traversal should fully fold to `return 3 + v0`:\n{js}");
         assert_node_equiv(src, &[0, 5, 100]);
     }
 
@@ -1749,7 +1781,7 @@ mod tests {
         let src = "function fib(n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); }
                    function main(x) { return fib(x) + fib(10); }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("function __rf0(") && js.contains("+ 55)"), "expected a residual fib plus fib(10) = 55:\n{js}");
+        assert!(js.contains("function __rf0(") && js.contains("+ 55"), "expected a residual fib plus fib(10) = 55:\n{js}");
         assert_node_equiv(src, &[0, 1, 2, 7, 12]);
     }
 

@@ -256,3 +256,5 @@ console.log(
   '\n' + ['PASS', 'BLOAT', 'WRONG', 'CRASH', 'UNSUPPORTED', 'SKIP'].map((k) => `${k} ${counts[k] || 0}`).join('  ') + `  (of ${results.length})`,
 );
 if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify(results, null, 2));
+// A test's timers (setInterval in its context) would keep Node running.
+process.exit(0);

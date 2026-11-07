@@ -12,6 +12,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     let mut raw: Vec<String> = std::env::args().collect();
     let emit_js = raw.iter().any(|a| a == "--js");
+    // `--long-names`: keep the residual's `v<id>` variable names (and block
+    // labels) instead of shortening them.
+    let short_names = !raw.iter().any(|a| a == "--long-names");
     // `--entry NAME`: specialize the function NAME (default `main`).
     let entry = match raw.iter().position(|a| a == "--entry") {
         Some(i) if i + 1 < raw.len() => {
@@ -21,10 +24,11 @@ fn main() -> ExitCode {
         }
         _ => "main".to_string(),
     };
-    let args: Vec<String> = raw.into_iter().filter(|a| a != "--js").collect();
+    let args: Vec<String> = raw.into_iter().filter(|a| a != "--js" && a != "--long-names").collect();
     if args.len() < 2 {
         eprintln!("usage: {} [--js] <file.js> [input ...]", args[0]);
-        eprintln!("  --js   print the residual as JavaScript instead of the IR");
+        eprintln!("  --js          print the residual as JavaScript instead of the IR");
+        eprintln!("  --long-names  keep the residual's v<id> variable names");
         return ExitCode::FAILURE;
     }
     let path = &args[1];
@@ -37,7 +41,7 @@ fn main() -> ExitCode {
     };
 
     if emit_js && entry != "main" {
-        match js_frontend::to_js_with_entry(&src, &entry) {
+        match js_frontend::to_js_opts(&src, &entry, short_names) {
             Ok(js) => {
                 println!("--- residual as JavaScript ---");
                 print!("{js}");
@@ -58,7 +62,7 @@ fn main() -> ExitCode {
     };
 
     if emit_js {
-        match js_frontend::to_js(&src) {
+        match js_frontend::to_js_opts(&src, "main", short_names) {
             Ok(js) => {
                 println!("--- residual as JavaScript ({} block(s)) ---", prog.blocks.len());
                 print!("{js}");
