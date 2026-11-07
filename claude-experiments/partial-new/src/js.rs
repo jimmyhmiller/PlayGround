@@ -476,6 +476,9 @@ pub enum RExpr {
     /// `await e` in a residual async function: its value is what the promise
     /// settles to (other code runs meanwhile). Only the rhs of an `Op::Eval`.
     Await(Box<RExpr>),
+    /// A regular expression literal `/pattern/flags` (a fresh RegExp each
+    /// evaluation; the pattern as given, escaped when printed).
+    RegexLit(String, String),
 }
 
 #[derive(Debug)]
@@ -2316,6 +2319,12 @@ pub struct Js {
     lengths: Vec<usize>,
     /// Which functions are async (never inlined; see `do_call`).
     is_async: Vec<bool>,
+    /// Built-in global names not to assume standard (the program may write
+    /// them; see `pristine`), and whether that holds for all of them.
+    unpristine: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    all_unpristine: std::cell::Cell<bool>,
+    /// Built-in names the specialization assumed standard.
+    assumed_pristine: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// The top-level functions mentioned by `PushFunc`, ascending.
     pushed_fns: Vec<usize>,
     /// Self-hosted array methods (`__pe_Array_<m>` in the prelude), by name.
@@ -2753,6 +2762,10 @@ impl Js {
             fn_kinds: program.iter().map(|f| f.kind).collect(),
             lengths: program.iter().map(|f| f.length).collect(),
             is_async: program.iter().map(|f| f.is_async).collect(),
+            unpristine: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+            // (`PE_NO_PRISTINE`: assume nothing about built-ins, for debugging.)
+            all_unpristine: std::cell::Cell::new(std::env::var_os("PE_NO_PRISTINE").is_some()),
+            assumed_pristine: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             pushed_fns,
             array_prelude: program
                 .iter()
@@ -2816,6 +2829,35 @@ impl Js {
     }
 
     /// Residual functions generated during specialization (for the back-end).
+    /// Treat these built-in names (or, with `all`, every built-in) as unknown
+    /// runtime values: the program may replace them (see `pristine`).
+    pub fn set_unpristine(&self, names: &std::collections::BTreeSet<String>, all: bool) {
+        *self.unpristine.borrow_mut() = names.clone();
+        self.all_unpristine.set(all);
+    }
+
+    /// The built-in names this specialization assumed standard.
+    pub fn assumed_pristine(&self) -> std::collections::BTreeSet<String> {
+        self.assumed_pristine.borrow().clone()
+    }
+
+    /// May the specialization assume the built-in `name` (a global such as
+    /// `String`, or the root of `Array.prototype.map`) is the standard one?
+    /// Yes unless the driver found that the program may write it (see
+    /// `crate::pristine`); the assumption is recorded so the driver can check
+    /// it against the residual's writes. Names that are not built-ins carry no
+    /// assumption.
+    fn pristine(&self, name: &str) -> bool {
+        if !crate::pristine::BUILTIN_GLOBALS.contains(&name) {
+            return true;
+        }
+        if self.all_unpristine.get() || self.unpristine.borrow().contains(name) {
+            return false;
+        }
+        self.assumed_pristine.borrow_mut().insert(name.to_string());
+        true
+    }
+
     /// Is the entry function async (then `main` is emitted `async`)?
     pub fn main_is_async(&self) -> bool {
         self.is_async[self.main]
@@ -3190,9 +3232,32 @@ impl Js {
                     self.escape_at_creation.borrow()
                 );
             }
+            // Built-ins assumed standard that the residual may write: treat
+            // them as unknown and specialize again (see `crate::pristine`).
+            {
+                let mut w = crate::pristine::scan(&prog);
+                for rf in self.residual_fns.borrow().iter() {
+                    w.merge(&crate::pristine::scan(&rf.body));
+                }
+                let assumed = self.assumed_pristine.borrow().clone();
+                if std::env::var_os("PRISTINE_DEBUG").is_some() {
+                    eprintln!("[PRISTINE] assumed={assumed:?} written={:?} wild={}", w.names, w.wild);
+                }
+                if w.wild && !assumed.is_empty() && !self.all_unpristine.get() {
+                    self.all_unpristine.set(true);
+                    added = true;
+                } else {
+                    let conflict: Vec<String> = assumed.intersection(&w.names).cloned().collect();
+                    if !conflict.is_empty() {
+                        self.unpristine.borrow_mut().extend(conflict);
+                        added = true;
+                    }
+                }
+            }
             if !added {
                 // Converged: this residual already escaped everything that
-                // duplicated, so no abstract object is realized more than once.
+                // duplicated, so no abstract object is realized more than once,
+                // and assumed no built-in it may replace.
                 return prog;
             }
             last = Some(prog);
@@ -3208,6 +3273,8 @@ impl Js {
     fn reset_for_respecialization(&self) {
         self.residual_fns.borrow_mut().clear();
         self.fn_memo.borrow_mut().clear();
+        self.resume_memo.borrow_mut().clear();
+        self.assumed_pristine.borrow_mut().clear();
         self.halt_at.borrow_mut().clear();
         self.residual_try_stack.borrow_mut().clear();
         self.probing.set(false);
@@ -3678,6 +3745,54 @@ const MODELED_FUNCTION_PROTO_METHODS: &[&str] = &["call", "apply"];
 
 /// The runtime expression for an intrinsic method built-in
 /// (`Object.prototype.hasOwnProperty`, ...), if `kind` names one.
+/// A RegExp pattern as the body of a literal (`EscapeRegExpPattern`): a `/`
+/// outside a character class and line terminators are escaped, and an empty
+/// pattern is `(?:)`.
+pub fn regex_literal_source(p: &str) -> String {
+    if p.is_empty() {
+        return "(?:)".into();
+    }
+    let mut out = String::new();
+    let mut in_class = false;
+    let mut cs = p.chars();
+    while let Some(c) = cs.next() {
+        match c {
+            '\\' => {
+                out.push('\\');
+                if let Some(n) = cs.next() {
+                    out.push(n);
+                }
+            }
+            '[' => {
+                in_class = true;
+                out.push(c);
+            }
+            ']' => {
+                in_class = false;
+                out.push(c);
+            }
+            '/' if !in_class => out.push_str("\\/"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `typeof` of the standard built-in global `g`.
+fn builtin_typeof(g: &str) -> Option<&'static str> {
+    match g {
+        "JSON" | "Math" | "Intl" | "Atomics" | "Reflect" => Some("object"),
+        "Infinity" | "NaN" => Some("number"),
+        "undefined" => Some("undefined"),
+        g if crate::pristine::BUILTIN_GLOBALS.contains(&g) => Some("function"),
+        _ => None,
+    }
+}
+
 fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
     let (base, method) = kind.split_once(".prototype.")?;
     if !matches!(base, "Object" | "Function" | "Array" | "String" | "Map" | "Set" | "RegExp") {
@@ -4255,6 +4370,8 @@ impl Client for Js {
                 self.push(s, t)
             }
             Instr::PushGlobal(name) => {
+                // (A fold that relies on a built-in global being the standard
+                // one checks `pristine` itself.)
                 let v = match s.globals.get(name) {
                     Some((v, _)) => v.clone(),
                     None => Abs::Dyn(RExpr::Global(name.clone())),
@@ -4291,6 +4408,7 @@ impl Client for Js {
                 self.do_throw(s, v, out)
             }
             Instr::NewRegExp { source, flags } => {
+
                 let r = s.alloc(HeapObj::Builtin {
                     kind: "RegExp".into(),
                     data: vec![Abs::Str(source.clone()), Abs::Str(flags.clone()), Abs::Num(JsNum::int(0))],
@@ -4518,6 +4636,7 @@ impl Client for Js {
                     if p == "prototype"
                         && matches!(&**base, RExpr::Global(g) if g == "Object")
                         && MODELED_OBJECT_PROTO_METHODS.contains(&k.as_str())
+                        && self.pristine("Object")
                     {
                         let b = s.alloc(HeapObj::Builtin { kind: format!("Object.prototype.{k}"), data: vec![] });
                         return self.push(s, Abs::Ref(b));
@@ -4526,7 +4645,7 @@ impl Client for Js {
                 // `.call` / `.apply` of an intrinsic method value.
                 if let Abs::Ref(a) = &o {
                     if let HeapObj::Builtin { kind, .. } = &s.heap[a] {
-                        if intrinsic_method_expr(kind).is_some() && (k == "call" || k == "apply") {
+                        if intrinsic_method_expr(kind).is_some() && (k == "call" || k == "apply") && self.pristine("Function") {
                             let b = s.alloc(HeapObj::Builtin { kind: format!("Function.prototype.{k}"), data: vec![] });
                             return self.push(s, Abs::Ref(b));
                         }
@@ -4568,7 +4687,7 @@ impl Client for Js {
                             // marker so the call site can fold them on a static
                             // array (keeps a worklist-driven loop static — the
                             // self-application memo driver). Anything else escapes.
-                            if matches!(k.as_str(), "pop" | "shift") {
+                            if matches!(k.as_str(), "pop" | "shift") && self.pristine("Array") {
                                 let baddr = s.alloc(HeapObj::Builtin {
                                     kind: format!("Array.{k}"),
                                     data: vec![Abs::Ref(addr)],
@@ -4589,7 +4708,7 @@ impl Client for Js {
                             // arrays that multiply the specializer's states
                             // without bound (a specializer running over an
                             // unknown program walks its static tables this way).
-                            if self.array_prelude.contains_key(k.as_str()) && self.may_fold_builtins(s) {
+                            if self.array_prelude.contains_key(k.as_str()) && self.may_fold_builtins(s) && self.pristine("Array") {
                                 let baddr = s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{k}"), data: vec![] });
                                 return self.push(s, Abs::Ref(baddr));
                             }
@@ -4597,6 +4716,8 @@ impl Client for Js {
                         }
                         // A modeled RegExp: its flags/source accessors, `lastIndex`,
                         // and `exec`/`test`.
+                        // (Its accessors and methods are RegExp.prototype's.)
+                        HeapObj::Builtin { kind, .. } if kind == "RegExp" && k != "lastIndex" && !self.pristine("RegExp") => true,
                         HeapObj::Builtin { kind, data } if kind == "RegExp" => {
                             let (Abs::Str(src), Abs::Str(flags)) = (&data[0], &data[1]) else { unreachable!() };
                             let flag = |c: char| Abs::Bool(flags.contains(c));
@@ -4670,10 +4791,11 @@ impl Client for Js {
                                     // `call`, ...) is a built-in value; the call
                                     // folds when it can.
                                     let is_fn = matches!(&s.heap[&addr], HeapObj::Closure { .. });
-                                    let kind = if is_fn && MODELED_FUNCTION_PROTO_METHODS.contains(&k.as_str()) {
+                                    let kind = if is_fn && MODELED_FUNCTION_PROTO_METHODS.contains(&k.as_str()) && self.pristine("Function") {
                                         Some(format!("Function.prototype.{k}"))
                                     } else if MODELED_OBJECT_PROTO_METHODS.contains(&k.as_str())
                                         && !(is_fn && k == "toString")
+                                        && self.pristine("Object")
                                     {
                                         Some(format!("Object.prototype.{k}"))
                                     } else {
@@ -5349,6 +5471,14 @@ impl Client for Js {
             Instr::OpaqueOp { op, arity } => {
                 let base = s.top().ostack.len() - *arity;
                 let operands: Vec<Abs> = s.top_mut().ostack.split_off(base);
+                // `typeof` of a standard built-in.
+                if op == "typeof" {
+                    if let [Abs::Dyn(RExpr::Global(g))] = operands.as_slice() {
+                        if let Some(t) = builtin_typeof(g).filter(|_| self.pristine(g)) {
+                            return self.push(s, Abs::Str(t.to_string()));
+                        }
+                    }
+                }
                 // `key in obj` folds to a static boolean when both are static:
                 // the membership decision is exactly what an interpreter's memo
                 // lookup needs to decide control flow at specialization time
@@ -6263,6 +6393,30 @@ impl Js {
     /// JS `ToNumber` for a statically-known value. `None` if dynamic or a
     /// value whose conversion this model does not fold (a function, an object
     /// with its own `toString`/`valueOf`).
+    /// A call of the standard global function `g` (`String(v)`, `Number(v)`,
+    /// `Boolean(v)`, `parseInt`, `parseFloat`, `isNaN`, `isFinite`, not
+    /// constructed) when its result is static.
+    fn fold_global_call(&self, s: &State, g: &str, args: &[Abs]) -> Option<Abs> {
+        if !matches!(g, "String" | "Number" | "Boolean" | "parseInt" | "parseFloat" | "isNaN" | "isFinite") || !self.pristine(g) {
+            return None;
+        }
+        match (g, args.first()) {
+            ("String", None) => Some(Abs::Str(String::new())),
+            ("String", Some(v)) => self.to_string_static(s, v).map(Abs::Str),
+            ("Number", None) => Some(Abs::Num(JsNum::int(0))),
+            ("Number", Some(v)) => self.to_number_static(s, v).map(Abs::Num),
+            ("Boolean", None) => Some(Abs::Bool(false)),
+            ("Boolean", Some(v)) => v.truthy().map(Abs::Bool),
+            ("parseInt", _) => self.parse_int_static(s, args),
+            ("parseFloat", v) => {
+                self.to_string_static(s, v.unwrap_or(&Abs::Undef)).map(|t| Abs::Num(crate::jsnum::parse_float(&t)))
+            }
+            ("isNaN", v) => self.to_number_static(s, v.unwrap_or(&Abs::Undef)).map(|n| Abs::Bool(n.f().is_nan())),
+            ("isFinite", v) => self.to_number_static(s, v.unwrap_or(&Abs::Undef)).map(|n| Abs::Bool(n.f().is_finite())),
+            _ => None,
+        }
+    }
+
     /// `parseInt(string, radix)` when both conversions are static.
     fn parse_int_static(&self, s: &State, args: &[Abs]) -> Option<Abs> {
         let t = self.to_string_static(s, args.first().unwrap_or(&Abs::Undef))?;
@@ -6371,7 +6525,7 @@ impl Js {
     /// `TextDecoder`), return its canonical name.
     fn builtin_ctor_name(&self, callee: &Abs, s: &State) -> Option<&'static str> {
         let raw = match callee {
-            Abs::Dyn(RExpr::Global(name)) => name.as_str(),
+            Abs::Dyn(RExpr::Global(name)) if self.pristine(name) => name.as_str(),
             Abs::Ref(addr) => match &s.heap[addr] {
                 HeapObj::Closure { fid, .. } => self.names.get(*fid)?.as_str(),
                 _ => return None,
@@ -7123,7 +7277,7 @@ impl Js {
         // `Reflect.construct(C, args)` / `Reflect.apply(f, this, args)` with a
         // static argument list: an ordinary construct / call.
         if let Abs::Dyn(RExpr::Get(obj, method)) = &callee {
-            if matches!(&**obj, RExpr::Global(g) if g == "Reflect") {
+            if matches!(&**obj, RExpr::Global(g) if g == "Reflect") && self.pristine("Reflect") {
                 let arr_of = |s: &State, v: Option<&Abs>| -> Option<Vec<Abs>> {
                     match v? {
                         Abs::Ref(a) => match &s.heap[a] {
@@ -7151,25 +7305,58 @@ impl Js {
                 }
             }
         }
-        if let Abs::Dyn(RExpr::Global(g)) = &callee {
-            // `String(v)` / `Number(v)` / `Boolean(v)` called (not
-            // constructed) on a value whose conversion is static.
-            let folded = match (g.as_str(), args.first()) {
-                ("String", None) => Some(Abs::Str(String::new())),
-                ("String", Some(v)) => self.to_string_static(s, v).map(Abs::Str),
-                ("Number", None) => Some(Abs::Num(JsNum::int(0))),
-                ("Number", Some(v)) => self.to_number_static(s, v).map(Abs::Num),
-                ("Boolean", None) => Some(Abs::Bool(false)),
-                ("Boolean", Some(v)) => v.truthy().map(Abs::Bool),
-                ("parseInt", _) => self.parse_int_static(s, &args),
-                ("parseFloat", v) => {
-                    self.to_string_static(s, v.unwrap_or(&Abs::Undef)).map(|t| Abs::Num(crate::jsnum::parse_float(&t)))
+        // `String.call(t, v)` / `String.apply(t, [v])` (how a callback such
+        // as `map(String)` is invoked): the conversion of the arguments.
+        if let Abs::Dyn(RExpr::Get(f, m)) = &callee {
+            if let (RExpr::Global(g), "call" | "apply") = (&**f, m.as_str()) {
+                let list: Option<Vec<Abs>> = match m.as_str() {
+                    "call" => Some(args.iter().skip(1).cloned().collect()),
+                    _ => match args.get(1) {
+                        None | Some(Abs::Undef) | Some(Abs::Null) => Some(vec![]),
+                        Some(Abs::Ref(a)) => match &s.heap[a] {
+                            HeapObj::Array(xs) => Some(xs.elems.clone()),
+                            _ => None,
+                        },
+                        _ => None,
+                    },
+                };
+                if let Some(list) = list {
+                    if let Some(v) = self.fold_global_call(s, g, &list) {
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                        return Step::Continue;
+                    }
+                    // Not static: a plain call of the function, which ignores
+                    // `this` and its extra arguments (so an array passed as
+                    // the third argument of a `map` callback stays modeled).
+                    // Only arguments that cost nothing to drop are dropped.
+                    let used = match g.as_str() {
+                        "String" | "Number" | "Boolean" | "parseFloat" | "isNaN" | "isFinite" => 1,
+                        "parseInt" => 2,
+                        _ => usize::MAX,
+                    };
+                    let droppable = |a: &Abs| !matches!(a, Abs::Dyn(e) if may_throw(e));
+                    if used != usize::MAX
+                        && self.pristine(g)
+                        && list.iter().skip(used).all(droppable)
+                        && args.first().is_none_or(droppable)
+                    {
+                        let g = g.clone();
+                        let trimmed: Vec<Abs> = list.into_iter().take(used).collect();
+                        let mut escaped = std::collections::HashSet::new();
+                        let arg_rs: Vec<RExpr> = trimmed.iter().map(|a| self.operand_rexpr(s, a, &mut escaped, out)).collect();
+                        self.freeze_before_opaque_call(s, pc, out);
+                        let dst = Js::opaque_call_var(pc);
+                        self.emit_temp(s, dst, RExpr::Call(Box::new(RExpr::Global(g)), arg_rs), pc, out);
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, Abs::Dyn(RExpr::Var(dst)), Abs::Undef, ret, pc, out);
+                        return Step::Continue;
+                    }
                 }
-                ("isNaN", v) => self.to_number_static(s, v.unwrap_or(&Abs::Undef)).map(|n| Abs::Bool(n.f().is_nan())),
-                ("isFinite", v) => self.to_number_static(s, v.unwrap_or(&Abs::Undef)).map(|n| Abs::Bool(n.f().is_finite())),
-                _ => None,
-            };
-            if let Some(v) = folded {
+            }
+        }
+        if let Abs::Dyn(RExpr::Global(g)) = &callee {
+            if let Some(v) = self.fold_global_call(s, g, &args) {
                 s.top_mut().pc += 1;
                 self.finish_call(s, v, Abs::Undef, ret, pc, out);
                 return Step::Continue;
@@ -7187,7 +7374,7 @@ impl Js {
         // A modeled static method on a global (e.g. `String.fromCharCode`): fold
         // when static, otherwise fall through to a pass-through call.
         if let Abs::Dyn(RExpr::Get(obj, method)) = &callee {
-            if let RExpr::Global(g) = &**obj {
+            if let (RExpr::Global(g), true) = (&**obj, matches!(&**obj, RExpr::Global(g) if self.pristine(g))) {
                 // `Number.parseInt`/`parseFloat` are the global functions; the
                 // `Number.is*` predicates do not coerce, so any static
                 // primitive decides them.
@@ -7234,11 +7421,11 @@ impl Js {
             // as `RExpr::Str` because `get_prop` residualizes primitive reads to
             // `base.key`. Fold deterministic methods so deobfuscated/JSFuck string
             // pipelines collapse to literals.
-            if let RExpr::Str(recv) = &**obj {
+            if let (RExpr::Str(recv), true) = (&**obj, self.pristine("String")) {
                 let recv = recv.clone();
                 let method = method.clone();
                 if let Some(Abs::Ref(re)) = args.first() {
-                    if matches!(&s.heap[re], HeapObj::Builtin { kind, .. } if kind == "RegExp") {
+                    if matches!(&s.heap[re], HeapObj::Builtin { kind, .. } if kind == "RegExp") && self.pristine("RegExp") {
                         let re = *re;
                         if let Some(v) = self.try_string_regex_method(s, &recv, &method, re, &args[1..], pc) {
                             s.top_mut().pc += 1;
@@ -9228,10 +9415,11 @@ impl Js {
             }
             HeapObj::Builtin { kind, data } if kind == "RegExp" => {
                 let data = data.clone();
-                let mut ops = vec![Op::Eval {
-                    dst,
-                    expr: RExpr::New(Box::new(RExpr::Global("RegExp".into())), vec![data[0].to_rexpr(), data[1].to_rexpr()]),
-                }];
+                // A literal: a fresh intrinsic RegExp whatever `RegExp` names.
+                let (Abs::Str(src), Abs::Str(flags)) = (&data[0], &data[1]) else {
+                    unreachable!("a modeled RegExp has a static pattern and flags")
+                };
+                let mut ops = vec![Op::Eval { dst, expr: RExpr::RegexLit(src.clone(), flags.clone()) }];
                 if data[2] != Abs::Num(JsNum::int(0)) {
                     let li = match &data[2] {
                         Abs::Ref(_) => RExpr::Num(JsNum::int(0)),
@@ -9413,10 +9601,11 @@ impl Js {
             }
             HeapObj::Builtin { kind, data } if kind == "RegExp" => {
                 let data = data.clone();
-                let mut ops = vec![Op::Eval {
-                    dst,
-                    expr: RExpr::New(Box::new(RExpr::Global("RegExp".into())), vec![data[0].to_rexpr(), data[1].to_rexpr()]),
-                }];
+                // A literal: a fresh intrinsic RegExp whatever `RegExp` names.
+                let (Abs::Str(src), Abs::Str(flags)) = (&data[0], &data[1]) else {
+                    unreachable!("a modeled RegExp has a static pattern and flags")
+                };
+                let mut ops = vec![Op::Eval { dst, expr: RExpr::RegexLit(src.clone(), flags.clone()) }];
                 if data[2] != Abs::Num(JsNum::int(0)) {
                     let li = match &data[2] {
                         Abs::Ref(_) => RExpr::Num(JsNum::int(0)),
@@ -9815,8 +10004,17 @@ impl Js {
     /// operand `stack[sp]` read once, then used after intervening calls moved
     /// `sp` or mutated `stack`.
     fn freeze_before_opaque_call(&self, s: &mut State, pc: usize, out: &mut Vec<Op>) {
+        // (A standard built-in, or a member path of one such as `Math.max`,
+        // cannot change: a program that may write it does not assume it.)
+        fn builtin_path(js: &Js, e: &RExpr) -> bool {
+            match e {
+                RExpr::Global(g) => crate::pristine::BUILTIN_GLOBALS.contains(&g.as_str()) && js.pristine(g),
+                RExpr::Get(b, _) => builtin_path(js, b),
+                _ => false,
+            }
+        }
         self.freeze_readers(s, pc, out, &|e| {
-            matches!(e, RExpr::Get(..) | RExpr::Index(..) | RExpr::Global(..))
+            matches!(e, RExpr::Get(..) | RExpr::Index(..) | RExpr::Global(..)) && !builtin_path(self, e)
         });
     }
 
@@ -10104,14 +10302,14 @@ impl Js {
         let RExpr::Get(base, m) = callee else { return false };
         match &**base {
             // Direct `Global.method(...)`.
-            RExpr::Global(g) => Self::is_total_builtin(g, m),
+            RExpr::Global(g) => Self::is_total_builtin(g, m) && self.pristine(g),
             // `Global.method.call(recv, ...)` / `.apply(recv, argsArray)`. `.call`
             // is always safe for a total fn; `.apply` throws a TypeError unless its
             // second argument is array-like, so require a static array (or
             // null/undefined, which `apply` treats as no args).
             RExpr::Get(b2, m2) => {
                 let RExpr::Global(g) = &**b2 else { return false };
-                if !Self::is_total_builtin(g, m2) {
+                if !Self::is_total_builtin(g, m2) || !self.pristine(g) {
                     return false;
                 }
                 match m.as_str() {
@@ -10408,6 +10606,9 @@ impl Js {
         // (Unrolled loop heads are chained blocks: straight-line code is a
         // program without a conditional transfer.)
         let straight = prog.blocks.iter().all(|b| !matches!(b.term, Terminator::Cond { .. }));
+        if std::env::var_os("PRELUDE_DEBUG").is_some() {
+            eprintln!("[PRELUDE] {} straight={straight} new_fns={}\n{}", self.names[fid], self.residual_fns.borrow().len() - fns_before, self.dump(&prog));
+        }
         straight && self.residual_fns.borrow().len() == fns_before
     }
 
@@ -11306,7 +11507,7 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -
             heap.push(CHeap::Object(vs));
             JsVal::Ref(heap.len() - 1)
         }
-        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) => {
+        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
                  read / call / new / residual function / bound method; validate with the Node oracle"
@@ -11416,6 +11617,7 @@ fn fmt_rexpr(e: &RExpr) -> String {
         // call position; only `do_call` reattaches the receiver.
         RExpr::BoundMethod { func, .. } => fmt_rexpr(func),
         RExpr::Yield(e) => format!("(yield {})", fmt_rexpr(e)),
+        RExpr::RegexLit(p, f) => format!("/{}/{f}", regex_literal_source(p)),
         RExpr::Await(e) => format!("(await {})", fmt_rexpr(e)),
         RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(fmt_rexpr).collect::<Vec<_>>().join(", ")),
         RExpr::ObjectLit(fs) => {

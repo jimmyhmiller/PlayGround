@@ -1822,7 +1822,12 @@ fn main() {
                     cases.push((src, js));
                 }
                 Residual::Rejected(_) => rejected += 1,
-                Residual::Refused(_) => refused += 1,
+                Residual::Refused(e) => {
+                    refused += 1;
+                    if std::env::var_os("FUZZ_SHOW_REFUSED").is_some() {
+                        eprintln!("\nrefused seed={seed}: {e}");
+                    }
+                }
                 Residual::Panicked(e) => {
                     panics.push((seed, p, e.clone()));
                     eprintln!("\n!! PANIC seed={seed}: {e}");

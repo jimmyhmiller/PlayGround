@@ -219,7 +219,7 @@ fn program_reads_var(prog: &Program<Op, Cond>, v: usize) -> bool {
 
 fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
@@ -654,6 +654,7 @@ fn count_program(prog: &Program<Op, Cond>, counts: &mut HashMap<usize, usize>, g
 fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut HashSet<String>) {
     match e {
         RExpr::Var(v) => *counts.entry(*v).or_insert(0) += 1,
+        RExpr::RegexLit(..) => {}
         RExpr::Global(g) => {
             // `a.b` style global paths count by their first identifier.
             let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
@@ -864,6 +865,7 @@ fn js(e: &RExpr, min: u8) -> String {
             _ => panic!("opaque operator `{op}` with unexpected arity {}", args.len()),
         },
         RExpr::Global(name) => name.clone(),
+        RExpr::RegexLit(p, f) => format!("/{}/{f}", partial::js::regex_literal_source(p)),
         RExpr::Get(o, k) => render_get(o, js(o, 0), k),
         RExpr::Call(callee, args) => {
             let a: Vec<String> = args.iter().map(|x| js(x, P_ASSIGN)).collect();

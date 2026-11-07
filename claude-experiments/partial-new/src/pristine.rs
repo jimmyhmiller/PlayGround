@@ -1,0 +1,291 @@
+//! Which built-ins a residual program may replace at runtime.
+//!
+//! The specializer assumes the standard built-ins (`String`, `Math`,
+//! `Array.prototype.map`, ...) are what they are in a fresh realm, the way
+//! Prepack does, unless the program itself writes them. The program's runtime
+//! writes are exactly the residual program's writes, so this module scans a
+//! finished residual for them:
+//!
+//! - an assignment to a global variable that names a built-in;
+//! - a property write, delete or definition whose target is a built-in (a
+//!   global built-in, the global object, or anything reached from one, such as
+//!   `Array.prototype`), which makes that built-in's root name written (and,
+//!   on the global object, the key);
+//! - a write whose target is not provably a fresh object of the residual's
+//!   own making, with a static key naming a built-in global (the target could
+//!   be the global object);
+//! - a write with a computed key to such a target: it could write any name
+//!   on the global object ("wild").
+//!
+//! The driver re-specializes with the written names (all of them, when wild)
+//! treated as unknown runtime values until no assumption conflicts.
+
+use std::collections::{BTreeSet, HashMap};
+
+use crate::js::{Cond, Op, RExpr};
+use crate::residual::{Program, Terminator};
+
+/// The standard global names whose values the specializer may assume.
+pub const BUILTIN_GLOBALS: &[&str] = &[
+    "Object", "Function", "Array", "Number", "parseFloat", "parseInt", "Infinity", "NaN", "undefined", "Boolean",
+    "String", "Symbol", "Date", "Promise", "RegExp", "Error", "AggregateError", "EvalError", "RangeError",
+    "ReferenceError", "SyntaxError", "TypeError", "URIError", "JSON", "Math", "Intl", "ArrayBuffer", "Atomics",
+    "Uint8Array", "Int8Array", "Uint16Array", "Int16Array", "Uint32Array", "Int32Array", "Float32Array",
+    "Float64Array", "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set",
+    "WeakMap", "WeakSet", "WeakRef", "Proxy", "Reflect", "decodeURI", "decodeURIComponent", "encodeURI",
+    "encodeURIComponent", "escape", "unescape", "eval", "isFinite", "isNaN", "TextDecoder", "TextEncoder",
+];
+
+/// Names of the global object itself.
+const GLOBAL_OBJECT_NAMES: &[&str] = &["globalThis", "global", "window", "self"];
+
+/// What a residual program writes that may change built-ins.
+#[derive(Debug, Default, Clone)]
+pub struct Writes {
+    /// Built-in names written (a global variable, a property of the global
+    /// object, or anything under a built-in's root).
+    pub names: BTreeSet<String>,
+    /// A computed-key write to a target that could be the global object or a
+    /// built-in: any built-in may have changed.
+    pub wild: bool,
+}
+
+impl Writes {
+    pub fn merge(&mut self, o: &Writes) {
+        self.names.extend(o.names.iter().cloned());
+        self.wild |= o.wild;
+    }
+}
+
+/// What a write target is known to be.
+enum Target {
+    /// An object the residual made itself (a literal, `[]`, `{}`).
+    Fresh,
+    /// The global object or something reached from built-in `root`.
+    Builtin { root: String, global_object: bool },
+    /// Anything else (a parameter, a call result, a property of one).
+    Unknown,
+}
+
+/// Scan one residual function body.
+pub fn scan(prog: &Program<Op, Cond>) -> Writes {
+    let mut defs: HashMap<usize, Vec<Def>> = HashMap::new();
+    collect_defs(prog, &mut defs);
+    let num = crate::inline::number_vars(prog, &std::collections::HashSet::new());
+    let mut w = Writes::default();
+    scan_program(prog, &Ctx { defs, num }, &mut w);
+    w
+}
+
+struct Ctx {
+    defs: HashMap<usize, Vec<Def>>,
+    /// Variables certainly holding Numbers (an index write with one cannot
+    /// name a built-in).
+    num: std::collections::HashSet<usize>,
+}
+
+#[derive(Clone)]
+enum Def {
+    Expr(RExpr),
+    Fresh,
+    Other,
+}
+
+fn collect_defs(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, Vec<Def>>) {
+    for b in &prog.blocks {
+        for op in &b.ops {
+            match op {
+                Op::Assign { var, expr } | Op::Eval { dst: var, expr } => defs.entry(*var).or_default().push(Def::Expr(expr.clone())),
+                Op::NewArray { dst, .. } | Op::NewObject { dst, .. } => defs.entry(*dst).or_default().push(Def::Fresh),
+                Op::Try { body, catch_slot, catch_body } => {
+                    if let Some(c) = catch_slot {
+                        defs.entry(*c).or_default().push(Def::Other);
+                    }
+                    collect_defs(body, defs);
+                    collect_defs(catch_body, defs);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn classify(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, depth: usize) -> Target {
+    if depth > 32 {
+        return Target::Unknown;
+    }
+    match e {
+        RExpr::ArrayLit(_) | RExpr::ObjectLit(_) => Target::Fresh,
+        RExpr::Global(g) => {
+            let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+            if GLOBAL_OBJECT_NAMES.contains(&head.as_str()) {
+                Target::Builtin { root: head, global_object: true }
+            } else if BUILTIN_GLOBALS.contains(&head.as_str()) {
+                Target::Builtin { root: head, global_object: false }
+            } else {
+                Target::Unknown
+            }
+        }
+        RExpr::Get(o, _) | RExpr::Index(o, _) => match classify(o, defs, depth + 1) {
+            Target::Builtin { root: _, global_object: true } => {
+                // A property of the global object: a built-in if its key names one.
+                match e {
+                    RExpr::Get(_, k) if BUILTIN_GLOBALS.contains(&k.as_str()) => Target::Builtin { root: k.clone(), global_object: false },
+                    _ => Target::Unknown,
+                }
+            }
+            Target::Builtin { root, .. } => Target::Builtin { root, global_object: false },
+            // (A property read from a fresh object can hold anything.)
+            _ => Target::Unknown,
+        },
+        RExpr::Var(v) => match defs.get(v).map(|d| d.as_slice()) {
+            Some([Def::Fresh]) => Target::Fresh,
+            Some(ds) if !ds.is_empty() && ds.iter().all(|d| matches!(d, Def::Fresh)) => Target::Fresh,
+            Some([Def::Expr(x)]) => classify(x, defs, depth + 1),
+            _ => Target::Unknown,
+        },
+        _ => Target::Unknown,
+    }
+}
+
+/// Record a write of `key` (a static key, or `None` for a computed one) to
+/// `target`.
+fn write(target: &RExpr, key: Option<&str>, defs: &HashMap<usize, Vec<Def>>, w: &mut Writes) {
+    match classify(target, defs, 0) {
+        Target::Fresh => {}
+        Target::Builtin { root: _, global_object: true } => match key {
+            Some(k) => {
+                if BUILTIN_GLOBALS.contains(&k) {
+                    w.names.insert(k.to_string());
+                }
+            }
+            None => w.wild = true,
+        },
+        Target::Builtin { root, global_object: false } => {
+            w.names.insert(root);
+        }
+        Target::Unknown => match key {
+            Some(k) => {
+                if BUILTIN_GLOBALS.contains(&k) {
+                    w.names.insert(k.to_string());
+                }
+            }
+            None => w.wild = true,
+        },
+    }
+}
+
+/// A static key: a primitive literal, as the property key it converts to.
+fn static_key(e: &RExpr) -> Option<String> {
+    match e {
+        RExpr::Str(s) => Some(s.clone()),
+        RExpr::Num(n) => Some(n.to_js_string()),
+        RExpr::Bool(b) => Some(b.to_string()),
+        RExpr::Null => Some("null".into()),
+        RExpr::Undef => Some("undefined".into()),
+        _ => None,
+    }
+}
+
+fn scan_program(prog: &Program<Op, Cond>, cx: &Ctx, w: &mut Writes) {
+    let defs = &cx.defs;
+    for b in &prog.blocks {
+        for op in &b.ops {
+            match op {
+                Op::AssignGlobal { name, expr } => {
+                    if BUILTIN_GLOBALS.contains(&name.as_str()) {
+                        w.names.insert(name.clone());
+                    }
+                    scan_expr(expr, defs, w);
+                }
+                Op::SetProp { obj, key, val } => {
+                    write(obj, Some(key), defs, w);
+                    scan_expr(obj, defs, w);
+                    scan_expr(val, defs, w);
+                }
+                Op::DeleteProp { obj, key } => {
+                    write(obj, Some(key), defs, w);
+                    scan_expr(obj, defs, w);
+                }
+                Op::SetIndex { arr, index, val } => {
+                    if !crate::inline::is_number(index, &cx.num) {
+                        write(arr, static_key(index).as_deref(), defs, w);
+                    }
+                    scan_expr(arr, defs, w);
+                    scan_expr(index, defs, w);
+                    scan_expr(val, defs, w);
+                }
+                Op::DeleteIndex { arr, index } => {
+                    if !crate::inline::is_number(index, &cx.num) {
+                        write(arr, static_key(index).as_deref(), defs, w);
+                    }
+                    scan_expr(arr, defs, w);
+                    scan_expr(index, defs, w);
+                }
+                Op::PushOp { arr, val } => {
+                    // `arr.push(v)` writes indices and `length`, never a
+                    // built-in's name.
+                    scan_expr(arr, defs, w);
+                    scan_expr(val, defs, w);
+                }
+                Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::Return(expr) | Op::Throw(expr) | Op::Effect(expr) => {
+                    scan_expr(expr, defs, w)
+                }
+                Op::NewArray { elems, .. } => elems.iter().for_each(|e| scan_expr(e, defs, w)),
+                Op::NewObject { fields, .. } => fields.iter().for_each(|(_, e)| scan_expr(e, defs, w)),
+                Op::Try { body, catch_body, .. } => {
+                    scan_program(body, cx, w);
+                    scan_program(catch_body, cx, w);
+                }
+            }
+        }
+        if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &b.term {
+            scan_expr(e, defs, w);
+        }
+    }
+}
+
+/// Writes made by calls of the reflective built-ins (`Object.defineProperty`,
+/// `Object.assign`, `Reflect.set`, ...), anywhere in an expression.
+fn scan_expr(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, w: &mut Writes) {
+    if let RExpr::Call(callee, args) = e {
+        let name = match &**callee {
+            RExpr::Get(o, m) => match &**o {
+                RExpr::Global(g) => Some(format!("{g}.{m}")),
+                _ => None,
+            },
+            _ => None,
+        };
+        match name.as_deref() {
+            Some("Object.defineProperty") | Some("Reflect.defineProperty") | Some("Reflect.set") | Some("Reflect.deleteProperty") => {
+                if let Some(t) = args.first() {
+                    write(t, args.get(1).and_then(static_key).as_deref(), defs, w);
+                }
+            }
+            Some("Object.defineProperties") | Some("Object.assign") | Some("Object.setPrototypeOf") | Some("Reflect.setPrototypeOf") => {
+                if let Some(t) = args.first() {
+                    write(t, None, defs, w);
+                }
+            }
+            _ => {}
+        }
+    }
+    match e {
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
+            scan_expr(a, defs, w);
+            scan_expr(b, defs, w);
+        }
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => scan_expr(o, defs, w),
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().for_each(|x| scan_expr(x, defs, w)),
+        RExpr::Call(c, xs) | RExpr::New(c, xs) => {
+            scan_expr(c, defs, w);
+            xs.iter().for_each(|x| scan_expr(x, defs, w));
+        }
+        RExpr::BoundMethod { func, recv } => {
+            scan_expr(func, defs, w);
+            scan_expr(recv, defs, w);
+        }
+        RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| scan_expr(x, defs, w)),
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {}
+    }
+}

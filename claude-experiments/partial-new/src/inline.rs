@@ -76,7 +76,7 @@ fn visit(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
 /// The direct subexpressions of `e`, in evaluation order.
 fn children(e: &RExpr) -> Vec<&RExpr> {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) => {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {
             vec![]
         }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![a, b],
@@ -234,7 +234,7 @@ fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
         return;
     }
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             substitute(a, t, value);
             substitute(b, t, value);
@@ -312,6 +312,13 @@ fn inline_program(
 /// Number (including `-0` and `NaN`); for a BigInt it would throw, which is
 /// why a merely numeric operand does not qualify.
 pub fn drop_number_coercions(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
+    let num = number_vars(prog, keep);
+    rewrite_program(prog, &num);
+}
+
+/// The variables of `prog` that certainly hold Numbers (see
+/// `drop_number_coercions`).
+pub fn number_vars(prog: &Program<Op, Cond>, keep: &HashSet<usize>) -> HashSet<usize> {
     let mut defs: HashMap<usize, Vec<Option<RExpr>>> = HashMap::new();
     collect_defs(prog, &mut defs);
     let mut num: HashSet<usize> = defs
@@ -332,7 +339,7 @@ pub fn drop_number_coercions(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>
             num.remove(&v);
         }
     }
-    rewrite_program(prog, &num);
+    num
 }
 
 /// Each variable's definitions: the assigned expression, or `None` for a
@@ -358,7 +365,7 @@ fn collect_defs(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, Vec<Option<R
 }
 
 /// Is `e` certainly a Number (when it evaluates without throwing)?
-fn is_number(e: &RExpr, num: &HashSet<usize>) -> bool {
+pub fn is_number(e: &RExpr, num: &HashSet<usize>) -> bool {
     use crate::js::Bop;
     match e {
         RExpr::Num(_) => true,
@@ -392,7 +399,7 @@ fn rewrite(e: &mut RExpr, num: &HashSet<usize>) {
 
 fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
     match e {
-        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) => {}
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) => {}
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
             f(b);
