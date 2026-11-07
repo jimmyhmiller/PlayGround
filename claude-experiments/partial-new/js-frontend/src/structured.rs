@@ -566,10 +566,16 @@ pub(crate) fn render_structured(prog: &Program<Op, Cond>, ind: &str, in_try: boo
     let mut stmts = g.do_tree(prog.entry.0, &halt);
     if in_try {
         stmts = vec![Stmt::Block { label: wrap, body: stmts }];
-    } else if let Some(Stmt::Exit(s)) = stmts.last() {
+    } else {
         // Falling off the end of a function body returns undefined anyway.
-        if s == "return undefined;" {
-            stmts.pop();
+        match stmts.last() {
+            Some(Stmt::Exit(s)) if s == "return undefined;" => {
+                stmts.pop();
+            }
+            Some(Stmt::Op(Op::Return(RExpr::Undef))) => {
+                stmts.pop();
+            }
+            _ => {}
         }
     }
     loop {

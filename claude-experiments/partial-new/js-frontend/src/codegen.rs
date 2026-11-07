@@ -431,7 +431,10 @@ fn render_blocks(prog: &Program<Op, Cond>, ind: &str, in_try: bool) -> String {
     if straight_line {
         // A single Halt block: emit the ops and fall through (the block ends
         // naturally; a function then returns undefined, a try block continues).
-        for op in &prog.blocks[0].ops {
+        let ops = &prog.blocks[0].ops;
+        // (A function body's final `return undefined;` is falling off its end.)
+        let n = if !in_try && matches!(ops.last(), Some(Op::Return(RExpr::Undef))) { ops.len() - 1 } else { ops.len() };
+        for op in &ops[..n] {
             let _ = writeln!(s, "{ind}{}", op_to_js(op, ind));
         }
         return s;

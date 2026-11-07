@@ -2879,7 +2879,7 @@ impl Js {
         keep.insert(ARGUMENTS_VAR_ID);
         crate::inline::strip_bound_methods(main);
         crate::inline::drop_number_coercions(main, &keep);
-        crate::inline::drop_dead_defs(main, &keep);
+        crate::inline::drop_dead_defs(main, &keep, &|e, num| self.pure_builtin_call(e, num));
         crate::inline::inline_temps(main, &keep);
         crate::coalesce::coalesce_vars(main, &keep);
         for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
@@ -2889,7 +2889,7 @@ impl Js {
             keep.extend(rf.param_vars.iter().copied());
             crate::inline::strip_bound_methods(&mut rf.body);
             crate::inline::drop_number_coercions(&mut rf.body, &keep);
-            crate::inline::drop_dead_defs(&mut rf.body, &keep);
+            crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num| self.pure_builtin_call(e, num));
             crate::inline::inline_temps(&mut rf.body, &keep);
             crate::coalesce::coalesce_vars(&mut rf.body, &keep);
         }
@@ -3127,6 +3127,30 @@ impl Js {
         ]
     }
 
+    /// Is `e` a call of a standard built-in with no effect at all: `Date.now()`,
+    /// `Math.random()` (its generator state is unobservable), or a `Math`
+    /// function of Numbers (`num`: variables certainly holding one)? Unread,
+    /// such a call can go.
+    fn pure_builtin_call(&self, e: &RExpr, num: &std::collections::HashSet<usize>) -> bool {
+        let RExpr::Call(c, args) = e else { return false };
+        let RExpr::Get(o, m) = &**c else { return false };
+        let RExpr::Global(g) = &**o else { return false };
+        let pure = match (g.as_str(), m.as_str()) {
+            ("Date", "now") | ("Math", "random") => args.is_empty(),
+            ("Math", m) => {
+                matches!(
+                    m,
+                    "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atan2" | "atanh" | "cbrt" | "ceil" | "clz32"
+                        | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround" | "hypot" | "imul" | "log" | "log10"
+                        | "log1p" | "log2" | "max" | "min" | "pow" | "round" | "sign" | "sin" | "sinh" | "sqrt" | "tan"
+                        | "tanh" | "trunc"
+                ) && args.iter().all(|a| crate::inline::is_number(a, num))
+            }
+            _ => false,
+        };
+        pure && self.pristine(g)
+    }
+
     /// main's single parameter is the dynamic input (residual variable 0).
     pub fn start(&self) -> State {
         let mut locals = vec![Abs::Undef; self.nslots[self.main]];
@@ -3239,7 +3263,11 @@ impl Js {
                 for rf in self.residual_fns.borrow().iter() {
                     w.merge(&crate::pristine::scan(&rf.body));
                 }
-                let assumed = self.assumed_pristine.borrow().clone();
+                let mut assumed = self.assumed_pristine.borrow().clone();
+                // (The residual cleanup deletes unread `Date.now()` and `Math`
+                // calls, relying on these: see `pure_builtin_call`.)
+                assumed.insert("Date".to_string());
+                assumed.insert("Math".to_string());
                 if std::env::var_os("PRISTINE_DEBUG").is_some() {
                     eprintln!("[PRISTINE] assumed={assumed:?} written={:?} wild={}", w.names, w.wild);
                 }
@@ -6180,6 +6208,13 @@ impl Js {
             }
             fields.push(("enumerable".to_string(), RExpr::Bool(p.attrs & ENUMERABLE != 0)));
             fields.push(("configurable".to_string(), RExpr::Bool(p.attrs & CONFIGURABLE != 0)));
+            // An ordinary object's shell has no own properties, so this
+            // defines a new one: a field at its default (`false`,
+            // `undefined`) can go. (A function or array has intrinsic own
+            // properties a definition could be updating.)
+            if matches!(obj, HeapObj::Object { .. }) {
+                fields.retain(|(_, v)| !matches!(v, RExpr::Bool(false) | RExpr::Undef));
+            }
             let desc = self.aux_var(1, addr, i);
             out.push(Op::NewObject { dst: desc, fields });
             let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
@@ -6203,6 +6238,10 @@ impl Js {
 
     /// The shell of a non-plain ordinary object: `Object.create(proto)`.
     fn object_shell(&self, dst: usize, proto: &Abs, proto_r: RExpr) -> Op {
+        if *proto == INTRINSIC_PROTO {
+            // `Object.create(Object.prototype)` is `{}`.
+            return Op::NewObject { dst, fields: vec![] };
+        }
         let proto_r = if *proto == INTRINSIC_PROTO {
             RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "prototype".to_string())
         } else {

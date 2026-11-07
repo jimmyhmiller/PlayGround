@@ -439,25 +439,47 @@ fn rewrite_program(prog: &mut Program<Op, Cond>, num: &HashSet<usize>) {
 /// (a call, a read that may throw) keeps the evaluation as `Op::Effect`, any
 /// other is deleted, which may leave further definitions unread; repeated to
 /// a fixpoint.
-pub fn drop_dead_defs(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
+///
+/// `pure_call` says whether a call has no effect (a standard built-in such as
+/// `Date.now()`), so an unread one is deleted like any pure expression; `num`
+/// gives it the variables certainly holding Numbers.
+pub fn drop_dead_defs(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, pure_call: &dyn Fn(&RExpr, &HashSet<usize>) -> bool) {
     loop {
         let mut defs: HashMap<usize, usize> = HashMap::new();
         let mut uses: HashMap<usize, usize> = HashMap::new();
         count_program(prog, &mut defs, &mut uses);
-        if !drop_dead_in(prog, keep, &uses) {
+        let num = number_vars(prog, keep);
+        if !drop_dead_in(prog, keep, &uses, &|e| has_effect(e, &|c| pure_call(c, &num))) {
             break;
         }
     }
 }
 
-fn drop_dead_in(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, uses: &HashMap<usize, usize>) -> bool {
+/// May evaluating `e` have an effect (including throwing)? A call does unless
+/// `pure_call` says otherwise and its parts have none.
+fn has_effect(e: &RExpr, pure_call: &dyn Fn(&RExpr) -> bool) -> bool {
+    match e {
+        RExpr::Call(c, xs) if pure_call(e) => {
+            // The callee path (`Date.now`) and the arguments must be inert too.
+            let callee_inert = matches!(&**c, RExpr::Get(o, _) if matches!(&**o, RExpr::Global(_)));
+            !callee_inert || xs.iter().any(|x| has_effect(x, pure_call))
+        }
+        RExpr::Bin(_, a, b) => has_effect(a, pure_call) || has_effect(b, pure_call),
+        RExpr::Opaque(op, xs) => op == "in" || op == "instanceof" || xs.iter().any(|x| has_effect(x, pure_call)),
+        RExpr::ArrayLit(xs) | RExpr::FnRef { caps: xs, .. } => xs.iter().any(|x| has_effect(x, pure_call)),
+        RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| has_effect(x, pure_call)),
+        other => crate::js::may_throw(other),
+    }
+}
+
+fn drop_dead_in(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, uses: &HashMap<usize, usize>, effect: &dyn Fn(&RExpr) -> bool) -> bool {
     let mut changed = false;
     for b in &mut prog.blocks {
         let ops = std::mem::take(&mut b.ops);
         for mut op in ops {
             if let Op::Try { body, catch_body, .. } = &mut op {
-                changed |= drop_dead_in(body, keep, uses);
-                changed |= drop_dead_in(catch_body, keep, uses);
+                changed |= drop_dead_in(body, keep, uses, effect);
+                changed |= drop_dead_in(catch_body, keep, uses, effect);
             }
             let dead = op_def(&op).is_some_and(|t| !keep.contains(&t) && !uses.contains_key(&t));
             if !dead {
@@ -466,7 +488,7 @@ fn drop_dead_in(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>, uses: &Hash
             }
             changed = true;
             let value = op_value(&op).expect("a definition has a value");
-            if crate::js::may_throw(&value) {
+            if effect(&value) {
                 b.ops.push(Op::Effect(value));
             }
         }
