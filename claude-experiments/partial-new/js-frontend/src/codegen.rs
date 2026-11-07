@@ -884,7 +884,13 @@ fn render_function_with(
         let names: Vec<String> = decls.iter().map(|v| var_js(*v)).collect();
         let _ = writeln!(s, "  let {};", names.join(", "));
     }
-    s.push_str(&render_blocks(prog, "  ", false));
+    let body = render_blocks(prog, "  ", false);
+    // (A `return;` that ends the body is falling off its end.)
+    let body = match body.strip_suffix("  return;\n") {
+        Some(rest) if rest.is_empty() || rest.ends_with('\n') => rest.to_string(),
+        _ => body,
+    };
+    s.push_str(&body);
     let _ = writeln!(s, "}}");
     SHORT.with(|n| *n.borrow_mut() = None);
     s
@@ -1123,6 +1129,7 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
             inc_dec_into(&var_js(*var), expr).unwrap()
         }
         Op::Assign { var, expr } => format!("{} = {};", var_js(*var), js_assign(expr)),
+        Op::Return(RExpr::Undef) => "return;".to_string(),
         Op::Return(e) => format!("return {};", rexpr_to_js(e)),
         Op::NewObject { dst, fields } => {
             let fs: Vec<String> = fields
@@ -1260,7 +1267,8 @@ fn js(e: &RExpr, min: u8) -> String {
         }
         RExpr::Str(s) => js_string(s),
         RExpr::Bool(b) => b.to_string(),
-        RExpr::Undef => "undefined".to_string(),
+        // (`void 0`: shorter, and no binding can shadow it.)
+        RExpr::Undef => wrap(P_UNARY, "void 0".to_string()),
         RExpr::Null => "null".to_string(),
         RExpr::This => "this".to_string(),
         RExpr::Var(v) => var_js(*v),
