@@ -3,7 +3,9 @@
 // Run prepack-revived's hard-case corpus (test/serializer/hard) through
 // partial-new and score it the way its own scoreboard does.
 //
-//   node tools/prepack-hard.js <path-to-prepack-revived> [--json out.json] [filter...]
+//   node tools/prepack-hard.js <path-to-prepack-revived> [--suite hard] [--json out.json] [filter...]
+//
+// `--suite` picks another test/serializer directory (basic, abstract, ...).
 //
 // A test is a script defining `inspect()`; unknown values are written
 // `__abstract(type, "src")` (usually as `global.__abstract ? __abstract(...) : v`),
@@ -43,13 +45,15 @@ if (!root) {
   process.exit(2);
 }
 let jsonOut = null;
+let suite = 'hard';
 const filters = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === '--json') jsonOut = argv[++i];
+  else if (argv[i] === '--suite') suite = argv[++i];
   else filters.push(argv[i]);
 }
 const bin = path.resolve(__dirname, '../target/release/js-frontend');
-const hardDir = path.join(root, 'test/serializer/hard');
+const hardDir = path.join(root, 'test/serializer', suite);
 
 function walk(d) {
   let out = [];

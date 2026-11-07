@@ -2136,49 +2136,62 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
 /// stack. Used only when the compact pass-through `Opaque` form would be unsound;
 /// see `compile_expr`.
 fn compile_short_circuit(op: &str, args: &[Expr], code: &mut Vec<Instr>, aux: &mut CompileAux) {
+    // The value goes through a scratch slot, and the branch registers its
+    // join like an `if` statement's: both paths then reach the end with the
+    // same operand stack and only that slot (merged there) differing, instead
+    // of each specializing the rest of the enclosing expression on its own.
+    let t = aux.next_slot;
+    aux.next_slot += 1;
+    aux.max_slot = aux.max_slot.max(aux.next_slot);
     match op {
-        // a && b  ≡  let t = a; t ? b : t
+        // a && b  ≡  let t = a; if (t) t = b; t
         "&&" => {
             compile_expr(&args[0], code, aux);
-            code.push(Instr::Dup);
+            code.push(Instr::Store(t));
+            code.push(Instr::Load(t));
             let jz = code.len();
-            code.push(Instr::JmpIfFalsy(0)); // a falsy: keep a as the result
-            code.push(Instr::Pop); // a truthy: drop the kept a, value is b
+            code.push(Instr::JmpIfFalsy(0)); // a falsy: the result is a
             compile_expr(&args[1], code, aux);
+            code.push(Instr::Store(t));
             let end = code.len();
             patch(&mut code[jz], end);
+            code.push(Instr::Load(t));
+            aux.ifs.push((jz, end));
         }
-        // a || b  ≡  let t = a; t ? t : b
+        // a || b  ≡  let t = a; if (!t) t = b; t
         "||" => {
             compile_expr(&args[0], code, aux);
-            code.push(Instr::Dup);
+            code.push(Instr::Store(t));
+            code.push(Instr::Load(t));
             let jz = code.len();
             code.push(Instr::JmpIfFalsy(0)); // a falsy: evaluate b
             let jend = code.len();
-            code.push(Instr::Jmp(0)); // a truthy: keep a, skip b
+            code.push(Instr::Jmp(0)); // a truthy: the result is a
             let els = code.len();
-            code.push(Instr::Pop); // drop the kept a
             compile_expr(&args[1], code, aux);
+            code.push(Instr::Store(t));
             let end = code.len();
             patch(&mut code[jz], els);
             patch(&mut code[jend], end);
+            code.push(Instr::Load(t));
+            aux.ifs.push((jz, end));
         }
-        // a ?? b  ≡  let t = a; (t == null) ? b : t   (`== null` is true iff
-        // `t` is null or undefined — exactly the nullish test).
+        // a ?? b  ≡  let t = a; if (t == null) t = b; t  (`== null` is true
+        // iff `t` is null or undefined: exactly the nullish test).
         "??" => {
             compile_expr(&args[0], code, aux);
-            code.push(Instr::Dup);
+            code.push(Instr::Store(t));
+            code.push(Instr::Load(t));
             code.push(Instr::PushNull);
             code.push(Instr::OpaqueOp { op: "==".to_string(), arity: 2 });
             let jz = code.len();
-            code.push(Instr::JmpIfFalsy(0)); // (a == null) falsy: a not nullish, keep a
-            code.push(Instr::Pop); // nullish: drop a, value is b
+            code.push(Instr::JmpIfFalsy(0)); // not nullish: the result is a
             compile_expr(&args[1], code, aux);
-            let jend = code.len();
-            code.push(Instr::Jmp(0));
+            code.push(Instr::Store(t));
             let end = code.len();
-            patch(&mut code[jz], end); // falsy lands here with a still on the stack
-            patch(&mut code[jend], end);
+            patch(&mut code[jz], end);
+            code.push(Instr::Load(t));
+            aux.ifs.push((jz, end));
         }
         // a ? b : c
         "?:" => {
@@ -2186,13 +2199,17 @@ fn compile_short_circuit(op: &str, args: &[Expr], code: &mut Vec<Instr>, aux: &m
             let jz = code.len();
             code.push(Instr::JmpIfFalsy(0));
             compile_expr(&args[1], code, aux); // then
+            code.push(Instr::Store(t));
             let jend = code.len();
             code.push(Instr::Jmp(0));
             let els = code.len();
             compile_expr(&args[2], code, aux); // else
+            code.push(Instr::Store(t));
             let end = code.len();
             patch(&mut code[jz], els);
             patch(&mut code[jend], end);
+            code.push(Instr::Load(t));
+            aux.ifs.push((jz, end));
         }
         _ => unreachable!("compile_short_circuit on {op}"),
     }

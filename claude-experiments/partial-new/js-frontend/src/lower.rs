@@ -2304,6 +2304,12 @@ impl Compiler {
                 let slot = ctx.resolve_binding(bi.id.sym.as_str()).unwrap().slot;
                 self.lower_cond_assign(&a.right, ctx, &|v| Stmt::Set(slot, v), out)?;
             }
+            // `x ||= e`, `x &&= e`, `x ??= e`: the expression form, its value
+            // dropped.
+            ast::Expr::Assign(a) if matches!(a.op, ast::AssignOp::OrAssign | ast::AssignOp::AndAssign | ast::AssignOp::NullishAssign) => {
+                let e = self.lower_assign_expr(a, ctx)?;
+                out.push(Stmt::ExprStmt(e));
+            }
             ast::Expr::Assign(a) => {
                 let rhs = self.lower_expr(&a.right, ctx)?;
                 // A compound assignment `t <op>= r` desugars to `t = t <op> r`.
@@ -2521,6 +2527,11 @@ impl Compiler {
                     Err("`delete` as a value is not supported (use it as a statement)".into())
                 }
             },
+            // An optional chain, and a member access or call continuing one
+            // (`a?.b.c` short-circuits as a whole).
+            ast::Expr::OptChain(_) => self.lower_opt_chain(e, ctx),
+            ast::Expr::Member(m) if continues_chain(&m.obj) => self.lower_opt_chain(e, ctx),
+            ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if continues_chain(f)) => self.lower_opt_chain(e, ctx),
             ast::Expr::Member(m) => {
                 let obj = self.lower_expr(&m.obj, ctx)?;
                 match &m.prop {
@@ -2945,6 +2956,93 @@ impl Compiler {
             return Ok(Expr::CallPlain(Box::new(callee), args));
         }
         Ok(Expr::Call(Box::new(callee), args))
+    }
+
+    /// An optional chain (`a?.b`, `a?.[k]`, `f?.(x)`, and the member accesses
+    /// and calls after one): the base is evaluated once, and at each `?.` a
+    /// `null`/`undefined` value makes the whole rest of the chain `undefined`.
+    /// A call keeps its receiver (`a?.b()` calls `b` on `a`).
+    fn lower_opt_chain(&mut self, e: &ast::Expr, ctx: &mut FnCtx) -> R<Expr> {
+        let mut links = Vec::new();
+        let base = flatten_chain(e, &mut links);
+        let base = self.lower_expr(base, ctx)?;
+        self.chain_rest(base, &links, ctx)
+    }
+
+    fn chain_member(&mut self, obj: Expr, prop: &ast::MemberProp, ctx: &mut FnCtx) -> R<Expr> {
+        Ok(match prop {
+            ast::MemberProp::Ident(id) => Expr::Get(Box::new(obj), id.sym.to_string()),
+            ast::MemberProp::Computed(c) => Expr::Index(Box::new(obj), Box::new(self.lower_expr(&c.expr, ctx)?)),
+            ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+        })
+    }
+
+    /// A call of `func` with receiver `this` (`None`: a plain call).
+    fn chain_call(&mut self, func: Expr, this: Option<Expr>, args: &[ast::ExprOrSpread], ctx: &mut FnCtx) -> R<Expr> {
+        if args.iter().any(|a| a.spread.is_some()) {
+            let elems: Vec<&ast::ExprOrSpread> = args.iter().collect();
+            let arr = self.lower_spread_array(&elems, ctx)?;
+            return Ok(Expr::Call(Box::new(Expr::Get(Box::new(func), "apply".into())), vec![this.unwrap_or(Expr::Undefined), arr]));
+        }
+        let mut xs = Vec::with_capacity(args.len());
+        for a in args {
+            xs.push(self.lower_expr(&a.expr, ctx)?);
+        }
+        Ok(match this {
+            Some(t) => {
+                let mut call_args = vec![t];
+                call_args.extend(xs);
+                Expr::Call(Box::new(Expr::Get(Box::new(func), "call".into())), call_args)
+            }
+            None => match func {
+                // (A member read here is a method call on its own base.)
+                f @ (Expr::Get(..) | Expr::Index(..)) => Expr::Call(Box::new(f), xs),
+                f => Expr::Call(Box::new(f), xs),
+            },
+        })
+    }
+
+    fn chain_rest(&mut self, cur: Expr, links: &[ChainLink], ctx: &mut FnCtx) -> R<Expr> {
+        let Some((link, rest)) = links.split_first() else { return Ok(cur) };
+        let nullish = |v: Expr| Expr::Opaque("==".into(), vec![v, Expr::Null]);
+        match link {
+            ChainLink::Member(prop, optional) => {
+                if *optional {
+                    let t = ctx.fresh_slot();
+                    let next = self.chain_member(Expr::Var(t), prop, ctx)?;
+                    let tail = self.chain_rest(next, rest, ctx)?;
+                    Ok(Expr::Seq(vec![Stmt::Let(t, cur)], Box::new(Expr::Opaque("?:".into(), vec![nullish(Expr::Var(t)), Expr::Undefined, tail]))))
+                } else {
+                    let next = self.chain_member(cur, prop, ctx)?;
+                    self.chain_rest(next, rest, ctx)
+                }
+            }
+            ChainLink::Call(args, optional) => {
+                if *optional {
+                    // The callee is tested; a method keeps its receiver.
+                    let (stmts, f, this) = match cur {
+                        Expr::Get(r, p) => {
+                            let (tr, tf) = (ctx.fresh_slot(), ctx.fresh_slot());
+                            (vec![Stmt::Let(tr, *r), Stmt::Let(tf, Expr::Get(Box::new(Expr::Var(tr)), p))], tf, Some(Expr::Var(tr)))
+                        }
+                        Expr::Index(r, k) => {
+                            let (tr, tf) = (ctx.fresh_slot(), ctx.fresh_slot());
+                            (vec![Stmt::Let(tr, *r), Stmt::Let(tf, Expr::Index(Box::new(Expr::Var(tr)), k))], tf, Some(Expr::Var(tr)))
+                        }
+                        other => {
+                            let tf = ctx.fresh_slot();
+                            (vec![Stmt::Let(tf, other)], tf, None)
+                        }
+                    };
+                    let call = self.chain_call(Expr::Var(f), this, args, ctx)?;
+                    let tail = self.chain_rest(call, rest, ctx)?;
+                    Ok(Expr::Seq(stmts, Box::new(Expr::Opaque("?:".into(), vec![nullish(Expr::Var(f)), Expr::Undefined, tail]))))
+                } else {
+                    let call = self.chain_call(cur, None, args, ctx)?;
+                    self.chain_rest(call, rest, ctx)
+                }
+            }
+        }
     }
 
     /// Recognize `arr.push(x)`; returns `(arr_expr, args)` if it matches.
@@ -3515,6 +3613,54 @@ fn annex_b_names(s: &ast::Stmt, lexical: &mut Vec<String>, in_block: bool, out: 
             }
         }
         _ => {}
+    }
+}
+
+/// One link of an optional chain: a member access or a call, and whether it
+/// is reached through `?.`.
+enum ChainLink<'a> {
+    Member(&'a ast::MemberProp, bool),
+    Call(&'a [ast::ExprOrSpread], bool),
+}
+
+/// Is `e` an optional chain, or a member access/call continuing one (not
+/// through parentheses, which end a chain)?
+fn continues_chain(e: &ast::Expr) -> bool {
+    match e {
+        ast::Expr::OptChain(_) => true,
+        ast::Expr::Member(m) => continues_chain(&m.obj),
+        ast::Expr::Call(c) => matches!(&c.callee, ast::Callee::Expr(f) if continues_chain(f)),
+        _ => false,
+    }
+}
+
+/// The links of the chain ending at `e`, innermost first; returns its base.
+fn flatten_chain<'a>(e: &'a ast::Expr, links: &mut Vec<ChainLink<'a>>) -> &'a ast::Expr {
+    match e {
+        ast::Expr::OptChain(oc) => match &*oc.base {
+            ast::OptChainBase::Member(m) => {
+                let b = flatten_chain(&m.obj, links);
+                links.push(ChainLink::Member(&m.prop, oc.optional));
+                b
+            }
+            ast::OptChainBase::Call(c) => {
+                let b = flatten_chain(&c.callee, links);
+                links.push(ChainLink::Call(&c.args, oc.optional));
+                b
+            }
+        },
+        ast::Expr::Member(m) if continues_chain(&m.obj) => {
+            let b = flatten_chain(&m.obj, links);
+            links.push(ChainLink::Member(&m.prop, false));
+            b
+        }
+        ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if continues_chain(f)) => {
+            let ast::Callee::Expr(f) = &c.callee else { unreachable!() };
+            let b = flatten_chain(f, links);
+            links.push(ChainLink::Call(&c.args, false));
+            b
+        }
+        other => other,
     }
 }
 
