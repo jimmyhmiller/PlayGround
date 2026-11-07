@@ -2508,6 +2508,10 @@ impl Compiler {
                 }
             }
             // `delete obj.k` / `delete obj[i]` as a statement (the common form).
+            ast::Expr::Unary(u) if matches!(u.op, ast::UnaryOp::Delete) && continues_chain(&u.arg) => {
+                let v = self.lower_delete_chain(&u.arg, ctx)?;
+                out.push(Stmt::ExprStmt(v));
+            }
             ast::Expr::Unary(u) if matches!(u.op, ast::UnaryOp::Delete) => {
                 let member = match &*u.arg {
                     ast::Expr::Member(m) => m,
@@ -2621,9 +2625,30 @@ impl Compiler {
                     let arg = self.lower_expr(&u.arg, ctx)?;
                     Ok(Expr::Opaque(token.to_string(), vec![arg]))
                 }
-                ast::UnaryOp::Delete => {
-                    Err("`delete` as a value is not supported (use it as a statement)".into())
-                }
+                ast::UnaryOp::Delete => match &*u.arg {
+                    e if continues_chain(e) => self.lower_delete_chain(e, ctx),
+                    ast::Expr::Member(m) => {
+                        let obj = self.lower_expr(&m.obj, ctx)?;
+                        let key = match &m.prop {
+                            ast::MemberProp::Ident(id) => Expr::Str(id.sym.to_string()),
+                            ast::MemberProp::Computed(c) => self.lower_expr(&c.expr, ctx)?,
+                            ast::MemberProp::PrivateName(_) => return Err("private fields are not supported".into()),
+                        };
+                        Ok(Expr::DeleteValue(Box::new(obj), Box::new(key)))
+                    }
+                    ast::Expr::Paren(p) if matches!(&*p.expr, ast::Expr::Member(_)) => {
+                        let inner = ast::UnaryExpr { span: u.span, op: u.op, arg: p.expr.clone() };
+                        self.lower_expr(&ast::Expr::Unary(inner), ctx)
+                    }
+                    // `delete x` of a binding (sloppy only): false for a
+                    // declared variable, a global property delete otherwise.
+                    ast::Expr::Ident(_) => Err("`delete` of a variable is not supported".into()),
+                    // `delete e` of a value: `e` is evaluated, the result is true.
+                    e => {
+                        let v = self.lower_expr(e, ctx)?;
+                        Ok(Expr::Seq(vec![Stmt::ExprStmt(v)], Box::new(Expr::Bool(true))))
+                    }
+                },
             },
             // An optional chain, and a member access or call continuing one
             // (`a?.b.c` short-circuits as a whole).
@@ -3056,7 +3081,17 @@ impl Compiler {
         let mut links = Vec::new();
         let base = flatten_chain(e, &mut links);
         let base = self.lower_expr(base, ctx)?;
-        self.chain_rest(base, &links, ctx)
+        self.chain_rest(base, &links, false, ctx)
+    }
+
+    /// `delete` of an optional chain: `true` when it short-circuits, else
+    /// the delete of its last member (or `true` after evaluating a chain
+    /// ending in a call).
+    fn lower_delete_chain(&mut self, e: &ast::Expr, ctx: &mut FnCtx) -> R<Expr> {
+        let mut links = Vec::new();
+        let base = flatten_chain(e, &mut links);
+        let base = self.lower_expr(base, ctx)?;
+        self.chain_rest(base, &links, true, ctx)
     }
 
     fn chain_member(&mut self, obj: Expr, prop: &ast::MemberProp, ctx: &mut FnCtx) -> R<Expr> {
@@ -3092,19 +3127,30 @@ impl Compiler {
         })
     }
 
-    fn chain_rest(&mut self, cur: Expr, links: &[ChainLink], ctx: &mut FnCtx) -> R<Expr> {
-        let Some((link, rest)) = links.split_first() else { return Ok(cur) };
+    /// The rest of a chain from `cur`. `delete`: the chain is a `delete`'s
+    /// operand (its value `true` when it short-circuits, the delete of the
+    /// final member otherwise).
+    fn chain_rest(&mut self, cur: Expr, links: &[ChainLink], delete: bool, ctx: &mut FnCtx) -> R<Expr> {
+        let Some((link, rest)) = links.split_first() else {
+            return Ok(match (delete, cur) {
+                (false, cur) => cur,
+                (true, Expr::Get(o, k)) => Expr::DeleteValue(o, Box::new(Expr::Str(k))),
+                (true, Expr::Index(o, k)) => Expr::DeleteValue(o, k),
+                (true, cur) => Expr::Seq(vec![Stmt::ExprStmt(cur)], Box::new(Expr::Bool(true))),
+            });
+        };
+        let short = if delete { Expr::Bool(true) } else { Expr::Undefined };
         let nullish = |v: Expr| Expr::Opaque("==".into(), vec![v, Expr::Null]);
         match link {
             ChainLink::Member(prop, optional) => {
                 if *optional {
                     let t = ctx.fresh_slot();
                     let next = self.chain_member(Expr::Var(t), prop, ctx)?;
-                    let tail = self.chain_rest(next, rest, ctx)?;
-                    Ok(Expr::Seq(vec![Stmt::Let(t, cur)], Box::new(Expr::Opaque("?:".into(), vec![nullish(Expr::Var(t)), Expr::Undefined, tail]))))
+                    let tail = self.chain_rest(next, rest, delete, ctx)?;
+                    Ok(Expr::Seq(vec![Stmt::Let(t, cur)], Box::new(Expr::Opaque("?:".into(), vec![nullish(Expr::Var(t)), short, tail]))))
                 } else {
                     let next = self.chain_member(cur, prop, ctx)?;
-                    self.chain_rest(next, rest, ctx)
+                    self.chain_rest(next, rest, delete, ctx)
                 }
             }
             ChainLink::Call(args, optional) => {
@@ -3125,11 +3171,11 @@ impl Compiler {
                         }
                     };
                     let call = self.chain_call(Expr::Var(f), this, args, ctx)?;
-                    let tail = self.chain_rest(call, rest, ctx)?;
-                    Ok(Expr::Seq(stmts, Box::new(Expr::Opaque("?:".into(), vec![nullish(Expr::Var(f)), Expr::Undefined, tail]))))
+                    let tail = self.chain_rest(call, rest, delete, ctx)?;
+                    Ok(Expr::Seq(stmts, Box::new(Expr::Opaque("?:".into(), vec![nullish(Expr::Var(f)), short, tail]))))
                 } else {
                     let call = self.chain_call(cur, None, args, ctx)?;
-                    self.chain_rest(call, rest, ctx)
+                    self.chain_rest(call, rest, delete, ctx)
                 }
             }
         }

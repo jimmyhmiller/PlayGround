@@ -289,7 +289,7 @@ fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
             f(a);
             f(b);
         }
-        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => f(o),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) => f(o),
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().for_each(|x| f(x)),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {
             f(c);
@@ -760,7 +760,7 @@ fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut Hash
             count_rexpr(b, counts, globals);
         }
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } => xs.iter().for_each(|x| count_rexpr(x, counts, globals)),
-        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => count_rexpr(o, counts, globals),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) => count_rexpr(o, counts, globals),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {
             count_rexpr(c, counts, globals);
             xs.iter().for_each(|x| count_rexpr(x, counts, globals));
@@ -992,6 +992,7 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::BoundMethod { func, .. } => js(func, min),
         RExpr::Yield(x) => format!("(yield {})", js(x, P_ASSIGN)),
         RExpr::Await(x) => format!("(await {})", js(x, P_UNARY)),
+        RExpr::Delete(x) => format!("(delete {})", js(x, P_UNARY)),
         RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(js_assign).collect::<Vec<_>>().join(", ")),
         RExpr::ObjectLit(fs) => {
             let parts: Vec<String> = fs.iter().map(|(k, x)| format!("{}: {}", literal_key(k), js_assign(x))).collect();

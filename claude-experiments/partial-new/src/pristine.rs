@@ -292,6 +292,15 @@ fn scan_expr(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, w: &mut Writes) {
             scan_expr(b, defs, w);
         }
         RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => scan_expr(o, defs, w),
+        // `delete o.k` / `delete o[k]` for its value: a write of the key.
+        RExpr::Delete(t) => {
+            match &**t {
+                RExpr::Get(o, k) => write(o, Some(k), defs, w),
+                RExpr::Index(o, i) if !matches!(&**i, RExpr::Num(_)) => write(o, static_key(i).as_deref(), defs, w),
+                _ => {}
+            }
+            scan_expr(t, defs, w);
+        }
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().for_each(|x| scan_expr(x, defs, w)),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {
             scan_expr(c, defs, w);

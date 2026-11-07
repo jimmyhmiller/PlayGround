@@ -146,6 +146,8 @@ pub enum Expr {
     /// `GetIterator(e)`: `e[Symbol.iterator]()` (arrays and strings get a
     /// modeled iterator that folds).
     GetIter(Box<Expr>),
+    /// `delete obj[key]` for its value (whether the property is gone).
+    DeleteValue(Box<Expr>, Box<Expr>),
     /// `IteratorClose(it)`: call `it.return()` if the iterator has one (a
     /// loop or pattern that stops before the iterator is done).
     IterClose(Box<Expr>),
@@ -365,6 +367,8 @@ enum Instr {
     SetIndexOp,
     DeletePropOp(String),
     DeleteIndexOp,
+    /// `[obj, key] -> [bool]`: `delete obj[key]` for its value.
+    DeleteValue,
     SetGlobalOp(String),
     PushArr,
     /// Coercibility check on the receiver of a method call / `push` that is on
@@ -494,6 +498,9 @@ pub enum RExpr {
     /// A regular expression literal `/pattern/flags` (a fresh RegExp each
     /// evaluation; the pattern as given, escaped when printed).
     RegexLit(String, String),
+    /// `delete target` for its value (a `Get` or `Index` target): whether the
+    /// property is gone. Only the rhs of an `Op::Eval` (an effect).
+    Delete(Box<RExpr>),
 }
 
 #[derive(Debug)]
@@ -1157,7 +1164,7 @@ pub fn may_throw(e: &RExpr) -> bool {
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(may_throw),
         RExpr::BoundMethod { func, recv } => may_throw(func) || may_throw(recv),
-        RExpr::Yield(_) | RExpr::Await(_) => true,
+        RExpr::Yield(_) | RExpr::Await(_) | RExpr::Delete(_) => true,
         RExpr::ArrayLit(xs) => xs.iter().any(may_throw),
         RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| may_throw(x)),
         _ => false,
@@ -1197,7 +1204,7 @@ fn rexpr_weight(e: &RExpr) -> u64 {
         }
         RExpr::FnRef { caps, .. } => 1 + caps.iter().map(rexpr_weight).sum::<u64>(),
         RExpr::BoundMethod { func, recv } => 1 + rexpr_weight(func) + rexpr_weight(recv),
-        RExpr::Yield(e) | RExpr::Await(e) => 1 + rexpr_weight(e),
+        RExpr::Yield(e) | RExpr::Await(e) | RExpr::Delete(e) => 1 + rexpr_weight(e),
         RExpr::ArrayLit(xs) => 1 + xs.iter().map(rexpr_weight).sum::<u64>(),
         RExpr::ObjectLit(fs) => 1 + fs.iter().map(|(_, x)| rexpr_weight(x)).sum::<u64>(),
         _ => 1,
@@ -1310,6 +1317,11 @@ fn analyze_loop_mutations(
             Instr::PushArr | Instr::DeleteIndexOp => {
                 record!(1);
                 popn!(2);
+            }
+            Instr::DeleteValue => {
+                record!(1);
+                popn!(2);
+                stack.push(None);
             }
             Instr::DeletePropOp(_) => {
                 record!(0);
@@ -1546,6 +1558,11 @@ fn analyze_dispatch_drivers(
                 let _ = pop!();
                 let _ = pop!();
             }
+            Instr::DeleteValue => {
+                let _ = pop!();
+                let _ = pop!();
+                stack.push(Ent::default());
+            }
             Instr::DeletePropOp(_) => {
                 let _ = pop!();
             }
@@ -1577,7 +1594,7 @@ fn rexpr_subterm(small: &RExpr, big: &RExpr) -> bool {
             rexpr_subterm(small, c) || xs.iter().any(|x| rexpr_subterm(small, x))
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(|c| rexpr_subterm(small, c)),
-        RExpr::Yield(e) | RExpr::Await(e) => rexpr_subterm(small, e),
+        RExpr::Yield(e) | RExpr::Await(e) | RExpr::Delete(e) => rexpr_subterm(small, e),
         RExpr::ArrayLit(xs) => xs.iter().any(|x| rexpr_subterm(small, x)),
         RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| rexpr_subterm(small, x)),
         RExpr::BoundMethod { func, recv } => {
@@ -2157,6 +2174,11 @@ fn compile_expr(e: &Expr, code: &mut Vec<Instr>, aux: &mut CompileAux) {
         Expr::GetIter(e) => {
             compile_expr(e, code, aux);
             code.push(Instr::GetIter);
+        }
+        Expr::DeleteValue(o, k) => {
+            compile_expr(o, code, aux);
+            compile_expr(k, code, aux);
+            code.push(Instr::DeleteValue);
         }
         Expr::IterClose(e) => {
             compile_expr(e, code, aux);
@@ -3269,6 +3291,17 @@ impl Js {
         may_throw(e)
     }
 
+    /// Can `delete obj[key]` on the modeled object at `addr` be done here: an
+    /// array element (always configurable here), or an own configurable
+    /// property (or none) of an ordinary object or known function?
+    fn delete_is_static(&self, s: &State, addr: usize, key: &Abs) -> bool {
+        match (&s.heap[&addr], key) {
+            (HeapObj::Array(_), Abs::Num(n)) => n.as_index().is_some(),
+            (HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }, Abs::Str(k)) => delete_resolves_statically(&s.heap, addr, k),
+            _ => false,
+        }
+    }
+
     /// See `ResidualFn::args_var`.
     fn args_var(&self, fid: usize, rfid: usize) -> Option<usize> {
         if self.arguments_slot[fid].is_none() || self.ncaptured[fid] == 0 {
@@ -3699,7 +3732,7 @@ fn rexpr_contains(e: &RExpr, pred: &dyn Fn(&RExpr) -> bool) -> bool {
         }
         RExpr::FnRef { caps, .. } => caps.iter().any(|c| rexpr_contains(c, pred)),
         RExpr::BoundMethod { func, recv } => rexpr_contains(func, pred) || rexpr_contains(recv, pred),
-        RExpr::Yield(e) | RExpr::Await(e) => rexpr_contains(e, pred),
+        RExpr::Yield(e) | RExpr::Await(e) | RExpr::Delete(e) => rexpr_contains(e, pred),
         RExpr::ArrayLit(xs) => xs.iter().any(|x| rexpr_contains(x, pred)),
         RExpr::ObjectLit(fs) => fs.iter().any(|(_, x)| rexpr_contains(x, pred)),
         _ => false,
@@ -5599,11 +5632,57 @@ impl Client for Js {
                 out.push(Op::AssignGlobal { name: name.clone(), expr });
                 self.advance(s)
             }
+            Instr::DeleteValue => {
+                let i = s.top_mut().ostack.pop().unwrap();
+                let a = s.top_mut().ostack.pop().unwrap();
+                let i = object_key(&s.heap, &a, i);
+                // A modeled object's own configurable property (or none), or
+                // an array element: deleted here, `true`.
+                if let Abs::Ref(addr) = &a {
+                    let addr = *addr;
+                    if self.delete_is_static(s, addr, &i) {
+                        match (s.heap.get_mut(&addr).unwrap(), &i) {
+                            (HeapObj::Array(elems), Abs::Num(n)) => elems.delete(n.as_index().unwrap()),
+                            (o, Abs::Str(k)) => {
+                                assert_unmapped(o, k);
+                                if let Some(props) = o.props_mut() {
+                                    props.retain(|p| p.key != *k);
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                        return self.push(s, Abs::Bool(true));
+                    }
+                }
+                // Otherwise at runtime (a non-configurable property: `false`,
+                // or a TypeError in strict code).
+                let obj_r = match a {
+                    Abs::Ref(addr) => self.escape(s, addr, &mut std::collections::HashSet::new(), out),
+                    other => other.to_rexpr(),
+                };
+                self.forbid_residual_in_try(s, "a delete");
+                let idx = self.escape_if_ref(s, i, out).to_rexpr();
+                let o = obj_r.clone();
+                let key = match &idx {
+                    RExpr::Str(k) => Some(k.clone()),
+                    RExpr::Num(n) => Some(n.to_js_string()),
+                    _ => None,
+                };
+                self.freeze_readers(s, pc, out, &|e| match &key {
+                    Some(k) => reads_prop(e, k),
+                    None => reads_array(e, &o) || matches!(e, RExpr::Get(..)),
+                });
+                let dst = Js::opaque_call_var(pc);
+                self.emit_temp(s, dst, RExpr::Delete(Box::new(RExpr::Index(Box::new(obj_r), Box::new(idx)))), pc, out);
+                self.push(s, Abs::Dyn(RExpr::Var(dst)))
+            }
             Instr::DeleteIndexOp => {
                 let i = s.top_mut().ostack.pop().unwrap();
                 let a = s.top_mut().ostack.pop().unwrap();
                 let i = object_key(&s.heap, &a, i);
-                let served = matches!(&a, Abs::Ref(_)) && self.index_is_static(s, &a, &i);
+                let served = matches!(&a, Abs::Ref(_))
+                    && self.index_is_static(s, &a, &i)
+                    && matches!(&a, Abs::Ref(addr) if self.delete_is_static(s, *addr, &i));
                 match a {
                     // Static array/object with a static, type-matched index: a
                     // deleted element becomes a hole (reads as `undefined`),
@@ -12268,6 +12347,7 @@ impl Js {
                 | Instr::IterClose
                 | Instr::Yield
                 | Instr::Await
+                | Instr::DeleteValue
                 | Instr::NewRegExp { .. } => panic!(
                     "the Rust reference interpreter does not model property definitions or \
                      prototypes; validate such programs with the Node oracle"
@@ -12710,7 +12790,7 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -
             heap.push(CHeap::Object(vs));
             JsVal::Ref(heap.len() - 1)
         }
-        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) => {
+        RExpr::Get(..) | RExpr::Call(..) | RExpr::New(..) | RExpr::FnRef { .. } | RExpr::BoundMethod { .. } | RExpr::Yield(_) | RExpr::Await(_) | RExpr::RegexLit(..) | RExpr::Delete(_) => {
             panic!(
                 "the Rust residual interpreter cannot evaluate an unmodeled property \
                  read / call / new / residual function / bound method; validate with the Node oracle"
@@ -12822,6 +12902,7 @@ fn fmt_rexpr(e: &RExpr) -> String {
         RExpr::Yield(e) => format!("(yield {})", fmt_rexpr(e)),
         RExpr::RegexLit(p, f) => format!("/{}/{f}", regex_literal_source(p)),
         RExpr::Await(e) => format!("(await {})", fmt_rexpr(e)),
+        RExpr::Delete(e) => format!("(delete {})", fmt_rexpr(e)),
         RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(fmt_rexpr).collect::<Vec<_>>().join(", ")),
         RExpr::ObjectLit(fs) => {
             format!("{{{}}}", fs.iter().map(|(k, x)| format!("{k:?}: {}", fmt_rexpr(x))).collect::<Vec<_>>().join(", "))

@@ -2019,10 +2019,12 @@ mod tests {
         assert_node_equiv(src, &[0, 4, -1]);
     }
 
+    /// `delete` for its value: whether the property is gone.
     #[test]
-    fn delete_as_value_is_an_error() {
-        let err = specialize("function main(x) { var o = {a:x}; return delete o.a; }").err().unwrap();
-        assert!(err.contains("delete"), "got: {err}");
+    fn delete_as_value() {
+        let src = "function main(x) { var o = {a:x}; var r = delete o.a; return [r, 'a' in o, delete o.zz]; }";
+        assert_node_equiv(src, &[0, 4]);
+        assert_folds_to(src, "[true, false, true]");
     }
 
     // ---- module body / IIFE (no explicit main) ----
