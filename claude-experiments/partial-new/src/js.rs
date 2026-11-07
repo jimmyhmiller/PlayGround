@@ -836,6 +836,9 @@ fn class_objects(heap: &Heap, c: usize) -> Option<Vec<(usize, HeapObj)>> {
     Some(out)
 }
 
+/// A loop's context (see `Js::loop_ctx`).
+type LoopCtx = (usize, bool, Vec<Skel>);
+
 /// How much data a static loop may build before it is a runtime loop (see
 /// `Js::loop_diverges`).
 const LOOP_GROWTH_LIMIT: usize = 64;
@@ -2610,7 +2613,7 @@ pub struct Js {
     /// For a loop head whose condition the dry run cannot evaluate: whether
     /// that condition has ever been dynamic when it really ran (see
     /// `dynamically_controlled`).
-    loop_cond_seen: std::cell::RefCell<HashMap<usize, bool>>,
+    loop_cond_seen: std::cell::RefCell<HashMap<LoopCtx, bool>>,
     /// The loop head whose condition each `JmpIfFalsy` decides (the first
     /// branch after the head).
     loop_cond_of: HashMap<usize, usize>,
@@ -2618,7 +2621,7 @@ pub struct Js {
     /// constant, with the loop heads (see `Js::new`).
     loop_exit_branch_of: HashMap<usize, Vec<usize>>,
     /// The loop heads one of whose exit branches has decided dynamically.
-    loop_exit_dynamic: std::cell::RefCell<std::collections::HashSet<usize>>,
+    loop_exit_dynamic: std::cell::RefCell<std::collections::HashSet<LoopCtx>>,
     /// Specializing a residual function's body (its globals are runtime).
     in_residual_body: std::cell::Cell<bool>,
     /// Compiled regular expressions by (source, flags).
@@ -6928,13 +6931,15 @@ impl Client for Js {
                 let c = s.top_mut().ostack.pop().unwrap();
                 if let Some(&head) = self.loop_cond_of.get(&pc) {
                     let dynamic = c.truthy().is_none();
+                    let key = self.loop_ctx(s, head);
                     let mut seen = self.loop_cond_seen.borrow_mut();
-                    let e = seen.entry(head).or_insert(false);
+                    let e = seen.entry(key).or_insert(false);
                     *e = *e || dynamic;
                 }
                 if c.truthy().is_none() {
                     if let Some(heads) = self.loop_exit_branch_of.get(&pc) {
-                        self.loop_exit_dynamic.borrow_mut().extend(heads.iter().copied());
+                        let keys: Vec<LoopCtx> = heads.iter().map(|&h| self.loop_ctx(s, h)).collect();
+                        self.loop_exit_dynamic.borrow_mut().extend(keys);
                     }
                 }
                 match c.truthy() {
@@ -12458,12 +12463,22 @@ impl Js {
         }
     }
 
+    /// The context a loop's history is kept in (`loop_cond_seen`,
+    /// `loop_exit_dynamic`): its head, whether a residual function's body is
+    /// being specialized, and the static arguments its activation was entered
+    /// with. (A loop dynamic in a function specialized for unknown arguments
+    /// is not therefore dynamic where the same function is inlined with
+    /// known ones.)
+    fn loop_ctx(&self, s: &State, head: usize) -> LoopCtx {
+        (head, self.in_residual_body.get(), s.top().entry_skel.clone())
+    }
+
     fn dynamically_controlled(&self, s: &State) -> bool {
         if !self.loop_head[s.top().pc] {
             return false;
         }
         // (A constant-test loop one of whose exits has been dynamic.)
-        if self.loop_exit_dynamic.borrow().contains(&s.top().pc) {
+        if self.loop_exit_dynamic.borrow().contains(&self.loop_ctx(s, s.top().pc)) {
             return true;
         }
         // Dry-run the loop condition under the current locals/heap.
@@ -12495,7 +12510,10 @@ impl Js {
                     let o = probe.top_mut().ostack.pop().unwrap();
                     match self.get_prop_opt(&probe, &o, k) {
                         Some(v) => probe.top_mut().ostack.push(v),
-                        None => return true, // unmodeled: conservatively dynamic
+                        // A read the dry run cannot do (a method of a modeled
+                        // built-in): decided by the loop's history, as for a
+                        // call below.
+                        None => return self.loop_cond_seen.borrow().get(&self.loop_ctx(s, s.top().pc)).copied().unwrap_or(false),
                     }
                 }
                 Instr::GetIndex => {
@@ -12561,7 +12579,7 @@ impl Js {
                 // the whistle generalizes it at the next head.
                 _ => {
                     let head = s.top().pc;
-                    return self.loop_cond_seen.borrow().get(&head).copied().unwrap_or(false);
+                    return self.loop_cond_seen.borrow().get(&self.loop_ctx(s, head)).copied().unwrap_or(false);
                 }
             }
             probe.top_mut().pc += 1;
