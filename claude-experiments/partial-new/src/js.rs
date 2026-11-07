@@ -10579,9 +10579,9 @@ impl Js {
     /// its callees, the shared heap, and globals). A `return` empties the frame
     /// and ends the sub-program; `halt_at` ends it at the region boundary.
     /// Would running the self-hosted built-in `fid` here unfold to
-    /// straight-line code? The call is specialized on a copy of the state, the
-    /// callee alone (it halts when it returns): it unfolds when that makes
-    /// straight-line code (no runtime branch or loop) and no residual function.
+    /// straight-line code? The call is specialized on a copy of the state up
+    /// to its return: it unfolds when that makes straight-line code (no runtime
+    /// branch or loop) and no residual function.
     /// Otherwise the runtime's own method is the better residual: a copy of
     /// the self-hosted algorithm would only be a longer spelling of it.
     fn prelude_unfolds(&self, s: &State, fid: usize, args: &[Abs], this: &Abs, pc: usize) -> bool {
@@ -10600,15 +10600,20 @@ impl Js {
             // It became a residual call.
             return false;
         }
-        let callee = probe.frames.pop().unwrap();
-        probe.frames = vec![callee];
+        // Run until control is back in the caller (just after the call), as
+        // a probe: nothing the caller holds is written out at the end, so only
+        // what the call itself makes counts.
+        let resume = probe.frames[0].pc;
+        let saved_probing = self.probing.replace(true);
+        let saved_taint = self.try_taint.replace(false);
+        self.halt_at.borrow_mut().push(resume);
         let prog = crate::engine::specialize(self, probe);
+        self.halt_at.borrow_mut().pop();
+        self.probing.set(saved_probing);
+        self.try_taint.set(saved_taint);
         // (Unrolled loop heads are chained blocks: straight-line code is a
         // program without a conditional transfer.)
         let straight = prog.blocks.iter().all(|b| !matches!(b.term, Terminator::Cond { .. }));
-        if std::env::var_os("PRELUDE_DEBUG").is_some() {
-            eprintln!("[PRELUDE] {} straight={straight} new_fns={}\n{}", self.names[fid], self.residual_fns.borrow().len() - fns_before, self.dump(&prog));
-        }
         straight && self.residual_fns.borrow().len() == fns_before
     }
 
