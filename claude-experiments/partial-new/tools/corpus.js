@@ -1,0 +1,152 @@
+#!/usr/bin/env node
+//
+// Corpus scoreboard: specialize every program in corpus/ and check it against
+// Node.
+//
+//   node tools/corpus.js [--bin path] [--json out.json] [filter...]
+//
+// Each corpus file is a plain script defining `main(input)`. Header comments:
+//   // inputs: [<JSON values>]     inputs main is called with (required)
+//   // forbid: <regex>             the residual must not match (a folding claim)
+//   // max-lines: <n>              the residual must have at most n lines
+//
+// Every file gets one verdict:
+//   PASS         residual agrees with the original on every input and meets
+//                every folding claim
+//   UNSUPPORTED  the front end rejected the program
+//   CRASH        the specializer panicked, or the residual failed to load
+//   WRONG        the residual disagrees with the original on some input
+//   BLOAT        correct, but a folding claim failed (forbid / max-lines)
+//
+// Exit status is 0 only when every file passes.
+
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const root = path.resolve(__dirname, '..');
+const argv = process.argv.slice(2);
+let bin = path.join(root, 'target/release/js-frontend');
+let jsonOut = null;
+const filters = [];
+for (let i = 0; i < argv.length; i++) {
+  if (argv[i] === '--bin') bin = argv[++i];
+  else if (argv[i] === '--json') jsonOut = argv[++i];
+  else filters.push(argv[i]);
+}
+
+const TIMEOUT_MS = 2000;
+
+function header(src, key) {
+  const m = src.match(new RegExp('^//\\s*' + key + ':\\s*(.*)$', 'm'));
+  return m ? m[1].trim() : null;
+}
+
+function observe(code, input) {
+  const sandbox = { console: { log() {} } };
+  const ctx = vm.createContext(sandbox);
+  try {
+    vm.runInContext(code + '\n;globalThis.__main = main;', ctx, { timeout: TIMEOUT_MS });
+  } catch (e) {
+    return { loaderr: String((e && e.message) || e) };
+  }
+  try {
+    ctx.__in = JSON.parse(JSON.stringify(input));
+    vm.runInContext('globalThis.__out = __main(__in);', ctx, { timeout: TIMEOUT_MS });
+    const out = vm.runInContext(
+      'Object.is(__out, -0) ? "-0" : (typeof __out === "number" && !isFinite(__out)) ? String(__out) : JSON.stringify(__out) === undefined ? "<" + typeof __out + ">" : JSON.stringify(__out)',
+      ctx,
+    );
+    return { ok: out };
+  } catch (e) {
+    if (e && e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return { timeout: true };
+    return { threw: true };
+  }
+}
+
+function show(o) {
+  if (o.loaderr) return 'loaderr: ' + o.loaderr;
+  if (o.timeout) return 'timeout';
+  if (o.threw) return 'throw';
+  return o.ok;
+}
+
+const dir = path.join(root, 'corpus');
+const files = fs
+  .readdirSync(dir)
+  .filter((f) => f.endsWith('.js'))
+  .filter((f) => filters.length === 0 || filters.some((x) => f.includes(x)))
+  .sort();
+
+const results = [];
+for (const f of files) {
+  const file = path.join(dir, f);
+  const src = fs.readFileSync(file, 'utf8');
+  const inputsH = header(src, 'inputs');
+  if (!inputsH) {
+    results.push({ file: f, verdict: 'CRASH', detail: 'missing // inputs: header' });
+    continue;
+  }
+  const inputs = JSON.parse(inputsH);
+  const t0 = Date.now();
+  const r = spawnSync(bin, ['--js', file], { encoding: 'utf8', timeout: 60000 });
+  const ms = Date.now() - t0;
+  if (r.status !== 0) {
+    const err = (r.stderr || '') + (r.error ? String(r.error) : '');
+    const panicked = /panicked|RUST_BACKTRACE/.test(err) || r.signal;
+    results.push({
+      file: f,
+      verdict: panicked ? 'CRASH' : 'UNSUPPORTED',
+      detail: err.trim().split('\n').filter((l) => l && !l.startsWith('note:')).slice(-1)[0] || 'exit ' + r.status,
+      ms,
+    });
+    continue;
+  }
+  const residual = r.stdout.replace(/^--- residual as JavaScript.*\n/, '');
+  let verdict = 'PASS';
+  let detail = '';
+  for (const inp of inputs) {
+    const a = observe(src, inp);
+    const b = observe(residual, inp);
+    if (b.loaderr) {
+      verdict = 'CRASH';
+      detail = 'residual failed to load: ' + b.loaderr;
+      break;
+    }
+    if (show(a) !== show(b)) {
+      verdict = 'WRONG';
+      detail = `main(${JSON.stringify(inp)}): original ${show(a)}, residual ${show(b)}`;
+      break;
+    }
+  }
+  const lines = residual.trim().split('\n').length;
+  if (verdict === 'PASS') {
+    const forbid = header(src, 'forbid');
+    const maxLines = header(src, 'max-lines');
+    if (forbid && new RegExp(forbid).test(residual)) {
+      verdict = 'BLOAT';
+      detail = 'residual matches forbidden /' + forbid + '/: ' + residual.match(new RegExp(forbid))[0];
+    } else if (maxLines && lines > Number(maxLines)) {
+      verdict = 'BLOAT';
+      detail = `residual has ${lines} lines (max ${maxLines})`;
+    }
+  }
+  results.push({ file: f, verdict, detail, ms, lines });
+}
+
+const counts = {};
+for (const r of results) counts[r.verdict] = (counts[r.verdict] || 0) + 1;
+const w = Math.max(...results.map((r) => r.file.length), 4);
+for (const r of results) {
+  console.log(`${r.verdict.padEnd(11)} ${r.file.padEnd(w)} ${r.detail || ''}`);
+}
+console.log(
+  '\n' +
+    ['PASS', 'BLOAT', 'WRONG', 'CRASH', 'UNSUPPORTED']
+      .map((k) => `${k} ${counts[k] || 0}`)
+      .join('  ') +
+    `  (of ${results.length})`,
+);
+if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify(results, null, 2));
+process.exit(results.every((r) => r.verdict === 'PASS') ? 0 : 1);
