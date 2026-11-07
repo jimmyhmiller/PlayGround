@@ -1670,6 +1670,18 @@ impl Compiler {
             }
         }
         let has_init = !instance_fields.is_empty() || instance_brand;
+        // The class name inside the class body is a binding of its own, set
+        // once the class exists. The field initializer and the constructor
+        // are made before that, so they see it through a cell, filled then.
+        let names_self = |n: &str| {
+            ctor.is_some_and(|c| mentions_ident(c, n)) || instance_fields.iter().any(|f| f.value.is_some_and(|v| mentions_ident(v, n)))
+        };
+        let self_cell = name.filter(|n| names_self(n)).map(|n| {
+            let cell = ctx.declare_boxed("%self", true);
+            stmts.push(Stmt::Let(cell, Expr::Object(vec![("value".into(), Expr::Undefined)])));
+            ctx.scopes.last_mut().unwrap().insert(n.to_string(), Binding { slot: cell, boxed: true, mapped: None });
+            cell
+        });
         if has_init {
             // (The initializer refers to these although its values may not.)
             let mut extra: Vec<String> = instance_fields
@@ -1702,10 +1714,6 @@ impl Compiler {
             opts.extra_free.push("%super".into());
         }
         let class_slot = ctx.declare_boxed("%class", false);
-        // The class name inside the class body refers to the constructor.
-        if let Some(n) = name {
-            ctx.scopes.last_mut().unwrap().insert(n.to_string(), Binding { slot: class_slot, boxed: false, mapped: None });
-        }
         let (params, body): (Vec<ast::Pat>, Vec<ast::Stmt>) = match ctor {
             Some(c) => {
                 let mut ps = Vec::new();
@@ -1727,6 +1735,13 @@ impl Compiler {
         };
         let caps = self.capture_exprs(&caps, ctx)?;
         stmts.push(Stmt::Let(class_slot, Expr::Closure(fid, caps)));
+        // (The rest of the class body refers to the class itself.)
+        if let Some(cell) = self_cell {
+            stmts.push(Binding { slot: cell, boxed: true, mapped: None }.write(Expr::Var(class_slot)));
+        }
+        if let Some(n) = name {
+            ctx.scopes.last_mut().unwrap().insert(n.to_string(), Binding { slot: class_slot, boxed: false, mapped: None });
+        }
         if derived {
             // ClassDefinitionEvaluation: `extends null` gives the prototype
             // no parent (the constructor keeps `Function.prototype`); else
@@ -4758,5 +4773,25 @@ fn pat_ident(p: &ast::Pat) -> R<&str> {
     match p {
         ast::Pat::Ident(bi) => Ok(bi.id.sym.as_str()),
         _ => Err("only simple identifier bindings are supported (no destructuring)".into()),
+    }
+}
+
+/// Does `node` mention the identifier `name` anywhere (shadowed or not)?
+fn mentions_ident<N: swc_ecma_visit::VisitWith<MentionsIdent>>(node: &N, name: &str) -> bool {
+    let mut v = MentionsIdent { name: name.to_string(), found: false };
+    node.visit_with(&mut v);
+    v.found
+}
+
+struct MentionsIdent {
+    name: String,
+    found: bool,
+}
+
+impl swc_ecma_visit::Visit for MentionsIdent {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        if *i.sym == *self.name {
+            self.found = true;
+        }
     }
 }

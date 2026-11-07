@@ -224,6 +224,18 @@ pub fn program_to_js(
         // Strict code: the directive in the function itself, or (when its
         // parameters past `length` are defaulted) in an enclosing function.
         let wrap_strict = rf.strict && len < params.len();
+        // A class constructor (a plain function here) throws when called
+        // without `new`, as the class's does.
+        let guard = match rf.kind {
+            FnKind::ClassCtor { .. } => format!(
+                "if (!new.target) throw TypeError({});",
+                js_string(&format!("Class constructor {name} cannot be invoked without 'new'"))
+            ),
+            _ => String::new(),
+        };
+        let render_function = |head: &str, params: &[usize], len: usize, body: &Program<Op, Cond>, short_names: bool, strict: bool| {
+            render_function_with(head, params, len, body, short_names, strict, &guard)
+        };
         let value = match rf.kind {
             // Arrows and methods are not constructors and have no
             // `prototype`: a method of a literal is the same kind of function,
@@ -809,6 +821,19 @@ fn render_blocks(prog: &Program<Op, Cond>, ind: &str, in_try: bool) -> String {
 /// unless parameters are defaulted (such a function may not carry its own:
 /// the caller then creates it inside a strict function).
 fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Program<Op, Cond>, short_names: bool, strict: bool) -> String {
+    render_function_with(head, params, defaults_from, prog, short_names, strict, "")
+}
+
+/// `render_function`, with `prologue` (a statement) first in the body.
+fn render_function_with(
+    head: &str,
+    params: &[usize],
+    defaults_from: usize,
+    prog: &Program<Op, Cond>,
+    short_names: bool,
+    strict: bool,
+    prologue: &str,
+) -> String {
     let mut decls: BTreeSet<usize> = BTreeSet::new();
     collect_decls(prog, &mut decls);
     for p in params {
@@ -827,6 +852,9 @@ fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Pr
     let _ = writeln!(s, "{head}({}) {{", param_list.join(", "));
     if strict && defaults_from >= params.len() {
         let _ = writeln!(s, "  \"use strict\";");
+    }
+    if !prologue.is_empty() {
+        let _ = writeln!(s, "  {prologue}");
     }
     if !decls.is_empty() {
         let names: Vec<String> = decls.iter().map(|v| var_js(*v)).collect();
