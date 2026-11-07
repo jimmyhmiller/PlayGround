@@ -79,8 +79,7 @@ pub fn class_text(src: &FnSource) -> Option<(String, Option<String>)> {
     // (An anonymous class named where it is defined is named by a property
     // definition, as an anonymous function is.)
     let text = if name.is_none() && !hint.is_empty() {
-        let k = json_string(hint);
-        format!("{{{k}: {text}}}[{k}]")
+        name_by_key(hint, &text)
     } else if name.is_none() {
         format!("(0, {text})")
     } else {
@@ -91,6 +90,24 @@ pub fn class_text(src: &FnSource) -> Option<(String, Option<String>)> {
     }
     let (before, after) = text.split_once(PARENT_PLACEHOLDER)?;
     Some((before.to_string(), Some(after.to_string())))
+}
+
+/// An anonymous function or class `text` named `name` by a property
+/// definition: `{name: text}.name` (a quoted key when `name` is no
+/// IdentifierName).
+fn name_by_key(name: &str, text: &str) -> String {
+    let ident = {
+        let mut cs = name.chars();
+        name != "__proto__"
+            && matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+            && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    };
+    if ident {
+        format!("{{{name}: {text}}}.{name}")
+    } else {
+        let k = json_string(name);
+        format!("{{{k}: {text}}}[{k}]")
+    }
 }
 
 /// The identifier a class source's heritage is replaced by (see
@@ -205,8 +222,7 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
         if js_name.is_empty() {
             text
         } else {
-            let k = json_string(js_name);
-            format!("{{{k}: {text}}}[{k}]")
+            name_by_key(js_name, &text)
         }
     };
     let expr = match node {

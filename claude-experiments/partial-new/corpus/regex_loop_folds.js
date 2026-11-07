@@ -3,6 +3,7 @@
 // A loop driven by a modeled RegExp's exec over a known string unrolls and
 // folds (the dry run of its condition could not read `exec` and called the
 // loop dynamic, so every variable went runtime).
+var parts = (function () {
 function compile(tpl) {
   var parts = [], re = /\{\{\s*(\w+)\s*\}\}/g, last = 0, m;
   while ((m = re.exec(tpl)) !== null) {
@@ -13,7 +14,8 @@ function compile(tpl) {
   if (last < tpl.length) parts.push({ text: tpl.slice(last) });
   return parts;
 }
-var parts = compile("Hi {{ name }}, {{n}} new.");
+return compile("Hi {{ name }}, {{n}} new.");
+})();
 function main(data) {
   var out = "";
   for (var i = 0; i < parts.length; i++) out += parts[i].text !== undefined ? parts[i].text : String(data[parts[i].key]);

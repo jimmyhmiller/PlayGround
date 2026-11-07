@@ -943,7 +943,7 @@ mod tests {
     fn object_escapes_into_call() {
         let src = "function main(x) { let o = { a: x, b: 2 }; return JSON.stringify(o); }";
         let js = to_js(src).unwrap();
-        assert!(js.contains("{\"a\": v0, \"b\": 2}"), "object should materialize:\n{js}");
+        assert!(js.contains("{a: v0, b: 2}"), "object should materialize:\n{js}");
         assert!(js.contains("JSON.stringify("), "got:\n{js}");
         assert_node_equiv(src, &[0, 5, -3]);
     }

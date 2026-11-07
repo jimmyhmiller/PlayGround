@@ -140,6 +140,41 @@ pub fn program_to_js(
             break;
         }
     }
+    // A capture-free function value referenced once, by `main` outside any
+    // loop: rendered there (see `INLINE_VALUE`).
+    INLINE_VALUE.with(|m| m.borrow_mut().clear());
+    let once_in_main: HashSet<usize> = {
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        count_fn_refs(main_prog, &mut counts);
+        for &r in &reachable {
+            count_fn_refs(&fns[r].body, &mut counts);
+        }
+        let cyclic = cyclic_blocks(main_prog);
+        let mut once = HashSet::new();
+        for (bi, b) in main_prog.blocks.iter().enumerate() {
+            if cyclic.contains(&bi) {
+                continue;
+            }
+            let mut here: HashMap<usize, usize> = HashMap::new();
+            for op in &b.ops {
+                if matches!(op, Op::Try { .. }) {
+                    continue;
+                }
+                for e in partial::inline::op_exprs(op) {
+                    count_expr_fn_refs(e, &mut here);
+                }
+            }
+            if let partial::residual::Terminator::Cond { cond: Cond::Falsy(e), .. } = &b.term {
+                count_expr_fn_refs(e, &mut here);
+            }
+            for (r, n) in here {
+                if n == 1 && counts.get(&r) == Some(&1) {
+                    once.insert(r);
+                }
+            }
+        }
+        once
+    };
     // Each function's text, and whether it is its source (which refers to
     // no residual function): reachability is decided again after.
     let mut segments: Vec<(usize, usize, usize)> = Vec::new();
@@ -302,6 +337,17 @@ pub fn program_to_js(
             }
             _ => value,
         };
+        // (Referenced once by `main`: rendered there instead.)
+        let prefix = format!("var __rf{rfid} = ");
+        if once_in_main.contains(&rfid) && !rf.fresh_values && value.starts_with(&prefix) && value.ends_with(';') && !value.contains("\nObject.defineProperty(__rf") {
+            let expr = value[prefix.len()..value.len() - 1].to_string();
+            let mut globals = program_globals(&rf.body);
+            if let Some(src) = src {
+                globals.extend(src.globals.iter().cloned());
+            }
+            INLINE_VALUE.with(|m| m.borrow_mut().insert(rfid, (expr, globals)));
+            continue;
+        }
         let _ = writeln!(s, "{value}\n");
     }
     if let Some(last) = segments.last_mut() {
@@ -515,6 +561,44 @@ fn inline_fn_expr(rf: &ResidualFn, short_names: bool) -> Option<String> {
         let sp = if name.is_empty() { String::new() } else { format!(" {name}") };
         format!("{asy}function{star}{sp}({ps}) {{\n{body}}}")
     })
+}
+
+/// Count every reference (`FnRef`, `NewFn`) to a residual function in `prog`.
+fn count_fn_refs(prog: &Program<Op, Cond>, out: &mut HashMap<usize, usize>) {
+    for_each_program_expr(prog, &mut |e| count_expr_fn_refs(e, out));
+}
+
+fn count_expr_fn_refs(e: &RExpr, out: &mut HashMap<usize, usize>) {
+    if let RExpr::FnRef { rfid, .. } | RExpr::NewFn { rfid } = e {
+        *out.entry(*rfid).or_insert(0) += 1;
+    }
+    for_each_child(e, &mut |c| count_expr_fn_refs(c, out));
+}
+
+/// The blocks of `prog` on a cycle (a loop's).
+fn cyclic_blocks(prog: &Program<Op, Cond>) -> HashSet<usize> {
+    let succs = |b: usize| -> Vec<usize> {
+        match &prog.blocks[b].term {
+            partial::residual::Terminator::Br(t) => vec![t.0],
+            partial::residual::Terminator::Cond { t, f, .. } => vec![t.0, f.0],
+            _ => vec![],
+        }
+    };
+    let mut out = HashSet::new();
+    for b in 0..prog.blocks.len() {
+        let mut seen = HashSet::new();
+        let mut work = succs(b);
+        while let Some(x) = work.pop() {
+            if x == b {
+                out.insert(b);
+                break;
+            }
+            if seen.insert(x) {
+                work.extend(succs(x));
+            }
+        }
+    }
+    out
 }
 
 /// Record every residual function `prog` refers to directly (a `FnRef`
@@ -922,6 +1006,10 @@ thread_local! {
     /// each one's function expression, and the globals it refers to (which a
     /// local of the enclosing function must not shadow).
     static INLINE: RefCell<HashMap<usize, (String, HashSet<String>)>> = RefCell::new(HashMap::new());
+    /// Capture-free function values `main` references once, outside any
+    /// loop, rendered where referenced (by residual fid): their expression
+    /// and the globals it names.
+    static INLINE_VALUE: RefCell<HashMap<usize, (String, HashSet<String>)>> = RefCell::new(HashMap::new());
     /// The source of each class the residual makes from it (by its
     /// constructor's fid): the text before and after its heritage (none for
     /// a base class), and the globals it names.
@@ -1091,6 +1179,11 @@ fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut Hash
             count_rexpr(a, counts, globals);
             count_rexpr(b, counts, globals);
         }
+        RExpr::FnRef { rfid, caps } if caps.is_empty() => INLINE_VALUE.with(|m| {
+            if let Some((_, gs)) = m.borrow().get(rfid) {
+                globals.extend(gs.iter().cloned());
+            }
+        }),
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } => xs.iter().for_each(|x| count_rexpr(x, counts, globals)),
         RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) => count_rexpr(o, counts, globals),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {
@@ -1385,6 +1478,12 @@ fn js(e: &RExpr, min: u8) -> String {
             let a: Vec<String> = args.iter().map(|x| js(x, P_ASSIGN)).collect();
             render_new(callee, js(callee, 0), &a)
         }
+        // (A function expression needs parentheses only where it would be
+        // read as more than one: a callee or a member's base.)
+        RExpr::FnRef { rfid, caps } if caps.is_empty() && INLINE_VALUE.with(|m| m.borrow().contains_key(rfid)) => {
+            let text = INLINE_VALUE.with(|m| m.borrow()[rfid].0.clone());
+            if min > P_ASSIGN { format!("({text})") } else { text }
+        }
         RExpr::FnRef { rfid, caps } => {
             let cs: Vec<String> = caps.iter().map(|x| js(x, P_ASSIGN)).collect();
             render_fnref(*rfid, &cs)
@@ -1429,6 +1528,9 @@ fn js(e: &RExpr, min: u8) -> String {
 fn literal_key(k: &str) -> String {
     if k == "__proto__" {
         format!("[{}]", js_string(k))
+    } else if is_identifier_name(k) {
+        // (An IdentifierName, reserved words too, is a property name as is.)
+        k.to_string()
     } else {
         js_string(k)
     }

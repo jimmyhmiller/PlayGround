@@ -104,7 +104,7 @@ fn op_def(op: &Op) -> Option<usize> {
 
 /// The expressions an op evaluates, in order (a `try`'s sub-programs are not
 /// included).
-fn op_exprs(op: &Op) -> Vec<&RExpr> {
+pub fn op_exprs(op: &Op) -> Vec<&RExpr> {
     match op {
         Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::AssignGlobal { expr, .. } => vec![expr],
         Op::Return(e) | Op::Throw(e) | Op::Effect(e) => vec![e],
