@@ -6879,11 +6879,13 @@ impl Js {
                     // recursion could keep building fresh static arrays
                     // through it, so the call stays a runtime call.)
                     if let (Some(&fid), true, false) = (self.array_prelude.get(m), self.may_fold_builtins(s), native_only) {
+                      if self.prelude_unfolds(s, fid, &args, &this, pc) {
                         let f = s.alloc(HeapObj::closure(fid, vec![]));
                         let n = args.len();
                         s.top_mut().ostack.push(Abs::Ref(f));
                         s.top_mut().ostack.extend(args);
                         return self.do_call(s, n, pc, out, this, ret, Abs::Undef);
+                      }
                     }
                 }
             }
@@ -10378,6 +10380,37 @@ impl Js {
     /// sub-specialization of a try region (the region only touches this frame,
     /// its callees, the shared heap, and globals). A `return` empties the frame
     /// and ends the sub-program; `halt_at` ends it at the region boundary.
+    /// Would running the self-hosted built-in `fid` here unfold to
+    /// straight-line code? The call is specialized on a copy of the state, the
+    /// callee alone (it halts when it returns): it unfolds when that makes
+    /// straight-line code (no runtime branch or loop) and no residual function.
+    /// Otherwise the runtime's own method is the better residual: a copy of
+    /// the self-hosted algorithm would only be a longer spelling of it.
+    fn prelude_unfolds(&self, s: &State, fid: usize, args: &[Abs], this: &Abs, pc: usize) -> bool {
+        let mut probe = s.clone();
+        let top = probe.frames.pop().expect("a calling frame");
+        probe.frames = vec![top];
+        probe.handlers.clear();
+        probe.pending_joins.clear();
+        let f = probe.alloc(HeapObj::closure(fid, vec![]));
+        probe.top_mut().ostack.push(Abs::Ref(f));
+        probe.top_mut().ostack.extend(args.iter().cloned());
+        let fns_before = self.residual_fns.borrow().len();
+        let mut sink = Vec::new();
+        let _ = self.do_call(&mut probe, args.len(), pc, &mut sink, this.clone(), RetMode::Value, Abs::Undef);
+        if probe.frames.len() != 2 {
+            // It became a residual call.
+            return false;
+        }
+        let callee = probe.frames.pop().unwrap();
+        probe.frames = vec![callee];
+        let prog = crate::engine::specialize(self, probe);
+        // (Unrolled loop heads are chained blocks: straight-line code is a
+        // program without a conditional transfer.)
+        let straight = prog.blocks.iter().all(|b| !matches!(b.term, Terminator::Cond { .. }));
+        straight && self.residual_fns.borrow().len() == fns_before
+    }
+
     fn sole_frame_state(&self, s: &State, pc: usize) -> State {
         let mut f = s.top().clone();
         f.pc = pc;

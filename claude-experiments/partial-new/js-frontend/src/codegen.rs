@@ -360,7 +360,9 @@ fn is_identifier_name(name: &str) -> bool {
 /// Usable as a function expression's own name: an identifier that is not a
 /// reserved word and not one of the residual's own names (`__rf...`).
 fn binding_name_ok(name: &str) -> bool {
-    is_identifier_name(name) && !RESERVED.contains(&name) && !name.starts_with("__")
+    // (`main` is only reserved for variables: a function expression's own
+    // name is scoped to itself.)
+    is_identifier_name(name) && (name == "main" || !RESERVED.contains(&name)) && !name.starts_with("__")
 }
 
 /// The globals a residual function body refers to (a local of the same name,
