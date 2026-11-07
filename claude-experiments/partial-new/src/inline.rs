@@ -373,6 +373,44 @@ fn collect_defs(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, Vec<Option<R
     }
 }
 
+/// The variables of `prog` whose every definition makes an object (a fresh
+/// object or array, a `new`, a function, `Object.create`).
+pub fn object_vars(prog: &Program<Op, Cond>) -> HashSet<usize> {
+    fn walk(prog: &Program<Op, Cond>, yes: &mut HashSet<usize>, no: &mut HashSet<usize>) {
+        for b in &prog.blocks {
+            for op in &b.ops {
+                match op {
+                    Op::NewObject { dst, .. } | Op::NewArray { dst, .. } => {
+                        yes.insert(*dst);
+                    }
+                    Op::Assign { var, expr } | Op::Eval { dst: var, expr } => {
+                        if crate::js::makes_object(expr) {
+                            yes.insert(*var);
+                        } else {
+                            no.insert(*var);
+                        }
+                    }
+                    Op::Try { body, catch_slot, catch_body, finally_body } => {
+                        if let Some(c) = catch_slot {
+                            no.insert(*c);
+                        }
+                        walk(body, yes, no);
+                        walk(catch_body, yes, no);
+                        if let Some(f) = finally_body {
+                            walk(f, yes, no);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let (mut yes, mut no) = (HashSet::new(), HashSet::new());
+    walk(prog, &mut yes, &mut no);
+    yes.retain(|v| !no.contains(v));
+    yes
+}
+
 /// Is `e` certainly a Number (when it evaluates without throwing)?
 pub fn is_number(e: &RExpr, num: &HashSet<usize>) -> bool {
     use crate::js::Bop;
@@ -497,7 +535,14 @@ pub fn drop_dead_defs(
                 _ => None,
             })
             .collect();
-        if !drop_dead_in(prog, keep, &uses, &|e| has_effect(e, &|c| pure_call(c, &num, &defs1))) {
+        // (Converting a value certainly an object runs its `valueOf`.)
+        let objs = object_vars(prog);
+        let is_object = |x: &RExpr| match x {
+            RExpr::Var(v) => objs.contains(v),
+            x => crate::js::makes_object(x),
+        };
+        let effect = |e: &RExpr| has_effect(e, &|c| pure_call(c, &num, &defs1)) || crate::js::coerces_object(e, &is_object);
+        if !drop_dead_in(prog, keep, &uses, &effect) {
             break;
         }
     }

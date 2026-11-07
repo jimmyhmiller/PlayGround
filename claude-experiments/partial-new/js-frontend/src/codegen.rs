@@ -992,7 +992,12 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::Opaque(op, args) => match args.as_slice() {
             [a] if op == partial::js::TEMPLATE_TO_STRING => format!("`${{{}}}`", js(a, 0)),
             // ToNumeric (a Number or a BigInt): negated twice.
-            [a] if op == "tonumeric" => wrap(P_UNARY, format!("-(-{})", js(a, P_UNARY))),
+            [a] if op == "tonumeric" => {
+                // (A space keeps `- -x` from reading as the decrement `--x`.)
+                let operand = js(a, P_UNARY);
+                let sep = if operand.starts_with('-') || operand.starts_with('+') { " " } else { "" };
+                wrap(P_UNARY, format!("-(-{sep}{operand})"))
+            }
             // `++`/`--` of a value that may be a BigInt: the runtime helper.
             [a] if op == "inc" || op == "dec" => format!("__pe_{op}({})", js(a, P_ASSIGN)),
             [a] => {

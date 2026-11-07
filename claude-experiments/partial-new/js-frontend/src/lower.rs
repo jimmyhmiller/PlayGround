@@ -2981,16 +2981,32 @@ impl Compiler {
                     None => return Err("function expression without a body".into()),
                 };
                 // A named function expression's name is in scope only inside its
-                // own body (for self-reference). If the body doesn't actually use
-                // it as a free variable, the name is cosmetic and we lift it as
-                // anonymous; if it does, that is self-recursion (out of scope).
+                // own body, bound to the function itself. If the body refers to
+                // it, it is a binding (a cell) of a scope around the function,
+                // set right after the function is made.
                 if let Some(id) = &f.ident {
                     let name = id.sym.to_string();
                     if free_vars(&params, &body_stmts).contains(&name) {
-                        return Err(format!(
-                            "self-referential named function expression `{name}` is not \
-                             supported (recursion); use a top-level declaration"
-                        ));
+                        let param_refs: Vec<&ast::Pat> = params.iter().collect();
+                        if scope::analyze(&param_refs, scope::Body::Stmts(&body_stmts), false).assigned.contains(&name) {
+                            return Err(format!(
+                                "assigning to a named function expression's own name `{name}` (immutable) is not supported"
+                            ));
+                        }
+                        ctx.push();
+                        let cell = ctx.declare_boxed(&name, true);
+                        let mut stmts = vec![Stmt::Let(cell, Expr::Object(vec![("value".into(), Expr::Undefined)]))];
+                        let kind = if f.function.is_generator { FnKind::Generator } else { FnKind::Normal };
+                        let opts = LiftOpts::new(kind)
+                            .named(name.clone())
+                            .asynchronous(f.function.is_async)
+                            .source(FnNode::Function { func: (*f.function).clone(), own_name: f.ident.clone() });
+                        let lifted = self.lift_arrow(&params, ArrowBody::BlockOwned(body_stmts), ctx, opts);
+                        let closure = lifted.and_then(|(fid, captures)| Ok(Expr::Closure(fid, self.capture_exprs(&captures, ctx)?)));
+                        ctx.pop();
+                        stmts.push(Stmt::SetProp(Expr::Var(cell), "value".into(), closure?));
+                        ctx.name_hint = None;
+                        return Ok(Expr::Seq(stmts, Box::new(Expr::Get(Box::new(Expr::Var(cell)), "value".into()))));
                     }
                 }
                 let (fid, captures) =

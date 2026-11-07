@@ -13,7 +13,8 @@
 // a `main(input)`, so each test becomes
 //
 //   function main(input) {
-//     var __ai = 0; function __abstract(type, src) { return input[__ai++]; }
+//     var __pe_srcs = [<each distinct abstract source>];
+//     function __abstract(type, src) { return input[__pe_srcs.indexOf(src)]; }
 //     <the script>
 //   }
 //
@@ -128,14 +129,16 @@ function reduceAbstracts(src) {
   return out + src.slice(i);
 }
 
-// The source strings of the `__abstract` calls in evaluation order, by
-// running the reduced script once with a recording `__abstract`.
+// The distinct source strings of the `__abstract` calls in first-evaluation
+// order, by running the reduced script once with a recording `__abstract`.
+// (An abstract value is one value per source: a call inside a function that
+// runs again gets the same one.)
 function abstractSources(reduced, runtime) {
   const srcs = [];
   const ctx = vm.createContext({ console: { log() {}, error() {}, warn() {} }, setTimeout, setInterval, clearTimeout, clearInterval, queueMicrotask });
   ctx.global = ctx;
   ctx.__abstract = (t, s) => {
-    srcs.push(s);
+    if (!srcs.includes(s)) srcs.push(s);
     return evalSource(s, ctx);
   };
   ctx.__optimize = () => {};
@@ -286,7 +289,7 @@ for (const file of files) {
     continue;
   }
   const wrapped =
-    'function __pe_entry(__pe_input) {\n  var __pe_ai = 0;\n  function __abstract(type, src) { return __pe_input[__pe_ai++]; }\n  function __optimize(f) { return f; }\n' +
+    'function __pe_entry(__pe_input) {\n  var __pe_srcs = ' + JSON.stringify(rec.srcs) + ';\n  function __abstract(type, src) { return __pe_input[__pe_srcs.indexOf(src)]; }\n  function __optimize(f) { return f; }\n' +
     reduced +
     '\n}\n';
   const wfile = path.join(tmp, rel.replace(/[\/]/g, '__'));

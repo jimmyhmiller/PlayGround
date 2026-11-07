@@ -2512,6 +2512,9 @@ pub struct Js {
     fn_strict: Vec<bool>,
     /// Per function: its parameters alias its `arguments` (`FuncDef::mapped_arguments`).
     mapped_arguments: Vec<bool>,
+    /// Residual temps known to hold objects (results of `new`,
+    /// `Object.create`): a coercion of one can run user code (`valueOf`).
+    object_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
     is_recursive: Vec<bool>,
     /// Whether each function contains a `try`. Such a function is never inlined:
     /// it is residualized as a function so a `return` in its body is a real
@@ -2960,6 +2963,7 @@ impl Js {
             escaped_accessors: std::cell::Cell::new(false),
             fn_strict: program.iter().map(|f| f.strict).collect(),
             mapped_arguments: program.iter().map(|f| f.mapped_arguments).collect(),
+            object_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             is_recursive,
             has_try,
             names,
@@ -4261,6 +4265,41 @@ fn bigint_mix(op: Bop, a: &RExpr, b: &RExpr) -> bool {
     }
 }
 
+/// Does `e` evaluate to a fresh object (a `new`, a literal, a function, a
+/// regular expression, `Object.create`)?
+pub fn makes_object(e: &RExpr) -> bool {
+    match e {
+        RExpr::New(..) | RExpr::ObjectLit(_) | RExpr::ArrayLit(_) | RExpr::FnRef { .. } | RExpr::RegexLit(..) => true,
+        RExpr::Call(c, _) => matches!(&**c, RExpr::Get(o, m) if m == "create" && matches!(&**o, RExpr::Global(g) if g == "Object")),
+        _ => false,
+    }
+}
+
+/// Does evaluating `e` coerce (ToPrimitive, which runs a user `valueOf` /
+/// `toString` / `@@toPrimitive`) a value `is_object` says is an object? Such
+/// an evaluation has effects even when its value is unused.
+pub fn coerces_object(e: &RExpr, is_object: &dyn Fn(&RExpr) -> bool) -> bool {
+    let here = match e {
+        RExpr::Bin(op, a, b) => !matches!(op, Bop::Eq | Bop::Ne) && (is_object(a) || is_object(b)),
+        RExpr::Opaque(op, args) => {
+            !matches!(op.as_str(), "!" | "typeof" | "void" | "?:" | "&&" | "||" | "??" | "," | "in" | "instanceof")
+                && args.iter().any(|a| is_object(a))
+        }
+        _ => false,
+    };
+    if here {
+        return true;
+    }
+    let mut found = false;
+    match e {
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => found = coerces_object(a, is_object) || coerces_object(b, is_object),
+        RExpr::Opaque(_, xs) | RExpr::ArrayLit(xs) => found = xs.iter().any(|x| coerces_object(x, is_object)),
+        RExpr::Get(o, _) => found = coerces_object(o, is_object),
+        _ => {}
+    }
+    found
+}
+
 /// Does this operator node (not its operands) throw because of its operands'
 /// known types (a BigInt mixed with a Number)?
 pub fn throws_by_types(e: &RExpr) -> bool {
@@ -5206,6 +5245,10 @@ impl Client for Js {
                         self.forbid_residual_in_try(s, "a discarded may-throw expression");
                         let dst = Js::discard_var(pc);
                         out.push(Op::Eval { dst, expr: rexpr.clone() });
+                    } else if coerces_object(rexpr, &|x| self.known_object(x)) {
+                        // (Converting an object runs its `valueOf`/`toString`.)
+                        self.forbid_residual_in_try(s, "a discarded object conversion");
+                        out.push(Op::Effect(rexpr.clone()));
                     }
                 }
                 self.advance(s)
@@ -5661,9 +5704,12 @@ impl Client for Js {
                     // key (`arr[dyn] = v`, `arr["x"] = v`, `obj[5] = v`): the
                     // container escapes and the write residualizes.
                     Abs::Ref(addr) => {
-                        let arr_r = self.escape(s, addr, &mut std::collections::HashSet::new(), out);
+                        // (The stored object escapes too: stored, it is the
+                        // runtime's, and a copy would make it two objects.)
+                        let mut escaped = std::collections::HashSet::new();
+                        let arr_r = self.escape(s, addr, &mut escaped, out);
                         self.forbid_residual_in_try(s, "an indexed write");
-                        let r = self.materialize_value(&v, &s.heap.clone(), out);
+                        let r = self.operand_rexpr(s, &v, &mut escaped, out);
                         let idx = self.escape_if_ref(s, i, out);
                         let a = arr_r.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_array(e, &a));
@@ -5675,7 +5721,7 @@ impl Client for Js {
                     other => {
                         let arr_r = other.to_rexpr();
                         self.forbid_residual_in_try(s, "an indexed write");
-                        let r = self.materialize_value(&v, &s.heap.clone(), out);
+                        let r = self.operand_rexpr(s, &v, &mut std::collections::HashSet::new(), out);
                         let idx = self.escape_if_ref(s, i, out);
                         let a = arr_r.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_array(e, &a));
@@ -5872,9 +5918,10 @@ impl Client for Js {
                     // throws at runtime): escape and residualize so the runtime
                     // throws identically.
                     Abs::Ref(addr) => {
-                        let arr_r = self.escape(s, addr, &mut std::collections::HashSet::new(), out);
+                        let mut escaped = std::collections::HashSet::new();
+                        let arr_r = self.escape(s, addr, &mut escaped, out);
                         self.forbid_residual_in_try(s, "an array push");
-                        let r = self.materialize_value(&v, &s.heap.clone(), out);
+                        let r = self.operand_rexpr(s, &v, &mut escaped, out);
                         let a = arr_r.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_array(e, &a));
                         out.push(Op::PushOp { arr: arr_r, val: r });
@@ -5884,7 +5931,7 @@ impl Client for Js {
                     other => {
                         let arr_r = other.to_rexpr();
                         self.forbid_residual_in_try(s, "an array push");
-                        let r = self.materialize_value(&v, &s.heap.clone(), out);
+                        let r = self.operand_rexpr(s, &v, &mut std::collections::HashSet::new(), out);
                         let a = arr_r.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_array(e, &a));
                         out.push(Op::PushOp { arr: arr_r, val: r });
@@ -11334,7 +11381,19 @@ impl Js {
     /// first.
     fn emit_temp(&self, s: &mut State, dst: usize, expr: RExpr, pc: usize, out: &mut Vec<Op>) {
         self.freeze_refs_to(s, &[dst], &[], &[], pc, out);
+        if makes_object(&expr) {
+            self.object_temps.borrow_mut().insert(dst);
+        }
         out.push(Op::Eval { dst, expr });
+    }
+
+    /// Is `e` certainly an object: a materialized modeled object (its
+    /// escape variable), or a temp holding a `new` or `Object.create` result?
+    fn known_object(&self, e: &RExpr) -> bool {
+        match e {
+            RExpr::Var(v) => (Js::escape_var(0)..Js::escape_var(400_000)).contains(v) || self.object_temps.borrow().contains(v),
+            e => makes_object(e),
+        }
     }
 
     fn freeze_var(pc: usize, idx: usize) -> usize {
