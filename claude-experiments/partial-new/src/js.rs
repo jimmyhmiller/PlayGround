@@ -6549,8 +6549,11 @@ impl Client for Js {
                 match (&obj, &proto) {
                     // A non-object, non-null prototype is ignored.
                     (_, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef) => {}
-                    (Abs::Ref(a), Abs::Null | Abs::Ref(_))
-                        if matches!(&s.heap[a], HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }) =>
+                    // (Also a standard built-in object, unmodified: `class C
+                    // extends Map`. Its members are read at runtime.)
+                    (Abs::Ref(a), p)
+                        if (matches!(p, Abs::Null | Abs::Ref(_)) || self.builtin_object(p))
+                            && matches!(&s.heap[a], HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }) =>
                     {
                         if let Abs::Ref(p) = &proto {
                             // A modeled function becomes a prototype: it needs
