@@ -812,7 +812,7 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
         Op::NewObject { dst, fields } => {
             let fs: Vec<String> = fields
                 .iter()
-                .map(|(k, e)| format!("{}: {}", js_string(k), js_assign(e)))
+                .map(|(k, e)| format!("{}: {}", literal_key(k), js_assign(e)))
                 .collect();
             format!("{} = {{{}}};", var_js(*dst), fs.join(", "))
         }
@@ -994,9 +994,19 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::Await(x) => format!("(await {})", js(x, P_UNARY)),
         RExpr::ArrayLit(xs) => format!("[{}]", xs.iter().map(js_assign).collect::<Vec<_>>().join(", ")),
         RExpr::ObjectLit(fs) => {
-            let parts: Vec<String> = fs.iter().map(|(k, x)| format!("{}: {}", js_string(k), js_assign(x))).collect();
+            let parts: Vec<String> = fs.iter().map(|(k, x)| format!("{}: {}", literal_key(k), js_assign(x))).collect();
             format!("{{{}}}", parts.join(", "))
         }
+    }
+}
+
+/// An object literal's key for the own property `k`: `__proto__` written
+/// plainly would set the prototype instead (Annex B), so it is computed.
+fn literal_key(k: &str) -> String {
+    if k == "__proto__" {
+        format!("[{}]", js_string(k))
+    } else {
+        js_string(k)
     }
 }
 

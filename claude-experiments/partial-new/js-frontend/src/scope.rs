@@ -287,11 +287,12 @@ impl Visit for Collector {
                 // A `var` initialized after a closure capturing it was made
                 // (earlier in the body), or in a loop (where a closure made
                 // in an earlier iteration sees the later ones), must be shared.
-                if matches!(v.kind, ast::VarDeclKind::Var) {
-                    for n in &names {
-                        if self.nested_free.contains(n) || self.loop_depth > 0 {
-                            self.init_captured.insert(n.clone());
-                        }
+                // So must a `let`/`const` a closure made before its
+                // declaration refers to (it reads the binding once initialized).
+                for n in &names {
+                    let in_loop = matches!(v.kind, ast::VarDeclKind::Var) && self.loop_depth > 0;
+                    if self.nested_free.contains(n) || in_loop {
+                        self.init_captured.insert(n.clone());
                     }
                 }
                 // Which names the initializer's nested functions refer to.
@@ -336,6 +337,10 @@ impl Visit for Collector {
     }
 
     fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        // (Referred to by a closure made before it: a shared binding.)
+        if self.nested_free.contains(&*c.ident.sym) {
+            self.init_captured.insert(c.ident.sym.to_string());
+        }
         self.binds.insert(c.ident.sym.to_string());
         self.lexical.insert(c.ident.sym.to_string());
         self.visit_class_parts(&c.class, Some(&c.ident.sym.to_string()));

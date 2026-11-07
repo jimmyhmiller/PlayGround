@@ -735,6 +735,26 @@ enum ObjClass {
     Arguments { strict: bool, mapped: usize },
 }
 
+/// A dynamic `if` whose arms assign primitive slots differently: on reaching
+/// its join (`end`) the slots `mods` merge. It is pending while control is in
+/// the `if` (after the branch at `start`, up to `end`) of the activation at
+/// `depth`; control leaving it otherwise (a `break`, `continue` or `return` in
+/// an arm) never reaches the join, so the entry is dropped then.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct PendingJoin {
+    start: usize,
+    end: usize,
+    depth: usize,
+    mods: Vec<usize>,
+}
+
+/// Drop the pending joins `s`'s control has left (see `PendingJoin`).
+fn prune_joins(s: &mut State) {
+    let depth = s.frames.len();
+    let pc = s.top().pc;
+    s.pending_joins.retain(|j| j.depth < depth || (j.depth == depth && j.start < pc && pc <= j.end));
+}
+
 const GEN_START: u8 = 0;
 const GEN_SUSPENDED: u8 = 1;
 const GEN_RUNNING: u8 = 2;
@@ -1008,7 +1028,7 @@ pub struct State {
     /// allocation-numbering detail, so two otherwise-equal states must memoize to
     /// the same residual block regardless of how many addresses they have spent.
     next_addr: usize,
-    pending_joins: Vec<(usize, Vec<usize>)>,
+    pending_joins: Vec<PendingJoin>,
     /// Stack of active `try` handlers (innermost last).
     handlers: Vec<Handler>,
     /// The object of each top-level function (by fid): one per function, so
@@ -4762,7 +4782,7 @@ impl Client for Js {
         // block entry (the then-arm consumed its copy in `jump_to`). Otherwise the
         // stale marker persists and, inside a loop, keeps the state from ever
         // memo-tying. Only at a real block boundary (`at_entry`).
-        if at_entry && s.pending_joins.last().map(|(e, _)| *e) == Some(pc) {
+        if at_entry && s.pending_joins.last().map(|j| j.end) == Some(pc) {
             self.consume_pending_joins(s, pc, out);
         }
         // The foldability probe only needs to learn *whether* the region taints;
@@ -5513,6 +5533,11 @@ impl Client for Js {
             // the runtime's): the value is tracked, written out later.
             Instr::SetGlobalOp(name) if !self.in_residual_body.get() => {
                 let v = s.top_mut().ostack.pop().unwrap();
+                // A pending read of the global (`let re = RegExp`) is of its
+                // value before this write: frozen now (the write itself is
+                // tracked and emitted later).
+                let nm = name.clone();
+                self.freeze_readers(s, pc, out, &|e| matches!(e, RExpr::Global(n) if *n == nm));
                 s.globals.insert(name.clone(), (v, true));
                 self.advance(s)
             }
@@ -6133,8 +6158,9 @@ impl Client for Js {
                         // by the un-popped stack and block the natural merge.
                         if let Some((end, mods)) = &self.if_join[pc] {
                             if !mods.is_empty() {
-                                tstate.pending_joins.push((*end, mods.clone()));
-                                fstate.pending_joins.push((*end, mods.clone()));
+                                let j = PendingJoin { start: pc, end: *end, depth: s.frames.len(), mods: mods.clone() };
+                                tstate.pending_joins.push(j.clone());
+                                fstate.pending_joins.push(j);
                             }
                         }
                         // Block boundary: drop dead locals, then reclaim heap
@@ -11261,8 +11287,8 @@ impl Js {
     /// inside a loop leaves a stale `pending_join` on the else path that never
     /// clears, so the loop's states never memo-tie and it unrolls forever.
     fn consume_pending_joins(&self, ns: &mut State, target: usize, out: &mut Vec<Op>) {
-        while ns.pending_joins.last().map(|(e, _)| *e) == Some(target) {
-            let (_, m) = ns.pending_joins.pop().unwrap();
+        while ns.pending_joins.last().map(|j| j.end) == Some(target) {
+            let m = ns.pending_joins.pop().unwrap().mods;
             // Keep a STATIC-valued dispatch slot (a program counter assigned a
             // static value in the branch arms) SPLIT rather than merging it to one
             // dynamic variable: merging it would make `a[slot]` unfoldable, so the
@@ -11286,6 +11312,7 @@ impl Js {
     fn jump_to(&self, target: usize, s: &State, out: &mut Vec<Op>) -> Step<Js> {
         let mut ns = s.clone();
         ns.top_mut().pc = target;
+        prune_joins(&mut ns);
         self.clear_dead(&mut ns);
         if self.loop_head[target] && self.dynamically_controlled(&ns) {
             // Tracked globals become runtime ones across a residual loop.

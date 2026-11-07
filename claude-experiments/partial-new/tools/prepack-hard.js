@@ -309,6 +309,8 @@ for (const file of files) {
   } else if (expected.first.value !== got.first.value) {
     status = 'WRONG';
     detail = `expected ${JSON.stringify(expected.first.value.slice(0, 70))}, got ${JSON.stringify(got.first.value.slice(0, 70))}`;
+    // (PPH_FULL=1: the whole of both values.)
+    if (process.env.PPH_FULL) console.error(`--- ${rel}\nexpected: ${expected.first.value}\ngot:      ${got.first.value}`);
   } else if (expected.second && got.second && expected.second.value !== got.second.value) {
     status = 'WRONG';
     detail = `second inspect(): expected ${JSON.stringify(expected.second.value.slice(0, 60))}, got ${JSON.stringify(got.second.value.slice(0, 60))}`;
