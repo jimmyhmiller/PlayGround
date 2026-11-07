@@ -572,7 +572,7 @@ fn has_effect(e: &RExpr, pure_call: &dyn Fn(&RExpr) -> bool) -> bool {
         RExpr::Get(o, _) if pure_call(e) => has_effect(o, pure_call),
         RExpr::Call(c, xs) if pure_call(e) => {
             // The callee path (`Date.now`) and the arguments must be inert too.
-            let callee_inert = matches!(&**c, RExpr::Get(o, _) if matches!(&**o, RExpr::Global(_)));
+            let callee_inert = matches!(&**c, RExpr::Global(_)) || matches!(&**c, RExpr::Get(o, _) if matches!(&**o, RExpr::Global(_)));
             !callee_inert || xs.iter().any(|x| has_effect(x, pure_call))
         }
         RExpr::Bin(_, a, b) => has_effect(a, pure_call) || has_effect(b, pure_call) || crate::js::throws_by_types(e),

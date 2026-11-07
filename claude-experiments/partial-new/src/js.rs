@@ -1163,6 +1163,9 @@ pub struct State {
     /// loop head (see `Js::counter_only_loop`). NOT part of the state's
     /// identity.
     branched_since_head: bool,
+    /// What this path knows about residual variables' values (see `facts`):
+    /// learned from the branches it took and the expressions it assigned.
+    facts: crate::facts::Facts,
 }
 
 impl PartialEq for State {
@@ -1173,6 +1176,7 @@ impl PartialEq for State {
             && self.handlers == o.handlers
             && self.fns == o.fns
             && self.globals == o.globals
+            && self.facts == o.facts
     }
 }
 impl Eq for State {}
@@ -1184,6 +1188,7 @@ impl std::hash::Hash for State {
         self.handlers.hash(h);
         self.fns.hash(h);
         self.globals.hash(h);
+        self.facts.hash(h);
     }
 }
 
@@ -1223,6 +1228,34 @@ impl State {
                 .filter(|(addr, _)| live.contains(*addr))
                 .map(|(k, v)| (*k, v.clone()))
                 .collect();
+        }
+        self.prune_facts();
+    }
+
+    /// Keep only the facts about variables some value of the state still
+    /// names (the others can never be consulted, and would only tell
+    /// otherwise equal states apart).
+    fn prune_facts(&mut self) {
+        if self.facts.is_empty() {
+            return;
+        }
+        let mut vars = Vec::new();
+        let mut add = |v: &Abs| {
+            if let Abs::Dyn(e) = v {
+                crate::coalesce::rexpr_vars(e, &mut vars);
+            }
+        };
+        for v in self.frames.iter().flat_map(|f| f.values()).chain(self.fns.values()).chain(self.globals.values().map(|(v, _)| v)) {
+            add(v);
+        }
+        for (_, o) in self.heap.iter() {
+            for c in o.children() {
+                add(c);
+            }
+        }
+        let named: std::collections::HashSet<usize> = vars.into_iter().collect();
+        if self.facts.keys().any(|v| !named.contains(v)) {
+            self.facts = self.facts.iter().filter(|(v, _)| named.contains(*v)).map(|(k, v)| (*k, v.clone())).collect();
         }
     }
 
@@ -2736,6 +2769,16 @@ pub struct Js {
     /// The weight budget (defaults to `SPEC_WEIGHT_BUDGET`, override with the
     /// `SPEC_WEIGHT_BUDGET` env var for calibration).
     spec_budget: u64,
+    /// Prepack's intrinsics the runtime environment defines with their
+    /// runtime meaning (`set_prepack_intrinsics`): `__abstract(type, name)`
+    /// is an unknown value of that type, `__optimize(f)` and the other
+    /// annotations do nothing, `__evaluatePureFunction(f)` calls `f`.
+    intrinsics: Vec<&'static str>,
+    /// `PE_NO_FACTS`: learn no facts (for debugging).
+    facts_off: bool,
+    /// The type a `__abstract(type, ...)` call declares for the variable it
+    /// is read into, with the expression read (see `track_defs`).
+    declared_types: std::cell::RefCell<HashMap<usize, (RExpr, u16)>>,
     /// Per heap address, the bytecode `pc` of the `NewArray`/`NewObject` that
     /// created it. Addresses are never reused, so this is unambiguous. Used by
     /// the duplication profiler to map a duplicated abstract object back to the
@@ -2807,7 +2850,36 @@ impl Js {
     pub fn set_spec_budget(&mut self, budget: u64) {
         self.spec_budget = budget;
     }
+
+    /// The environment defines Prepack's intrinsics (see `intrinsics`).
+    pub fn set_prepack_intrinsics(&mut self) {
+        self.intrinsics = PREPACK_INTRINSICS.to_vec();
+    }
 }
+
+/// Prepack's intrinsic functions (see `Js::intrinsics`). (Not `__isAbstract`
+/// and `__isIntegral`: they ask about Prepack's own abstract values, and
+/// mean nothing at runtime.)
+const PREPACK_INTRINSICS: &[&str] = &[
+    "__abstract",
+    "__abstractOrNull",
+    "__abstractOrUndefined",
+    "__abstractOrNullOrUndefined",
+    "__optimize",
+    "__optimizeReactComponentTree",
+    "__makeSimple",
+    "__makePartial",
+    "__makeFinal",
+    "__assumeDataProperty",
+    "__assume",
+    "__debugValue",
+    "__evaluatePureFunction",
+    "__eagerlyRequireModuleDependencies",
+    "__residual",
+];
+
+/// The intrinsics whose call is an unknown value of the type they name.
+const TYPED_INTRINSICS: &[&str] = &["__abstract", "__abstractOrNull", "__abstractOrUndefined", "__abstractOrNullOrUndefined"];
 
 /// A generated residual function: `function __rf{id}(cap.., param..) { body }`.
 pub struct ResidualFn {
@@ -3288,6 +3360,9 @@ impl Js {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(SPEC_WEIGHT_BUDGET),
+            intrinsics: Vec::new(),
+            facts_off: std::env::var_os("PE_NO_FACTS").is_some(),
+            declared_types: std::cell::RefCell::new(HashMap::new()),
             eager_stores: std::cell::Cell::new(false),
             creation_pc: std::cell::RefCell::new(HashMap::new()),
             heap_field_ids: std::cell::RefCell::new(HashMap::new()),
@@ -3494,6 +3569,7 @@ impl Js {
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
             branched_since_head: false,
+            facts: crate::facts::Facts::new(),
         };
         let mut start = start;
         // The body runs at runtime, at any point: what the top-level
@@ -3583,6 +3659,7 @@ impl Js {
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
             branched_since_head: false,
+            facts: crate::facts::Facts::new(),
         };
         self.alloc_fn_objects(&mut start, false);
         let saved_probing = self.probing.replace(false);
@@ -3778,6 +3855,11 @@ impl Js {
             return false;
         }
         let RExpr::Call(c, args) = e else { return false };
+        // A declared unknown value (`__abstract(type, name)`): reading it
+        // does nothing else.
+        if let RExpr::Global(g) = &**c {
+            return !self.intrinsics.is_empty() && TYPED_INTRINSICS.contains(&g.as_str());
+        }
         let RExpr::Get(o, m) = &**c else { return false };
         let RExpr::Global(g) = &**o else { return false };
         let pure = match (g.as_str(), m.as_str()) {
@@ -3825,6 +3907,7 @@ impl Js {
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
             branched_since_head: false,
+            facts: crate::facts::Facts::new(),
         };
         self.alloc_fn_objects(&mut s, true);
         s
@@ -5383,6 +5466,69 @@ impl Client for Js {
     }
 
     fn step(&self, s: &mut State, out: &mut Vec<Op>, at_entry: bool) -> Step<Self> {
+        // Facts follow the ops each step emits (an assigned variable's value
+        // is its expression's) and the branch each arm took.
+        let n0 = out.len();
+        match self.step_inner(s, out, at_entry) {
+            Step::Continue => {
+                self.track_defs(s, &out[n0..]);
+                Step::Continue
+            }
+            Step::Jump(mut next) => {
+                self.track_defs(&mut next, &out[n0..]);
+                next.prune_facts();
+                Step::Jump(next)
+            }
+            Step::Branch { cond, mut t, mut f } => {
+                self.track_defs(&mut t, &out[n0..]);
+                self.track_defs(&mut f, &out[n0..]);
+                let Cond::Falsy(r) = &cond;
+                if !self.facts_off && std::env::var_os("PE_NO_LEARN").is_none() {
+                    crate::facts::learn(&mut t.facts, r, false, TYPED_INTRINSICS);
+                    crate::facts::learn(&mut f.facts, r, true, TYPED_INTRINSICS);
+                }
+                t.prune_facts();
+                f.prune_facts();
+                Step::Branch { cond, t, f }
+            }
+            Step::Halt => Step::Halt,
+        }
+    }
+
+    fn whistle(&self, seen: &State, cand: &State) -> bool {
+        // Generalize a loop either when its CONTROL is dynamic (the original
+        // criterion) or when its DATA is growing unboundedly (`seen` embeds into
+        // `cand`). The growth case is what lets a data loop with a STATIC dispatch
+        // condition — an interpreter whose `pc` stays static while the tape/acc
+        // grows — residualize (stabilizing the data) while keeping the dispatch
+        // static, instead of unrolling forever.
+        // (A loop that went around a runtime `yield` since `seen` continues
+        // only if the consumer resumes it: runtime control, like a dynamic
+        // condition.)
+        let yielded = seen.frames.len() == cand.frames.len() && seen.top().yields != cand.top().yields;
+        let fired = seen != cand && (yielded || self.dynamically_controlled(cand) || self.loop_diverges(seen, cand) || self.join_mergeable(seen, cand));
+        if fired && std::env::var_os("FACTS_DEBUG").is_some() {
+            eprintln!("[FACTS] pc={} same_but_facts={} seen={:?}\n        cand={:?}", cand.top().pc, same_but_facts(seen, cand), seen.facts, cand.facts);
+        }
+        if fired && std::env::var_os("WHISTLE_DEBUG").is_some() {
+            eprintln!(
+                "[WHISTLE] pc={} dyn_ctl={} diverges={} instr={:?}",
+                cand.top().pc,
+                self.dynamically_controlled(cand),
+                self.loop_diverges(seen, cand),
+                self.code.get(cand.top().pc)
+            );
+        }
+        fired
+    }
+
+    fn generalize(&self, seen: &State, from: &State, out: &mut Vec<Op>) -> State {
+        self.generalize_inner(seen, from, out)
+    }
+}
+
+impl Js {
+    fn step_inner(&self, s: &mut State, out: &mut Vec<Op>, at_entry: bool) -> Step<Js> {
         // Resource guard: bound the number of residual blocks so a
         // branch-exploding program fails with a clear refusal instead of
         // exhausting memory. Block count (not raw step count) is the bound,
@@ -5757,6 +5903,11 @@ impl Client for Js {
                     let br = self.operand_rexpr(s, &b, &mut escaped, out);
                     let r = self.runtime_eval(s, RExpr::Bin(*op, Box::new(ar), Box::new(br)), pc, out);
                     return self.push(s, r);
+                }
+                // Decided by what the path knows of the operands.
+                if let Some(v) = self.decide_bin(s, *op, &a, &b) {
+                    self.keep_effects(s, &[&a, &b], pc, out);
+                    return self.push(s, v);
                 }
                 // Otherwise a heap object reaching a primitive context escapes to
                 // a residual reference and the operator residualizes.
@@ -6843,6 +6994,17 @@ impl Client for Js {
                 // this is sound. A dynamic key or a non-object base falls through
                 // to residualize. (Array `in` is left to residualize: a hole vs a
                 // present `undefined` are indistinguishable in the abstract model.)
+                if op == "in" && operands.len() == 2 && is_global_object(&operands[1]) {
+                    // `"x" in globalThis` for a global the program assigned:
+                    // there. Otherwise the test reads the global object at
+                    // runtime: the assigned globals are written out first.
+                    if let Abs::Str(k) = &operands[0] {
+                        if s.globals.contains_key(k) && !self.is_lexical_global(k) {
+                            return self.push(s, Abs::Bool(true));
+                        }
+                    }
+                    self.sync_globals(s, false, out);
+                }
                 if op == "in" && operands.len() == 2 {
                     // An index of a modeled array: an element, not a hole.
                     if let Abs::Ref(addr) = &operands[1] {
@@ -6910,6 +7072,12 @@ impl Client for Js {
                 if let Some(folded) = fold_opaque(op, &operands) {
                     return self.push(s, folded);
                 }
+                if let Some(v) = self.decide_opaque(s, op, &operands) {
+                    // (The operands not kept as the value still run.)
+                    let dropped: Vec<&Abs> = operands.iter().filter(|x| **x != v).collect();
+                    self.keep_effects(s, &dropped, pc, out);
+                    return self.push(s, v);
+                }
                 // An operator converting an object whose `valueOf`/`toString`
                 // is the program's own runs that code (`in` converts only its
                 // key): a runtime call, in program order.
@@ -6939,20 +7107,21 @@ impl Client for Js {
             Instr::Jmp(t) => self.jump_to(*t, s, out),
             Instr::JmpIfFalsy(t) => {
                 let c = s.top_mut().ostack.pop().unwrap();
+                let truth = self.truthy_in(s, &c);
                 if let Some(&head) = self.loop_cond_of.get(&pc) {
-                    let dynamic = c.truthy().is_none();
+                    let dynamic = truth.is_none();
                     let key = self.loop_ctx(s, head);
                     let mut seen = self.loop_cond_seen.borrow_mut();
                     let e = seen.entry(key).or_insert(false);
                     *e = *e || dynamic;
                 }
-                if c.truthy().is_none() {
+                if truth.is_none() {
                     if let Some(heads) = self.loop_exit_branch_of.get(&pc) {
                         let keys: Vec<LoopCtx> = heads.iter().map(|&h| self.loop_ctx(s, h)).collect();
                         self.loop_exit_dynamic.borrow_mut().extend(keys);
                     }
                 }
-                match c.truthy() {
+                match truth {
                     Some(falsy) => {
                         // falsy => take the jump (to else / past loop)
                         s.top_mut().pc = if !falsy { *t } else { pc + 1 };
@@ -7094,37 +7263,20 @@ impl Client for Js {
         }
     }
 
-    fn whistle(&self, seen: &State, cand: &State) -> bool {
-        // Generalize a loop either when its CONTROL is dynamic (the original
-        // criterion) or when its DATA is growing unboundedly (`seen` embeds into
-        // `cand`). The growth case is what lets a data loop with a STATIC dispatch
-        // condition — an interpreter whose `pc` stays static while the tape/acc
-        // grows — residualize (stabilizing the data) while keeping the dispatch
-        // static, instead of unrolling forever.
-        // (A loop that went around a runtime `yield` since `seen` continues
-        // only if the consumer resumes it: runtime control, like a dynamic
-        // condition.)
-        let yielded = seen.frames.len() == cand.frames.len() && seen.top().yields != cand.top().yields;
-        let fired = seen != cand && (yielded || self.dynamically_controlled(cand) || self.loop_diverges(seen, cand) || self.join_mergeable(seen, cand));
-        if fired && std::env::var_os("WHISTLE_DEBUG").is_some() {
-            eprintln!(
-                "[WHISTLE] pc={} dyn_ctl={} diverges={} instr={:?}",
-                cand.top().pc,
-                self.dynamically_controlled(cand),
-                self.loop_diverges(seen, cand),
-                self.code.get(cand.top().pc)
-            );
+    fn generalize_inner(&self, seen: &State, from: &State, out: &mut Vec<Op>) -> State {
+        // Two paths that differ only in what they know: the facts both hold.
+        if same_but_facts(seen, from) {
+            let mut g = from.clone();
+            self.merge_facts(seen, &mut g, &[]);
+            return g;
         }
-        fired
-    }
-
-    fn generalize(&self, seen: &State, from: &State, out: &mut Vec<Op>) -> State {
         // Two paths that differ only in what runtime code may have done on
         // one of them (escapes, forgotten functions, globals): the precise
         // forward join.
         if self.join_mergeable(seen, from) {
             return self.join_generalize(seen, from, out);
         }
+        let n0 = out.len();
         // Only local primitive slots of the top frame are generalized (loop
         // induction variables). Heap divergence is out of scope.
         let mut g = from.clone();
@@ -7235,12 +7387,271 @@ impl Client for Js {
             }
         }
         self.materialize_with_fields(&mut g, &slots, &fields, out);
+        self.merge_facts(seen, &mut g, &out[n0..]);
         // An escaped object is garbage now (its references became its runtime
         // variable): left in the heap, a later freeze would still find the
         // pending reads it held (reading a variable the loop has not assigned
         // yet on entry).
         g.gc();
         g
+    }
+
+    /// Update `st`'s facts for the variables `ops` define, in order: an
+    /// assigned variable holds its expression's value; one a residual `try`
+    /// may have assigned is no longer known.
+    fn track_defs(&self, st: &mut State, ops: &[Op]) {
+        if self.facts_off || std::env::var_os("PE_NO_TRACK").is_some() {
+            return;
+        }
+        for op in ops {
+            match op {
+                Op::Assign { var, expr } | Op::Eval { dst: var, expr } => {
+                    // (Only the type: a value's exact constant or range would
+                    // tell a loop's first iteration from its later ones, where
+                    // the states are otherwise the same and the loop ties.)
+                    let info = {
+                        let facts = &st.facts;
+                        let lookup = |v: usize| facts.get(&v).cloned();
+                        let full = crate::facts::info_of(expr, &lookup, self.typed_intrinsics());
+                        // (A declared unknown value: the type it declares.)
+                        let types = match self.declared_types.borrow().get(var) {
+                            Some((e, mask)) if e == expr => *mask,
+                            _ => full.types,
+                        };
+                        crate::facts::Info { types, ..crate::facts::Info::top() }
+                    };
+                    if info.is_top() {
+                        st.facts.remove(var);
+                    } else {
+                        st.facts.insert(*var, info);
+                    }
+                }
+                Op::NewObject { dst, .. } | Op::NewArray { dst, .. } => {
+                    st.facts.remove(dst);
+                }
+                Op::Try { .. } => {
+                    let mut defs = Vec::new();
+                    op_defs_deep(op, &mut defs);
+                    for d in defs {
+                        st.facts.remove(&d);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The typed intrinsics, when the environment defines them.
+    fn typed_intrinsics(&self) -> &'static [&'static str] {
+        if self.intrinsics.is_empty() {
+            &[]
+        } else {
+            TYPED_INTRINSICS
+        }
+    }
+
+    /// Weaken `g`'s facts to those `seen` shares (a merge of two paths at
+    /// one point), leaving out the variables `ops` (the bridge into the
+    /// merged state) assign. At a loop head a bound the two disagree on is
+    /// dropped, so a loop's facts settle.
+    fn merge_facts(&self, seen: &State, g: &mut State, ops: &[Op]) {
+        let mut defs = Vec::new();
+        for op in ops {
+            op_defs_deep(op, &mut defs);
+        }
+        let mut a = seen.facts.clone();
+        let mut b = g.facts.clone();
+        for d in &defs {
+            a.remove(d);
+            b.remove(d);
+        }
+        let widen = self.loop_head.get(g.top().pc).copied().unwrap_or(false);
+        g.facts = crate::facts::merge(&a, &b, widen);
+    }
+
+    /// The facts' info about an abstract value (`None` for a heap object).
+    fn info_abs(&self, s: &State, v: &Abs) -> Option<crate::facts::Info> {
+        match v {
+            Abs::Ref(_) => None,
+            Abs::Dyn(e) => {
+                if self.env_intrinsic(v).is_some() {
+                    return Some(crate::facts::Info { truthy: Some(true), ..crate::facts::Info::top() }).map(|mut i| {
+                        i.types = crate::facts::T_FUNC;
+                        i
+                    });
+                }
+                let lookup = |x: usize| s.facts.get(&x).cloned();
+                Some(crate::facts::info_of(e, &lookup, self.typed_intrinsics()))
+            }
+            prim => crate::facts::Info::of_const(&prim.to_rexpr()),
+        }
+    }
+
+    /// Truthiness, from the value or what the path knows of it.
+    fn truthy_in(&self, s: &State, v: &Abs) -> Option<bool> {
+        if let Some(t) = v.truthy() {
+            return Some(t);
+        }
+        self.info_abs(s, v).and_then(|i| i.truthiness())
+    }
+
+    /// `a op b` decided by what the path knows of the operands (`x > 3`
+    /// after `x > 5`, `x === "a"` after `x !== "a"`).
+    fn decide_bin(&self, s: &State, op: Bop, a: &Abs, b: &Abs) -> Option<Abs> {
+        if !a.is_dynamic() && !b.is_dynamic() {
+            return None;
+        }
+        let (ia, ib) = (self.info_abs(s, a)?, self.info_abs(s, b)?);
+        let r = match op {
+            Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge => crate::facts::decide_rel(op, &ia, &ib)?,
+            Bop::Eq => crate::facts::decide_strict_eq(&ia, &ib)?,
+            Bop::Ne => !crate::facts::decide_strict_eq(&ia, &ib)?,
+            _ => return None,
+        };
+        Some(Abs::Bool(r))
+    }
+
+    /// An unmodeled operator decided by what the path knows of its operands:
+    /// `typeof`, `!`, `== null`, and `?:`/`&&`/`||` with a settled condition.
+    fn decide_opaque(&self, s: &State, op: &str, xs: &[Abs]) -> Option<Abs> {
+        if !xs.iter().any(|x| x.is_dynamic()) {
+            return None;
+        }
+        match (op, xs) {
+            ("typeof", [x]) => self.info_abs(s, x)?.typeof_name().map(|t| Abs::Str(t.to_string())),
+            ("!", [x]) => self.truthy_in(s, x).map(|t| Abs::Bool(!t)),
+            ("==" | "!=", [x, y]) => {
+                let nullish = |v: &Abs| matches!(v, Abs::Null | Abs::Undef);
+                let other = if nullish(y) { x } else if nullish(x) { y } else { return None };
+                let r = crate::facts::decide_nullish(&self.info_abs(s, other)?)?;
+                Some(Abs::Bool(if op == "==" { r } else { !r }))
+            }
+            ("?:", [c, t, f]) => self.truthy_in(s, c).map(|b| if b { t.clone() } else { f.clone() }),
+            ("&&", [a, b]) => self.truthy_in(s, a).map(|t| if t { b.clone() } else { a.clone() }),
+            ("||", [a, b]) => self.truthy_in(s, a).map(|t| if t { a.clone() } else { b.clone() }),
+            _ => None,
+        }
+    }
+
+    /// Run the operands a decision drops for what they do: one that can
+    /// throw or converts a value of unknown type (its `valueOf` runs).
+    fn keep_effects(&self, s: &mut State, operands: &[&Abs], pc: usize, out: &mut Vec<Op>) {
+        for v in operands {
+            if let Abs::Dyn(e) = v {
+                if self.throws(e) || converts_unknown(e) {
+                    self.forbid_residual_in_try(s, "a discarded may-throw expression");
+                    out.push(Op::Eval { dst: Js::discard_var(pc), expr: e.clone() });
+                }
+            }
+        }
+    }
+
+    /// The Prepack intrinsic `v` names, when the environment defines them
+    /// (`__abstract`, or `global.__abstract`).
+    fn env_intrinsic(&self, v: &Abs) -> Option<&'static str> {
+        if self.intrinsics.is_empty() {
+            return None;
+        }
+        let name = match v {
+            Abs::Dyn(RExpr::Global(g)) => g.as_str(),
+            Abs::Dyn(RExpr::Get(b, k)) if is_global_object(&Abs::Dyn((**b).clone())) => k.as_str(),
+            _ => return None,
+        };
+        self.intrinsics.iter().copied().find(|n| *n == name)
+    }
+
+    /// A call of a Prepack intrinsic (see `intrinsics`).
+    fn call_intrinsic(&self, s: &mut State, name: &str, args: Vec<Abs>, pc: usize, out: &mut Vec<Op>, ret: RetMode) -> Step<Js> {
+        match name {
+            n if TYPED_INTRINSICS.contains(&n) => {
+                // An unknown value of the named type (or the template's
+                // shape), read once, in program order. `__abstract(type,
+                // name, value)` is `value` at runtime (the value a program
+                // run without Prepack has there); `__abstract(type, name)`
+                // is the expression `name` evaluated in the global scope,
+                // which reads the globals: they are written out first.
+                let mut escaped = std::collections::HashSet::new();
+                let expr = if args.len() >= 3 {
+                    self.operand_rexpr(s, &args[2], &mut escaped, out)
+                } else {
+                    self.sync_globals(s, false, out);
+                    let mut rargs = Vec::with_capacity(args.len());
+                    for a in &args {
+                        rargs.push(self.operand_rexpr(s, a, &mut escaped, out));
+                    }
+                    RExpr::Call(Box::new(RExpr::Global(n.to_string())), rargs)
+                };
+                let mut mask = match args.first() {
+                    Some(Abs::Str(t)) => crate::facts::declared_type_mask(t).unwrap_or(crate::facts::T_ALL),
+                    Some(Abs::Ref(a)) => match &s.heap[a] {
+                        HeapObj::Closure { .. } => crate::facts::T_FUNC,
+                        _ => crate::facts::T_OBJ,
+                    },
+                    _ => crate::facts::T_ALL,
+                };
+                if n.ends_with("OrNull") || n.ends_with("OrNullOrUndefined") {
+                    mask |= crate::facts::T_NULL;
+                }
+                if n.ends_with("OrUndefined") || n.ends_with("OrNullOrUndefined") {
+                    mask |= crate::facts::T_UNDEF;
+                }
+                let dst = Js::opaque_call_var(pc);
+                self.declared_types.borrow_mut().insert(dst, (expr.clone(), mask));
+                self.emit_temp(s, dst, expr, pc, out);
+                s.top_mut().pc += 1;
+                self.finish_call(s, Abs::Dyn(RExpr::Var(dst)), Abs::Undef, ret, pc, out);
+                Step::Continue
+            }
+            "__makeFinal" => {
+                // At runtime the object is frozen.
+                let n = args.len();
+                s.top_mut().ostack.push(Abs::Dyn(RExpr::Get(Box::new(RExpr::Global("Object".into())), "freeze".into())));
+                s.top_mut().ostack.extend(args);
+                self.do_call(s, n, pc, out, Abs::Dyn(RExpr::Global("Object".into())), ret, Abs::Undef)
+            }
+            "__evaluatePureFunction" | "__eagerlyRequireModuleDependencies" | "__residual" => {
+                // `f()` / `f(...args)`: what the runtime does.
+                let mut args = args;
+                let f = if name == "__residual" {
+                    if args.len() < 2 {
+                        panic!("__residual(type, f, ...args) needs a function");
+                    }
+                    args.remove(0);
+                    args.remove(0)
+                } else {
+                    if args.is_empty() {
+                        panic!("__evaluatePureFunction(f) needs a function");
+                    }
+                    args.truncate(1);
+                    args.remove(0)
+                };
+                let n = args.len();
+                s.top_mut().ostack.push(f);
+                s.top_mut().ostack.extend(args);
+                self.do_call(s, n, pc, out, Abs::Undef, ret, Abs::Undef)
+            }
+            "__assume" => {
+                // The condition holds from here on.
+                if let Some(Abs::Dyn(c)) = args.first() {
+                    crate::facts::learn(&mut s.facts, c, true, self.typed_intrinsics());
+                }
+                s.top_mut().pc += 1;
+                self.finish_call(s, Abs::Undef, Abs::Undef, ret, pc, out);
+                Step::Continue
+            }
+            _ => {
+                // An annotation for Prepack: nothing happens at runtime.
+                // (`__optimize(f)` and `__makeSimple(o)` and the like return
+                // their argument.)
+                let v = match name {
+                    "__optimize" | "__makeSimple" | "__makePartial" => args.into_iter().next().unwrap_or(Abs::Undef),
+                    _ => Abs::Undef,
+                };
+                s.top_mut().pc += 1;
+                self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                Step::Continue
+            }
+        }
     }
 }
 
@@ -8822,6 +9233,11 @@ impl Js {
         let base = s.top().ostack.len() - nargs;
         let args: Vec<Abs> = s.top_mut().ostack.split_off(base);
         let callee = s.top_mut().ostack.pop().unwrap();
+
+        // A Prepack intrinsic the environment defines.
+        if let Some(name) = self.env_intrinsic(&callee) {
+            return self.call_intrinsic(s, name, args, pc, out, ret);
+        }
 
         // A pending method-access callee that the freeze pass snapshotted (its
         // receiver was preserved as a `BoundMethod`): emit `func.call(recv, args)`.
@@ -10591,6 +11007,11 @@ impl Js {
         if a.frames.len() != b.frames.len() || a.frames.iter().zip(b.frames.iter()).any(|(fa, fb)| fa.func != fb.func || fa.pc != fb.pc) {
             return false;
         }
+        // (Two paths that differ only in what they know merge by keeping
+        // the facts both hold: see `generalize`.)
+        if same_but_facts(a, b) {
+            return true;
+        }
         // (A path that starts at the join has not yet merged the slots of the
         // `if` it leaves, which happens at its block's entry: merge them
         // first, as the path that jumped here did.)
@@ -10668,6 +11089,7 @@ impl Js {
     /// track with the same value but only this path has yet to write is
     /// written out.
     fn join_generalize(&self, seen: &State, from: &State, out: &mut Vec<Op>) -> State {
+        let n0 = out.len();
         let mut g = from.clone();
         let pc = g.top().pc;
         self.consume_pending_joins(&mut g, pc, out);
@@ -10702,6 +11124,7 @@ impl Js {
                 }
             }
         }
+        self.merge_facts(seen, &mut g, &out[n0..]);
         g.gc();
         g
     }
@@ -13212,6 +13635,7 @@ impl Js {
             globals: s.globals.clone(),
             escaped: s.escaped.clone(),
             branched_since_head: s.branched_since_head,
+            facts: s.facts.clone(),
         }
     }
 
@@ -14054,6 +14478,34 @@ fn canonicalize_state(s: &State) -> State {
         globals: s.globals.iter().map(|(k, (v, d))| (k.clone(), (remap(v), *d))).collect(),
         escaped: im::OrdSet::new(),
         branched_since_head: false,
+        facts: s.facts.clone(),
+    }
+}
+
+/// Two states equal but for their facts.
+fn same_but_facts(a: &State, b: &State) -> bool {
+    if a.facts == b.facts {
+        return false;
+    }
+    let mut a2 = a.clone();
+    a2.facts = b.facts.clone();
+    a2 == *b || canonicalize_state(&a2) == canonicalize_state(b)
+}
+
+/// The variables `op` assigns, including inside a residual `try`'s parts.
+fn op_defs_deep(op: &Op, out: &mut Vec<usize>) {
+    match op {
+        Op::Assign { var, .. } | Op::Eval { dst: var, .. } | Op::NewObject { dst: var, .. } | Op::NewArray { dst: var, .. } => out.push(*var),
+        Op::Try { body, catch_body, finally_body, .. } => {
+            for p in [Some(body), Some(catch_body), finally_body.as_ref()].into_iter().flatten() {
+                for b in &p.blocks {
+                    for o in &b.ops {
+                        op_defs_deep(o, out);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 

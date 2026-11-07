@@ -15,16 +15,15 @@
 //   <the script>
 //   function __pe_entry() {}
 //
-// with `global.__abstract ? X : fallback` reduced to `X` written as
-// `__pe_abstract(type, "src")`: a runtime global whose value is the source
-// evaluated in the global scope (once per source), so every abstract value is
-// unknown to the specializer. The residual script runs; then, as in Prepack's
-// protocol, the test calls the
-// residual's `inspect()` (twice), which must equal the plain script's calls.
-// `inspect` is not run at specialization time: it is a function the residual
-// defines.
-// `global.__optimize` is unset (as when the plain script runs): partial-new
-// specializes everything.
+// with `global.__abstract ? X : fallback` reduced to `X`. The specializer is
+// told (`--prepack-intrinsics`) that the environment defines Prepack's
+// intrinsics with their runtime meaning: `__abstract(type, "src")` is the
+// source evaluated in the global scope (once per source), an unknown value
+// of that type to the specializer; `__optimize(f)` and the other annotations
+// do nothing. The residual script runs with them defined; then, as in
+// Prepack's protocol, the test calls the residual's `inspect()` (twice),
+// which must equal the plain script's calls. `inspect` is not run at
+// specialization time: it is a function the residual defines.
 //
 // Status per test (as in prepack's hard-scoreboard): PASS (correct, markers
 // and size ratio hold), CRASH (the specializer failed or panicked, or the
@@ -83,9 +82,8 @@ function markers(src) {
   return m;
 }
 
-// `global.__abstract ? __abstract(...) : fallback` -> `__pe_abstract(...)`
-// (a runtime global the harness defines: `global.__abstract` stays unset);
-// the same for `__abstractOrNull`, `__abstractOrUndefined` and
+// `global.__abstract ? __abstract(...) : fallback` -> `__abstract(...)`, the
+// same for `__abstractOrNull`, `__abstractOrUndefined` and
 // `__abstractOrNullOrUndefined`.
 function reduceAbstracts(src) {
   let out = '';
@@ -110,21 +108,14 @@ function reduceAbstracts(src) {
       else if (c === ')') depth--;
       j++;
     }
-    const args = src.slice(m.index + m[0].length, j);
-    // (A source naming the function's own `this` cannot be evaluated in the
-    // global scope: that one keeps its fallback.)
-    if (/,\s*(["'])this\1\s*\)$/.test(args)) {
-      out += src.slice(m.index, j);
-      i = j;
-      re.lastIndex = j;
-      continue;
-    }
-    const call = '__pe_abstract(' + args;
+    const args = src.slice(m.index + m[0].length, j - 1);
     // Skip `: fallback` up to the end of the conditional expression.
     let k = j;
     while (/\s/.test(src[k])) k++;
+    let fallback = null;
     if (src[k] === ':') {
       k++;
+      const fstart = k;
       let d = 0;
       str = null;
       while (k < src.length) {
@@ -140,22 +131,55 @@ function reduceAbstracts(src) {
         } else if ((c === ';' || c === ',' || c === '\n') && d === 0) break;
         k++;
       }
+      fallback = src.slice(fstart, k).trim();
     }
-    out += call;
+    // `__abstract(type, src, fallback)`: an unknown value of `type` to the
+    // specializer, the fallback (what the plain script has there) at runtime,
+    // evaluated where the plain script evaluates it (it may name locals).
+    const parts = splitArgs(args);
+    while (fallback !== null && parts.length < 2) parts.push('undefined');
+    if (fallback !== null) parts.splice(2, parts.length - 2, fallback);
+    out += m[1] + '(' + parts.join(', ') + ')';
     i = k;
     re.lastIndex = k;
   }
   return out + src.slice(i);
 }
 
-// `__pe_abstract(type, src)` in `ctx`: an abstract value is its source
+// The top-level comma-separated arguments of a call's argument text.
+function splitArgs(text) {
+  const parts = [];
+  let d = 0;
+  let str = null;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (str) {
+      if (c === '\\') i++;
+      else if (c === str) str = null;
+    } else if (c === '"' || c === "'" || c === '`') str = c;
+    else if ('([{'.includes(c)) d++;
+    else if (')]}'.includes(c)) d--;
+    else if (c === ',' && d === 0) {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (text.slice(start).trim() !== '') parts.push(text.slice(start).trim());
+  return parts;
+}
+
+// `__abstract(type, src, fallback)` in `ctx` is the fallback; `__abstract(type,
+// src)` is the source evaluated in the global scope.
+// `__abstract(type, src)` in `ctx`: an abstract value is its source
 // evaluated (in the global scope, when first asked for), one value per
 // source. With a template in place of the type (`__abstract({}, "obj")`, an
 // abstract object shaped like it) whose source names nothing yet (the binding
 // being defined), the value is the template itself, as the test's fallback is.
 function abstractValues(ctx, onNew) {
   const values = new Map();
-  return (type, src) => {
+  return (type, src, ...fallback) => {
+    if (fallback.length > 0) return fallback[0];
     if (typeof type !== 'string' && evalSource(src, ctx) === undefined) return type;
     if (!values.has(src)) {
       if (onNew) onNew(src);
@@ -237,14 +261,15 @@ const INTRINSICS = {
   __abstractOrNullOrUndefined: (ctx) => abstractValues(ctx),
   __evaluatePureFunction: () => (f) => f(),
   __residual: () => (type, f, ...args) => f(...args),
-  __optimize: () => () => {},
+  __optimize: () => (f) => f,
   __optimizeReactComponentTree: () => () => {},
-  __makeSimple: () => () => {},
-  __makePartial: () => () => {},
-  __makeFinal: () => () => {},
+  __makeSimple: () => (o) => o,
+  __makePartial: () => (o) => o,
+  __makeFinal: () => (o) => Object.freeze(o),
   __assumeDataProperty: () => () => {},
-  __isIntegral: () => () => {},
   __assume: () => () => {},
+  __debugValue: () => () => {},
+  __eagerlyRequireModuleDependencies: () => (f) => f(),
 };
 function defineIntrinsics(ctx, names) {
   for (const n of names) ctx[n] = INTRINSICS[n](ctx);
@@ -254,9 +279,9 @@ function defineIntrinsics(ctx, names) {
 // intrinsic it calls without checking for it (a ReferenceError naming one)
 // is then defined, in `names`, and the run repeated: the residual gets the
 // same ones.
-async function runPlain(src, runtime, withAbstract, names) {
+async function runPlain(src, runtime, names) {
   for (;;) {
-    const r = await runPlainOnce(src, runtime, withAbstract, names);
+    const r = await runPlainOnce(src, runtime, names);
     const m = r.first.threw && r.first.value.match(/^ReferenceError: (__\w+) is not defined$/);
     if (m && INTRINSICS[m[1]] && !names.has(m[1])) {
       names.add(m[1]);
@@ -266,9 +291,8 @@ async function runPlain(src, runtime, withAbstract, names) {
   }
 }
 
-async function runPlainOnce(src, runtime, withAbstract, names) {
+async function runPlainOnce(src, runtime, names) {
   const { ctx, st } = makeContext();
-  if (withAbstract) ctx.__pe_abstract = abstractValues(ctx);
   defineIntrinsics(ctx, names);
   try {
     // (The `// add at runtime:` code is a script of its own: glued to the
@@ -301,7 +325,6 @@ function normError(o) {
 
 async function runResidual(residual, runtime, names) {
   const { ctx, st } = makeContext();
-  ctx.__pe_abstract = abstractValues(ctx);
   defineIntrinsics(ctx, names);
   try {
     vm.runInContext(runtime.join('\n'), ctx, { timeout: 5000 });
@@ -358,12 +381,12 @@ for (const file of files) {
   // added code may declare as well (`let x` in both).
   const src = mk.runtime.length > 0 ? `(function () {${text}\n}).call(this);\n` : text;
   const intrinsics = new Set();
-  const expected = await runPlain(src, mk.runtime, false, intrinsics);
+  const expected = await runPlain(src, mk.runtime, intrinsics);
   const reduced = reduceAbstracts(src);
   // The script the specializer gets (abstract values read from their
   // sources) must behave as the original (fallbacks): outcomes are compared
   // as strings, a thrown error included, as in Prepack's runner.
-  const asReduced = await runPlain(reduced, mk.runtime, true, intrinsics);
+  const asReduced = await runPlain(reduced, mk.runtime, new Set(Object.keys(INTRINSICS)));
   if (asReduced.first.value !== expected.first.value) {
     results.push({ test: rel, status: 'SKIP', detail: `reduced script differs: ${JSON.stringify(asReduced.first.value.slice(0, 60))} vs ${JSON.stringify(expected.first.value.slice(0, 60))}` });
     continue;
@@ -375,7 +398,7 @@ for (const file of files) {
   fs.writeFileSync(wfile, wrapped);
   // (Wall time of the specializer process, startup included.)
   const t0 = process.hrtime.bigint();
-  const r = spawnSync(bin, ['--js', '--entry', '__pe_entry', wfile], { encoding: 'utf8', timeout: 60000 });
+  const r = spawnSync(bin, ['--js', '--prepack-intrinsics', '--entry', '__pe_entry', wfile], { encoding: 'utf8', timeout: 60000 });
   const ms = Number(process.hrtime.bigint() - t0) / 1e6;
   if (r.status !== 0) {
     const err = ((r.stderr || '') + (r.error ? String(r.error) : '')).trim().split('\n').filter((l) => l && !l.startsWith('note:'));
@@ -385,7 +408,7 @@ for (const file of files) {
     continue;
   }
   const residual = r.stdout.replace(/^--- residual as JavaScript.*\n/, '');
-  const got = await runResidual(residual, mk.runtime, intrinsics);
+  const got = await runResidual(residual, mk.runtime, new Set(Object.keys(INTRINSICS)));
   let status = 'PASS';
   let detail = '';
   if (got.loaderr) {

@@ -33,7 +33,7 @@ const lines = out.split("\n");
 const start = lines.findIndex((l) => l.includes("residual as JavaScript"));
 if (start < 0) { console.error("RustPE produced no residual:\n" + out); process.exit(1); }
 const resid = lines.slice(start + 1).filter((l) => !l.startsWith("---")).join("\n").trim();
-const compileBody = resid.replace(/^function main\(/, "function compile(");
+const compileBody = resid.replace(/^function main\(/m, "function compile(");
 const blocks = (out.match(/(\d+) block/) || [])[1];
 
 const RUNTIME_AND_CLI = `
