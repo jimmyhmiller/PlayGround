@@ -69,13 +69,39 @@ enum Target {
     Unknown,
 }
 
+/// The built-ins whose standard behavior the scan itself relies on while
+/// the program does not write them: `Object.create` makes a fresh object
+/// (a write to it changes no built-in), `Symbol()` makes a symbol (a key no
+/// global name is).
+const TRUSTED: &[&str] = &["Object", "Symbol"];
+
+/// Scan a residual program (its main body and residual functions' bodies):
+/// what it writes, with the trusted built-ins relied on only as long as the
+/// result does not write them.
+pub fn scan_all(progs: &[&Program<Op, Cond>]) -> Writes {
+    let mut trust: BTreeSet<&'static str> = TRUSTED.iter().copied().collect();
+    loop {
+        let mut w = Writes::default();
+        for p in progs {
+            w.merge(&scan(p, &trust));
+        }
+        let broken: Vec<&'static str> = trust.iter().copied().filter(|t| w.wild || w.names.contains(*t)).collect();
+        if broken.is_empty() {
+            return w;
+        }
+        for b in broken {
+            trust.remove(b);
+        }
+    }
+}
+
 /// Scan one residual function body.
-pub fn scan(prog: &Program<Op, Cond>) -> Writes {
+fn scan(prog: &Program<Op, Cond>, trust: &BTreeSet<&'static str>) -> Writes {
     let mut defs: HashMap<usize, Vec<Def>> = HashMap::new();
     collect_defs(prog, &mut defs);
     let num = crate::inline::number_vars(prog, &std::collections::HashSet::new());
     let mut w = Writes::default();
-    scan_program(prog, &Ctx { defs, num }, &mut w);
+    scan_program(prog, &Ctx { defs, num, trust: trust.clone() }, &mut w);
     w
 }
 
@@ -84,6 +110,21 @@ struct Ctx {
     /// Variables certainly holding Numbers (an index write with one cannot
     /// name a built-in).
     num: std::collections::HashSet<usize>,
+    /// The trusted built-ins (see `TRUSTED`) the program does not write.
+    trust: BTreeSet<&'static str>,
+}
+
+/// Is `e` certainly a symbol (a fresh one from the trusted `Symbol`), so no
+/// global's name as a property key?
+fn is_symbol(e: &RExpr, cx: &Ctx) -> bool {
+    match e {
+        RExpr::Call(c, _) => cx.trust.contains("Symbol") && matches!(&**c, RExpr::Global(g) if g == "Symbol"),
+        RExpr::Var(v) => match cx.defs.get(v) {
+            Some(ds) if !ds.is_empty() => ds.iter().all(|d| matches!(d, Def::Expr(x) if !matches!(x, RExpr::Var(_)) && is_symbol(x, cx))),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -115,12 +156,19 @@ fn collect_defs(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, Vec<Def>>) {
     }
 }
 
-fn classify(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, depth: usize) -> Target {
+fn classify(e: &RExpr, cx: &Ctx, depth: usize) -> Target {
+    let defs = &cx.defs;
     if depth > 32 {
         return Target::Unknown;
     }
     match e {
         RExpr::ArrayLit(_) | RExpr::ObjectLit(_) => Target::Fresh,
+        RExpr::Call(c, _)
+            if cx.trust.contains("Object")
+                && matches!(&**c, RExpr::Get(o, m) if m == "create" && matches!(&**o, RExpr::Global(g) if g == "Object")) =>
+        {
+            Target::Fresh
+        }
         RExpr::Global(g) => {
             let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
             if GLOBAL_OBJECT_NAMES.contains(&head.as_str()) {
@@ -131,7 +179,7 @@ fn classify(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, depth: usize) -> Target 
                 Target::Unknown
             }
         }
-        RExpr::Get(o, _) | RExpr::Index(o, _) => match classify(o, defs, depth + 1) {
+        RExpr::Get(o, _) | RExpr::Index(o, _) => match classify(o, cx, depth + 1) {
             Target::Builtin { root: _, global_object: true } => {
                 // A property of the global object: a built-in if its key names one.
                 match e {
@@ -146,7 +194,7 @@ fn classify(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, depth: usize) -> Target 
         RExpr::Var(v) => match defs.get(v).map(|d| d.as_slice()) {
             Some([Def::Fresh]) => Target::Fresh,
             Some(ds) if !ds.is_empty() && ds.iter().all(|d| matches!(d, Def::Fresh)) => Target::Fresh,
-            Some([Def::Expr(x)]) => classify(x, defs, depth + 1),
+            Some([Def::Expr(x)]) => classify(x, cx, depth + 1),
             _ => Target::Unknown,
         },
         _ => Target::Unknown,
@@ -155,8 +203,8 @@ fn classify(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, depth: usize) -> Target 
 
 /// Record a write of `key` (a static key, or `None` for a computed one) to
 /// `target`.
-fn write(target: &RExpr, key: Option<&str>, defs: &HashMap<usize, Vec<Def>>, w: &mut Writes) {
-    match classify(target, defs, 0) {
+fn write(target: &RExpr, key: Option<&str>, cx: &Ctx, w: &mut Writes) {
+    match classify(target, cx, 0) {
         Target::Fresh => {}
         Target::Builtin { root: _, global_object: true } => match key {
             Some(k) => {
@@ -193,7 +241,6 @@ fn static_key(e: &RExpr) -> Option<String> {
 }
 
 fn scan_program(prog: &Program<Op, Cond>, cx: &Ctx, w: &mut Writes) {
-    let defs = &cx.defs;
     for b in &prog.blocks {
         for op in &b.ops {
             match op {
@@ -201,43 +248,43 @@ fn scan_program(prog: &Program<Op, Cond>, cx: &Ctx, w: &mut Writes) {
                     if BUILTIN_GLOBALS.contains(&name.as_str()) {
                         w.names.insert(name.clone());
                     }
-                    scan_expr(expr, defs, w);
+                    scan_expr(expr, cx, w);
                 }
                 Op::SetProp { obj, key, val } => {
-                    write(obj, Some(key), defs, w);
-                    scan_expr(obj, defs, w);
-                    scan_expr(val, defs, w);
+                    write(obj, Some(key), cx, w);
+                    scan_expr(obj, cx, w);
+                    scan_expr(val, cx, w);
                 }
                 Op::DeleteProp { obj, key } => {
-                    write(obj, Some(key), defs, w);
-                    scan_expr(obj, defs, w);
+                    write(obj, Some(key), cx, w);
+                    scan_expr(obj, cx, w);
                 }
                 Op::SetIndex { arr, index, val } => {
-                    if !crate::inline::is_number(index, &cx.num) {
-                        write(arr, static_key(index).as_deref(), defs, w);
+                    if !crate::inline::is_number(index, &cx.num) && !is_symbol(index, cx) {
+                        write(arr, static_key(index).as_deref(), cx, w);
                     }
-                    scan_expr(arr, defs, w);
-                    scan_expr(index, defs, w);
-                    scan_expr(val, defs, w);
+                    scan_expr(arr, cx, w);
+                    scan_expr(index, cx, w);
+                    scan_expr(val, cx, w);
                 }
                 Op::DeleteIndex { arr, index } => {
-                    if !crate::inline::is_number(index, &cx.num) {
-                        write(arr, static_key(index).as_deref(), defs, w);
+                    if !crate::inline::is_number(index, &cx.num) && !is_symbol(index, cx) {
+                        write(arr, static_key(index).as_deref(), cx, w);
                     }
-                    scan_expr(arr, defs, w);
-                    scan_expr(index, defs, w);
+                    scan_expr(arr, cx, w);
+                    scan_expr(index, cx, w);
                 }
                 Op::PushOp { arr, val } => {
                     // `arr.push(v)` writes indices and `length`, never a
                     // built-in's name.
-                    scan_expr(arr, defs, w);
-                    scan_expr(val, defs, w);
+                    scan_expr(arr, cx, w);
+                    scan_expr(val, cx, w);
                 }
                 Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::Return(expr) | Op::Throw(expr) | Op::Effect(expr) => {
-                    scan_expr(expr, defs, w)
+                    scan_expr(expr, cx, w)
                 }
-                Op::NewArray { elems, .. } => elems.iter().for_each(|e| scan_expr(e, defs, w)),
-                Op::NewObject { fields, .. } => fields.iter().for_each(|(_, e)| scan_expr(e, defs, w)),
+                Op::NewArray { elems, .. } => elems.iter().for_each(|e| scan_expr(e, cx, w)),
+                Op::NewObject { fields, .. } => fields.iter().for_each(|(_, e)| scan_expr(e, cx, w)),
                 Op::Try { body, catch_body, finally_body, .. } => {
                     scan_program(body, cx, w);
                     scan_program(catch_body, cx, w);
@@ -248,14 +295,14 @@ fn scan_program(prog: &Program<Op, Cond>, cx: &Ctx, w: &mut Writes) {
             }
         }
         if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &b.term {
-            scan_expr(e, defs, w);
+            scan_expr(e, cx, w);
         }
     }
 }
 
 /// Writes made by calls of the reflective built-ins (`Object.defineProperty`,
 /// `Object.assign`, `Reflect.set`, ...), anywhere in an expression.
-fn scan_expr(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, w: &mut Writes) {
+fn scan_expr(e: &RExpr, cx: &Ctx, w: &mut Writes) {
     if let RExpr::Call(callee, args) = e {
         let name = match &**callee {
             RExpr::Get(o, m) => match &**o {
@@ -266,20 +313,20 @@ fn scan_expr(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, w: &mut Writes) {
         };
         match name.as_deref() {
             Some("Object.defineProperty") | Some("Reflect.defineProperty") | Some("Reflect.set") | Some("Reflect.deleteProperty") => {
-                if let Some(t) = args.first() {
-                    write(t, args.get(1).and_then(static_key).as_deref(), defs, w);
+                if let (Some(t), false) = (args.first(), args.get(1).is_some_and(|k| is_symbol(k, cx))) {
+                    write(t, args.get(1).and_then(static_key).as_deref(), cx, w);
                 }
             }
             Some("Object.defineProperties") | Some("Object.assign") => {
                 if let Some(t) = args.first() {
-                    write(t, None, defs, w);
+                    write(t, None, cx, w);
                 }
             }
             // A prototype change binds no property: it changes a built-in
             // only when its target is one (not the global object, whose
             // built-ins are own properties).
             Some("Object.setPrototypeOf") | Some("Reflect.setPrototypeOf") => {
-                if let Some(Target::Builtin { root, global_object: false }) = args.first().map(|t| classify(t, defs, 0)) {
+                if let Some(Target::Builtin { root, global_object: false }) = args.first().map(|t| classify(t, cx, 0)) {
                     w.names.insert(root);
                 }
             }
@@ -288,29 +335,29 @@ fn scan_expr(e: &RExpr, defs: &HashMap<usize, Vec<Def>>, w: &mut Writes) {
     }
     match e {
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
-            scan_expr(a, defs, w);
-            scan_expr(b, defs, w);
+            scan_expr(a, cx, w);
+            scan_expr(b, cx, w);
         }
-        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => scan_expr(o, defs, w),
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) => scan_expr(o, cx, w),
         // `delete o.k` / `delete o[k]` for its value: a write of the key.
         RExpr::Delete(t) => {
             match &**t {
-                RExpr::Get(o, k) => write(o, Some(k), defs, w),
-                RExpr::Index(o, i) if !matches!(&**i, RExpr::Num(_)) => write(o, static_key(i).as_deref(), defs, w),
+                RExpr::Get(o, k) => write(o, Some(k), cx, w),
+                RExpr::Index(o, i) if !matches!(&**i, RExpr::Num(_)) && !is_symbol(i, cx) => write(o, static_key(i).as_deref(), cx, w),
                 _ => {}
             }
-            scan_expr(t, defs, w);
+            scan_expr(t, cx, w);
         }
-        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().for_each(|x| scan_expr(x, defs, w)),
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().for_each(|x| scan_expr(x, cx, w)),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {
-            scan_expr(c, defs, w);
-            xs.iter().for_each(|x| scan_expr(x, defs, w));
+            scan_expr(c, cx, w);
+            xs.iter().for_each(|x| scan_expr(x, cx, w));
         }
         RExpr::BoundMethod { func, recv } => {
-            scan_expr(func, defs, w);
-            scan_expr(recv, defs, w);
+            scan_expr(func, cx, w);
+            scan_expr(recv, cx, w);
         }
-        RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| scan_expr(x, defs, w)),
+        RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| scan_expr(x, cx, w)),
         RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } => {}
     }
 }

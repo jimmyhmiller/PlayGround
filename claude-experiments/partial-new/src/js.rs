@@ -2554,6 +2554,8 @@ pub struct Js {
     /// Residual temps known to hold objects (results of `new`,
     /// `Object.create`): a coercion of one can run user code (`valueOf`).
     object_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Temps that only ever hold a fresh symbol (`Symbol()` results).
+    symbol_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Per function: the capture-free closure object (by address) the residual
     /// shares one function object for; any other is made fresh.
     shared_fn_objects: std::cell::RefCell<HashMap<usize, usize>>,
@@ -3111,6 +3113,7 @@ impl Js {
             script_decls: program.iter().flat_map(|f| f.script_globals.iter().cloned()).collect(),
             entry_name: program.iter().find_map(|f| f.script_entry.clone()).unwrap_or_else(|| "main".to_string()),
             object_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
+            symbol_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             shared_fn_objects: std::cell::RefCell::new(HashMap::new()),
             is_recursive,
             has_try,
@@ -3740,10 +3743,12 @@ impl Js {
             // Built-ins assumed standard that the residual may write: treat
             // them as unknown and specialize again (see `crate::pristine`).
             {
-                let mut w = crate::pristine::scan(&prog);
-                for rf in self.residual_fns.borrow().iter() {
-                    w.merge(&crate::pristine::scan(&rf.body));
-                }
+                let w = {
+                    let fns = self.residual_fns.borrow();
+                    let mut progs: Vec<&Program<Op, Cond>> = vec![&prog];
+                    progs.extend(fns.iter().map(|rf| &rf.body));
+                    crate::pristine::scan_all(&progs)
+                };
                 let mut assumed = self.assumed_pristine.borrow().clone();
                 // (The residual cleanup deletes unread `Date.now()` and `Math`
                 // calls, relying on these: see `pure_builtin_call`.)
@@ -6611,6 +6616,9 @@ impl Client for Js {
                         if let Some(t) = rexpr_typeof(e) {
                             return self.push(s, Abs::Str(t.to_string()));
                         }
+                        if matches!(e, RExpr::Var(v) if self.symbol_temps.borrow().contains(v)) {
+                            return self.push(s, Abs::Str("symbol".into()));
+                        }
                     }
                     // A well-known symbol.
                     if let [v] = operands.as_slice() {
@@ -9062,13 +9070,17 @@ impl Js {
                 // simple.js byte array). The call is still emitted as a residual
                 // effect; only the throw-into-the-catch concern is waived.
                 let nonthrow = matches!(&callee, Abs::Dyn(e) if self.call_nonthrowing(s, e, &args));
+                let symbol_call = matches!(&callee, Abs::Dyn(e) if self.is_symbol_call(e, &args)) && this == Abs::Undef;
                 if std::env::var_os("CALL_DEBUG").is_some() && !s.handlers.is_empty() && !nonthrow {
                     eprintln!("[CALL] pc={pc} nonthrow={nonthrow} callee={:?} nargs={}", callee, args.len());
                 }
                 if !nonthrow {
                     self.forbid_residual_in_try(s, "an unmodeled call");
                 }
-                self.freeze_before_opaque_call(s, pc, out);
+                // (A fresh symbol runs no code: nothing it could change.)
+                if !symbol_call {
+                    self.freeze_before_opaque_call(s, pc, out);
+                }
                 // An intrinsic method (`Map.prototype.get`, ...) called on a
                 // receiver is that receiver's method call: `recv.get(k)`.
                 let intrinsic_name = match &callee {
@@ -9095,8 +9107,10 @@ impl Js {
                 for a in args {
                     arg_rs.push(self.operand_rexpr(s, &a, &mut escaped, out));
                 }
-                let fids = self.runtime_reachable_fns(false);
-                self.forget_fns(s, &fids, out);
+                if !symbol_call {
+                    let fids = self.runtime_reachable_fns(false);
+                    self.forget_fns(s, &fids, out);
+                }
                 // (A provably total built-in neither reads nor writes globals.)
                 if !nonthrow {
                     self.sync_globals(s, true, out);
@@ -9119,7 +9133,14 @@ impl Js {
                     ),
                     _ => RExpr::Call(Box::new(callee_r), arg_rs),
                 };
-                let dst = Js::opaque_call_var(pc);
+                // (A fresh symbol goes to a variable only symbols are held in.)
+                let dst = if symbol_call {
+                    let v = self.aux_var(46, pc, 0);
+                    self.symbol_temps.borrow_mut().insert(v);
+                    v
+                } else {
+                    Js::opaque_call_var(pc)
+                };
                 self.emit_temp(s, dst, expr, pc, out);
                 s.top_mut().pc += 1;
                 self.finish_call(s, Abs::Dyn(RExpr::Var(dst)), this, ret, pc, out);
@@ -12292,7 +12313,19 @@ impl Js {
     /// FOLD instead of residualizing for a benign effect (the `Date.now` anti-debug
     /// timing read in simple.js), so the work it wraps stays static. Soundness rests
     /// only on the builtins in `is_total_builtin` genuinely never throwing.
+    /// `Symbol(d)` of the standard `Symbol` with no description or a static
+    /// primitive one: a fresh symbol, never throwing, touching no global.
+    fn is_symbol_call(&self, callee: &RExpr, args: &[Abs]) -> bool {
+        matches!(callee, RExpr::Global(g) if g == "Symbol")
+            && self.pristine("Symbol")
+            && args.len() <= 1
+            && args.iter().all(|a| matches!(a, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null))
+    }
+
     fn call_nonthrowing(&self, s: &State, callee: &RExpr, args: &[Abs]) -> bool {
+        if self.is_symbol_call(callee, args) {
+            return true;
+        }
         let RExpr::Get(base, m) = callee else { return false };
         match &**base {
             // Direct `Global.method(...)`.
