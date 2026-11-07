@@ -3301,6 +3301,15 @@ impl Js {
         }
     }
 
+    /// `throws`, inside a `try` (of this frame or a caller): there a
+    /// conversion of a value of unknown type also counts, so it runs inside
+    /// the try and its catch sees what it throws (a Symbol operand, an
+    /// object whose `valueOf` throws). (Outside a try such a throw propagates
+    /// from the residual expression as it would from the original.)
+    fn throws_in(&self, s: &State, e: &RExpr) -> bool {
+        self.throws(e) || (!s.handlers.is_empty() && converts_unknown(e))
+    }
+
     /// `may_throw`, knowing the built-ins assumed unmodified: reading a
     /// standard constructor's `prototype` (a data property of a function)
     /// cannot throw then.
@@ -4355,6 +4364,31 @@ pub fn throws_by_types(e: &RExpr) -> bool {
     }
 }
 
+/// Does evaluating `e` convert (ToPrimitive / ToNumeric / ToString) a value
+/// whose type is not known, which can throw (a Symbol, a BigInt mixed with a
+/// Number) or run user code (an object's `valueOf`)?
+pub fn converts_unknown(e: &RExpr) -> bool {
+    let unknown = |x: &RExpr| !matches!(rexpr_typeof(x), Some("number" | "string" | "boolean" | "undefined"));
+    let here = match e {
+        RExpr::Bin(op, a, b) => !matches!(op, Bop::Eq | Bop::Ne) && (unknown(a) || unknown(b)),
+        RExpr::Opaque(op, args) => {
+            !matches!(op.as_str(), "!" | "typeof" | "void" | "?:" | "&&" | "||" | "??" | "," | "in" | "instanceof" | "==" | "!=")
+                && args.iter().any(|a| unknown(a))
+                || (matches!(op.as_str(), "==" | "!=") && args.iter().any(|a| unknown(a)) && !args.iter().any(|a| matches!(a, RExpr::Null | RExpr::Undef)))
+        }
+        _ => false,
+    };
+    if here {
+        return true;
+    }
+    match e {
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => converts_unknown(a) || converts_unknown(b),
+        RExpr::Opaque(_, xs) | RExpr::ArrayLit(xs) => xs.iter().any(converts_unknown),
+        RExpr::Get(o, _) => converts_unknown(o),
+        _ => false,
+    }
+}
+
 /// One operand a BigInt, the other a value of another known type.
 fn mixes_bigint(a: &RExpr, b: &RExpr) -> bool {
     types_mix_bigint(rexpr_typeof(a), rexpr_typeof(b))
@@ -5231,7 +5265,7 @@ impl Client for Js {
                 //     conditionally/late-read store delays it past intervening
                 //     effects — both observable divergences. Emitting the whole RHS
                 //     (not the inner access) keeps short-circuiting intact.
-                let throws = matches!(&v, Abs::Dyn(e) if self.throws(e));
+                let throws = matches!(&v, Abs::Dyn(e) if self.throws_in(s, e));
                 let eager = self.eager_stores.get() && s.frames.len() == 1;
                 //  3. a LARGE dynamic RHS: binding it once keeps every later use of
                 //     the slot from copying the whole expression (copies multiply,
@@ -5289,7 +5323,7 @@ impl Client for Js {
                 // the residual would silently skip the exception the original
                 // raises. A discarded value that cannot throw is dropped as before.
                 if let Abs::Dyn(rexpr) = &v {
-                    if self.throws(rexpr) {
+                    if self.throws_in(s, rexpr) {
                         self.forbid_residual_in_try(s, "a discarded may-throw expression");
                         let dst = Js::discard_var(pc);
                         out.push(Op::Eval { dst, expr: rexpr.clone() });
@@ -5815,8 +5849,12 @@ impl Client for Js {
             }
             // Only in the entry function (a residual function's globals are
             // the runtime's): the value is tracked, written out later.
-            Instr::SetGlobalOp(name) if !self.in_residual_body.get() => {
+            // (Inside a residual `try` a write is emitted in place, below.)
+            Instr::SetGlobalOp(name) if !self.in_residual_body.get() && !self.eager_stores.get() => {
                 let v = s.top_mut().ostack.pop().unwrap();
+                // (A value that may throw is evaluated here, in program order:
+                // the write itself is emitted later.)
+                let v = self.emit_if_maythrow(s, pc, 0, v, out);
                 // A pending read of the global (`let re = RegExp`) is of its
                 // value before this write: frozen now (the write itself is
                 // tracked and emitted later).
@@ -5833,6 +5871,8 @@ impl Client for Js {
                 let nm = name.clone();
                 self.freeze_readers(s, pc, out, &|e| matches!(e, RExpr::Global(n) if *n == nm));
                 out.push(Op::AssignGlobal { name: name.clone(), expr });
+                // (No longer tracked: it is the runtime's from here.)
+                s.globals.remove(name);
                 self.advance(s)
             }
             Instr::DeleteValue => {
@@ -6552,7 +6592,7 @@ impl Client for Js {
                 // residualized and the exception caught at runtime). Taint the
                 // probe before the handlers are discarded below; a no-op when no
                 // handler is active.
-                if matches!(&v, Abs::Dyn(e) if self.throws(e)) {
+                if matches!(&v, Abs::Dyn(e) if self.throws_in(s, e)) {
                     self.forbid_residual_in_try(s, "a may-throw return value");
                 }
                 // A `return` out of a `try` discards that frame's handlers.
@@ -11257,7 +11297,7 @@ impl Js {
     /// may never be materialized (a dead object), so the exception the read
     /// raises in the original must be committed here, at the write.
     fn emit_if_maythrow(&self, s: &mut State, pc: usize, i: usize, v: Abs, out: &mut Vec<Op>) -> Abs {
-        if matches!(&v, Abs::Dyn(e) if self.throws(e)) {
+        if matches!(&v, Abs::Dyn(e) if self.throws_in(s, e)) {
             self.forbid_residual_in_try(s, "a may-throw heap write/element");
             let dst = Js::elem_var(pc, i);
             self.emit_temp(s, dst, v.to_rexpr(), pc, out);
