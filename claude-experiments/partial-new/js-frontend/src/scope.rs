@@ -102,6 +102,8 @@ struct Collector {
     uses_this: bool,
     /// Nesting depth of blocks inside the body (0 = the body itself).
     block_depth: usize,
+    /// Nesting depth of loops inside the body.
+    loop_depth: usize,
 }
 
 impl Collector {
@@ -277,6 +279,16 @@ impl Visit for Collector {
             self.binds.extend(names.iter().cloned());
             visit_pat_exprs(&d.name, self);
             if let Some(init) = &d.init {
+                // A `var` initialized after a closure capturing it was made
+                // (earlier in the body), or in a loop (where a closure made
+                // in an earlier iteration sees the later ones), must be shared.
+                if matches!(v.kind, ast::VarDeclKind::Var) {
+                    for n in &names {
+                        if self.nested_free.contains(n) || self.loop_depth > 0 {
+                            self.init_captured.insert(n.clone());
+                        }
+                    }
+                }
                 // Which names the initializer's nested functions refer to.
                 let outer = std::mem::take(&mut self.nested_free);
                 init.visit_with(self);
@@ -394,16 +406,38 @@ impl Visit for Collector {
         u.arg.visit_with(self);
     }
 
+    fn visit_while_stmt(&mut self, w: &ast::WhileStmt) {
+        self.loop_depth += 1;
+        w.visit_children_with(self);
+        self.loop_depth -= 1;
+    }
+
+    fn visit_do_while_stmt(&mut self, w: &ast::DoWhileStmt) {
+        self.loop_depth += 1;
+        w.visit_children_with(self);
+        self.loop_depth -= 1;
+    }
+
+    fn visit_for_stmt(&mut self, f: &ast::ForStmt) {
+        self.loop_depth += 1;
+        f.visit_children_with(self);
+        self.loop_depth -= 1;
+    }
+
     fn visit_for_in_stmt(&mut self, f: &ast::ForInStmt) {
-        self.for_head(&f.left);
         f.right.visit_with(self);
+        self.loop_depth += 1;
+        self.for_head(&f.left);
         self.block(|c| f.body.visit_with(c));
+        self.loop_depth -= 1;
     }
 
     fn visit_for_of_stmt(&mut self, f: &ast::ForOfStmt) {
-        self.for_head(&f.left);
         f.right.visit_with(self);
+        self.loop_depth += 1;
+        self.for_head(&f.left);
         self.block(|c| f.body.visit_with(c));
+        self.loop_depth -= 1;
     }
 
     fn visit_block_stmt(&mut self, b: &ast::BlockStmt) {

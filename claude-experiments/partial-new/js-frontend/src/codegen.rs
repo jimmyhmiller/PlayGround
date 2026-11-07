@@ -230,7 +230,7 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
     } else {
         let _ = write!(
             out,
-            "  const f = {asy}function{star} ({ps}) {{\n{body}  }};\n  Object.defineProperty(f, \"name\", {{ value: {} }});\n  return f;\n",
+            "  const __f = {asy}function{star} ({ps}) {{\n{body}  }};\n  Object.defineProperty(__f, \"name\", {{ value: {} }});\n  return __f;\n",
             js_string(name)
         );
     }
@@ -393,7 +393,7 @@ fn closure_factory(rfid: usize, rf: &ResidualFn) -> String {
         format!("function __mk{rfid}({cs}) {{\n  {directive}return {head}{sp}({params}) {{ {body} }};\n}}\n")
     } else {
         format!(
-            "function __mk{rfid}({cs}) {{\n  {directive}const f = {head} ({params}) {{ {body} }};\n  Object.defineProperty(f, \"name\", {{ value: {} }});\n  return f;\n}}\n",
+            "function __mk{rfid}({cs}) {{\n  {directive}const __f = {head} ({params}) {{ {body} }};\n  Object.defineProperty(__f, \"name\", {{ value: {} }});\n  return __f;\n}}\n",
             js_string(name)
         )
     }
@@ -421,9 +421,11 @@ fn is_identifier_name(name: &str) -> bool {
 /// Usable as a function expression's own name: an identifier that is not a
 /// reserved word and not one of the residual's own names (`__rf...`).
 fn binding_name_ok(name: &str) -> bool {
-    // (`main` is only reserved for variables: a function expression's own
-    // name is scoped to itself.)
-    is_identifier_name(name) && (name == "main" || !RESERVED.contains(&name)) && !name.starts_with("__")
+    // (Some names are only kept from variables, which these are not: `main`
+    // is the residual's entry, and `of`/`get`/`set`/`async` are fine
+    // identifiers. A function expression's own name is scoped to itself.)
+    let only_for_variables = ["main", "of", "get", "set", "async"];
+    is_identifier_name(name) && (only_for_variables.contains(&name) || !RESERVED.contains(&name)) && !name.starts_with("__")
 }
 
 /// The globals a residual function body refers to (a local of the same name,

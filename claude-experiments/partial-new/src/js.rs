@@ -1104,6 +1104,12 @@ fn abs_weight(a: &Abs) -> u64 {
 /// expression that turns out not to throw is a harmless extra read.
 pub fn may_throw(e: &RExpr) -> bool {
     match e {
+        // Reading a global: an undeclared name throws, and the global
+        // object can hold a getter; a standard built-in is assumed present.
+        RExpr::Global(g) => {
+            let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+            !crate::pristine::BUILTIN_GLOBALS.contains(&head.as_str()) && !matches!(head.as_str(), "globalThis" | "new")
+        }
         RExpr::Get(..) | RExpr::Index(..) | RExpr::Call(..) | RExpr::New(..) => true,
         RExpr::Bin(_, a, b) => may_throw(a) || may_throw(b),
         RExpr::Opaque(op, args) => {
