@@ -2325,6 +2325,8 @@ pub struct Js {
     all_unpristine: std::cell::Cell<bool>,
     /// Built-in names the specialization assumed standard.
     assumed_pristine: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    /// Counter for the fresh variables of `freeze_readers` outside the top frame.
+    fresh_freezes: std::cell::Cell<usize>,
     /// The top-level functions mentioned by `PushFunc`, ascending.
     pushed_fns: Vec<usize>,
     /// Self-hosted array methods (`__pe_Array_<m>` in the prelude), by name.
@@ -2766,6 +2768,7 @@ impl Js {
             // (`PE_NO_PRISTINE`: assume nothing about built-ins, for debugging.)
             all_unpristine: std::cell::Cell::new(std::env::var_os("PE_NO_PRISTINE").is_some()),
             assumed_pristine: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+            fresh_freezes: std::cell::Cell::new(0),
             pushed_fns,
             array_prelude: program
                 .iter()
@@ -3303,6 +3306,7 @@ impl Js {
         self.fn_memo.borrow_mut().clear();
         self.resume_memo.borrow_mut().clear();
         self.assumed_pristine.borrow_mut().clear();
+        self.fresh_freezes.set(0);
         self.halt_at.borrow_mut().clear();
         self.residual_try_stack.borrow_mut().clear();
         self.probing.set(false);
@@ -3436,10 +3440,28 @@ fn rexpr_is_atom(e: &RExpr) -> bool {
 
 /// Does `e` read array `arr` in a way a write/push to it could change: an
 /// element (`arr[_]`) or its `.length`?
-fn reads_array(e: &RExpr, arr: &RExpr) -> bool {
+/// Could `e` read what an index write to an array changes? Any element or
+/// `length` read: another expression may name the same array (an alias), so
+/// the base is not compared.
+fn reads_array(e: &RExpr, _arr: &RExpr) -> bool {
     match e {
-        RExpr::Index(b, _) => **b == *arr,
-        RExpr::Get(b, k) => **b == *arr && k == "length",
+        RExpr::Index(..) => true,
+        RExpr::Get(_, k) => k == "length" || JsNum::parse(k).as_index().is_some_and(|i| JsNum::int(i as i64).to_js_string() == *k),
+        _ => false,
+    }
+}
+
+/// Could `e` read what a write of property `key` changes? A read of that key
+/// on any base (another expression may name the same object), or a computed
+/// read whose key could be it.
+fn reads_prop(e: &RExpr, key: &str) -> bool {
+    match e {
+        RExpr::Get(_, k) => k == key,
+        RExpr::Index(_, i) => match &**i {
+            RExpr::Str(k) => k == key,
+            RExpr::Num(n) => n.to_js_string() == key,
+            _ => true,
+        },
         _ => false,
     }
 }
@@ -4921,10 +4943,8 @@ impl Client for Js {
                         self.forbid_residual_in_try(s, "a property write");
                         let mut escaped = std::collections::HashSet::new();
                         let val = self.operand_rexpr(s, &v, &mut escaped, out);
-                        let (o2, key) = (obj_r.clone(), k.clone());
-                        self.freeze_readers(s, pc, out, &|e| {
-                            matches!(e, RExpr::Get(b, kk) if **b == o2 && *kk == key)
-                        });
+                        let key = k.clone();
+                        self.freeze_readers(s, pc, out, &|e| reads_prop(e, &key));
                         out.push(Op::SetProp { obj: obj_r, key: k.clone(), val });
                     }
                     // A write to a dynamic object — or a primitive base, where JS
@@ -4936,10 +4956,8 @@ impl Client for Js {
                         self.forbid_residual_in_try(s, "a property write");
                         let mut escaped = std::collections::HashSet::new();
                         let val = self.operand_rexpr(s, &v, &mut escaped, out);
-                        let (o, key) = (obj_r.clone(), k.clone());
-                        self.freeze_readers(s, pc, out, &|e| {
-                            matches!(e, RExpr::Get(b, kk) if **b == o && *kk == key)
-                        });
+                        let key = k.clone();
+                        self.freeze_readers(s, pc, out, &|e| reads_prop(e, &key));
                         out.push(Op::SetProp { obj: obj_r, key: k.clone(), val });
                     }
                 }
@@ -5018,10 +5036,8 @@ impl Client for Js {
                     other => {
                         let obj_r = other.to_rexpr();
                         self.forbid_residual_in_try(s, "a property delete");
-                        let (o, key) = (obj_r.clone(), k.clone());
-                        self.freeze_readers(s, pc, out, &|e| {
-                            matches!(e, RExpr::Get(b, kk) if **b == o && *kk == key)
-                        });
+                        let key = k.clone();
+                        self.freeze_readers(s, pc, out, &|e| reads_prop(e, &key));
                         out.push(Op::DeleteProp { obj: obj_r, key: k.clone() });
                     }
                 }
@@ -10100,6 +10116,44 @@ impl Js {
                         None => Abs::Dyn(RExpr::Var(dst)),
                     };
                 }
+            }
+        }
+        // Every other place a pending reader can live: the callers' frames,
+        // the fields of modeled objects (an element pushed onto an array, a
+        // suspended generator's activation), the tracked globals.
+        // (Each gets a fresh variable: the same pc freezes a different value
+        // on every unrolled iteration, and one may already be referenced.)
+        let _ = pc;
+        let freeze = |v: &mut Abs, out: &mut Vec<Op>, this: &Js| {
+            if let Abs::Dyn(e) = v {
+                if !rexpr_is_atom(e) && rexpr_contains(e, reads) {
+                    let k = this.fresh_freezes.get();
+                    this.fresh_freezes.set(k + 1);
+                    let dst = this.aux_var(43, k, 0);
+                    out.push(Op::Eval { dst, expr: e.clone() });
+                    *v = Abs::Dyn(RExpr::Var(dst));
+                }
+            }
+        };
+        for f in s.frames[..fi].iter_mut() {
+            for v in f.values_mut() {
+                freeze(v, out, self);
+            }
+        }
+        let addrs: Vec<usize> = s.heap.keys().copied().collect();
+        for a in addrs {
+            let needs = s.heap[&a].children().into_iter().any(|v| matches!(v, Abs::Dyn(e) if !rexpr_is_atom(e) && rexpr_contains(e, reads)));
+            if needs {
+                let obj = s.heap.get_mut(&a).unwrap();
+                for v in obj.children_mut() {
+                    freeze(v, out, self);
+                }
+            }
+        }
+        let names: Vec<String> = s.globals.keys().cloned().collect();
+        for g in names {
+            if let Some((v, _)) = s.globals.get_mut(&g) {
+                freeze(v, out, self);
             }
         }
     }
