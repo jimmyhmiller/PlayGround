@@ -11995,6 +11995,17 @@ impl Js {
                     (*f, v)
                 })
                 .collect();
+            // (A tracked global holding one, too: the object is gone from the
+            // heap.)
+            ns.globals = ns
+                .globals
+                .iter()
+                .map(|(k, (v, d))| {
+                    let mut v = v.clone();
+                    redirect(&mut v);
+                    (k.clone(), (v, *d))
+                })
+                .collect();
         }
         // The new values are evaluated in slot order (unchanged). A value goes
         // through a temp only when a LATER value in this batch reads the slot's

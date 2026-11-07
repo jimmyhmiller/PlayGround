@@ -236,7 +236,22 @@ async function runResidual(residual, srcs, runtime) {
     return { loaderr: String((e && e.message) || e) };
   }
   try {
-    ctx.__inputs = srcs.map((s) => evalSource(s, ctx));
+    // Each abstract value is its source evaluated when the residual first
+    // reads it (a source may name a global the script sets as it runs).
+    ctx.__inputs = [];
+    srcs.forEach((src, i) => {
+      let done = false;
+      let value;
+      Object.defineProperty(ctx.__inputs, i, {
+        get() {
+          if (!done) {
+            value = evalSource(src, ctx);
+            done = true;
+          }
+          return value;
+        },
+      });
+    });
     vm.runInContext('__main(__inputs)', ctx, { timeout: 5000 });
     drainMicrotasks();
   } catch (e) {
