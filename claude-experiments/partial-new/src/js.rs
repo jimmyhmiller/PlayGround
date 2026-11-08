@@ -3317,6 +3317,13 @@ pub struct Js {
     /// it (`proto_taken` set when it did). See `mat_obj`.
     pending_proto: std::cell::Cell<Option<usize>>,
     proto_taken: std::cell::Cell<bool>,
+    /// Two-phase materialization: how many closures are having their
+    /// captures materialized now, and the objects (residual var, address)
+    /// whose contents wait until none is. See `mat_obj`.
+    mat_closure_depth: std::cell::Cell<usize>,
+    mat_deferred: std::cell::RefCell<Vec<(usize, usize)>>,
+    /// The closures whose captures are being materialized now.
+    mat_in_progress: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// The objects of each class just defined (by its constructor's address:
     /// the constructor, its prototype, then its member functions), as its
     /// definition left them.
@@ -3993,6 +4000,9 @@ impl Js {
             fn_class_source: program.iter().map(|f| f.class_source).collect(),
             pending_proto: std::cell::Cell::new(None),
             proto_taken: std::cell::Cell::new(false),
+            mat_closure_depth: std::cell::Cell::new(0),
+            mat_deferred: std::cell::RefCell::new(Vec::new()),
+            mat_in_progress: std::cell::RefCell::new(std::collections::HashSet::new()),
             class_snapshots: std::cell::RefCell::new(HashMap::new()),
             shared_fn_objects: std::cell::RefCell::new(HashMap::new()),
             is_recursive,
@@ -15080,9 +15090,110 @@ impl Js {
         }
     }
 
+    /// The contents (properties, elements) of the object or array at `addr`,
+    /// whose shell `dst` exists. While a closure's captures are being
+    /// materialized they wait until none is (`drain_mat_deferred`): what they
+    /// reach may capture that closure by value, which then has to exist first.
+    /// (`var a = ...; var c = {value: f}` where `f` reads `a` and `a`'s
+    /// function writes `c.value`: `c`'s shell is what `a`'s function takes,
+    /// and `f` is made after `a`'s function.)
+    fn mat_contents(
+        &self,
+        dst: usize,
+        addr: usize,
+        heap: &Heap,
+        shells: &mut Vec<Op>,
+        fills: &mut Vec<Op>,
+        seen: &mut HashMap<usize, usize>,
+    ) {
+        if self.mat_closure_depth.get() > 0 {
+            self.mat_deferred.borrow_mut().push((dst, addr));
+            return;
+        }
+        match &heap[&addr] {
+            HeapObj::Array(arr) => {
+                let arr = arr.clone();
+                if !arr.props.is_empty() {
+                    let o = HeapObj::Array(arr.clone());
+                    let kids: Vec<RExpr> =
+                        o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                    let mut ops = Vec::new();
+                    self.emit_props(dst, addr, &o, &kids, heap, &mut ops);
+                    fills.extend(ops);
+                }
+                for (i, e) in arr.elems.clone().into_iter().enumerate() {
+                    // (A hole is an index left unwritten.)
+                    if arr.holes.contains(&i) {
+                        continue;
+                    }
+                    let rv = self.mat_value(&e, heap, shells, fills, seen);
+                    fills.push(Op::SetIndex {
+                        arr: RExpr::Var(dst),
+                        index: RExpr::Num(JsNum::int(i as i64)),
+                        val: rv,
+                    });
+                }
+                // Trailing holes: the length is longer than the last element.
+                if arr.holes.contains(&arr.elems.len().wrapping_sub(1)) {
+                    fills.push(Op::SetProp {
+                        obj: RExpr::Var(dst),
+                        key: "length".into(),
+                        val: RExpr::Num(JsNum::int(arr.elems.len() as i64)),
+                    });
+                }
+            }
+            o @ HeapObj::Object { .. } => {
+                let o = o.clone();
+                let kids: Vec<RExpr> =
+                    o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                let mut ops = Vec::new();
+                self.emit_props(dst, addr, &o, &kids, heap, &mut ops);
+                fills.extend(ops);
+            }
+            o => unreachable!("only objects and arrays have deferred contents: {o:?}"),
+        }
+    }
+
+    /// The contents `mat_contents` deferred, once no closure's captures are
+    /// being materialized (more may be deferred meanwhile: a closure they
+    /// reach).
+    fn drain_mat_deferred(&self, heap: &Heap, shells: &mut Vec<Op>, fills: &mut Vec<Op>, seen: &mut HashMap<usize, usize>) {
+        if self.mat_closure_depth.get() > 0 {
+            return;
+        }
+        loop {
+            let next = {
+                let mut d = self.mat_deferred.borrow_mut();
+                if d.is_empty() {
+                    break;
+                }
+                d.remove(0)
+            };
+            self.mat_contents(next.0, next.1, heap, shells, fills, seen);
+        }
+    }
+
     /// Emit the shell (into `shells`) and fill ops (into `fills`) for the heap
-    /// object at `addr`, bound to residual variable `dst`.
+    /// object at `addr`, bound to residual variable `dst`. (Once a closure is
+    /// made, with what its making takes from it, its own prototype, the
+    /// contents its captures' objects deferred follow: see `mat_contents`.)
     fn mat_obj(
+        &self,
+        dst: usize,
+        addr: usize,
+        heap: &Heap,
+        shells: &mut Vec<Op>,
+        fills: &mut Vec<Op>,
+        seen: &mut HashMap<usize, usize>,
+    ) {
+        let closure = matches!(heap.get(&addr), Some(HeapObj::Closure { .. }));
+        self.mat_obj_now(dst, addr, heap, shells, fills, seen);
+        if closure {
+            self.drain_mat_deferred(heap, shells, fills, seen);
+        }
+    }
+
+    fn mat_obj_now(
         &self,
         dst: usize,
         addr: usize,
@@ -15171,7 +15282,6 @@ impl Js {
                         return;
                     }
                 }
-                let o = o.clone();
                 if o.is_plain_object() {
                     shells.push(Op::NewObject { dst, fields: vec![] });
                 } else {
@@ -15180,43 +15290,11 @@ impl Js {
                     let proto_r = self.mat_value(proto, heap, shells, fills, seen);
                     shells.push(self.object_shell(dst, proto, proto_r));
                 }
-                let kids: Vec<RExpr> =
-                    o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
-                let mut ops = Vec::new();
-                self.emit_props(dst, addr, &o, &kids, heap, &mut ops);
-                fills.extend(ops);
+                self.mat_contents(dst, addr, heap, shells, fills, seen);
             }
-            HeapObj::Array(arr) => {
-                let arr = arr.clone();
+            HeapObj::Array(_) => {
                 shells.push(Op::NewArray { dst, elems: vec![] });
-                if !arr.props.is_empty() {
-                    let o = HeapObj::Array(arr.clone());
-                    let kids: Vec<RExpr> =
-                        o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
-                    let mut ops = Vec::new();
-                    self.emit_props(dst, addr, &o, &kids, heap, &mut ops);
-                    fills.extend(ops);
-                }
-                for (i, e) in arr.elems.clone().into_iter().enumerate() {
-                    // (A hole is an index left unwritten.)
-                    if arr.holes.contains(&i) {
-                        continue;
-                    }
-                    let rv = self.mat_value(&e, heap, shells, fills, seen);
-                    fills.push(Op::SetIndex {
-                        arr: RExpr::Var(dst),
-                        index: RExpr::Num(JsNum::int(i as i64)),
-                        val: rv,
-                    });
-                }
-                // Trailing holes: the length is longer than the last element.
-                if arr.holes.contains(&arr.elems.len().wrapping_sub(1)) {
-                    fills.push(Op::SetProp {
-                        obj: RExpr::Var(dst),
-                        key: "length".into(),
-                        val: RExpr::Num(JsNum::int(arr.elems.len() as i64)),
-                    });
-                }
+                self.mat_contents(dst, addr, heap, shells, fills, seen);
             }
             // A closure that escapes becomes a generated residual function,
             // referenced with its captured values bound. Emitted in the fill
@@ -15253,7 +15331,24 @@ impl Js {
                 if let Some(p) = reserved {
                     seen.insert(p, Js::escape_var(p));
                 }
+                // (What the captures' objects hold waits until this function
+                // exists: see `mat_contents`.)
+                self.mat_closure_depth.set(self.mat_closure_depth.get() + 1);
+                self.mat_in_progress.borrow_mut().insert(addr);
                 let caps: Vec<RExpr> = captured.iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                self.mat_closure_depth.set(self.mat_closure_depth.get() - 1);
+                // A capture of a function still being made (its own captures
+                // reach this one without an object between): no order makes
+                // both.
+                for c in &captured {
+                    if let Abs::Ref(a) = c {
+                        if self.mat_in_progress.borrow().contains(a) {
+                            panic!(
+                                "materializing escaping closures: function {fid} captures, by value, a function still being made, whose captures reach this one through no object or array (a cycle of by-value captures has no construction order)"
+                            );
+                        }
+                    }
+                }
                 self.residual_fns.borrow_mut()[rfid].used_as_value = true;
                 self.materialized_fids.borrow_mut().insert(fid);
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
@@ -15264,6 +15359,7 @@ impl Js {
                 // then use the function (a cell holding its own closure).
                 let value = self.closure_value(rfid, addr, &o, caps);
                 shells.push(Op::Assign { var: dst, expr: value });
+                self.mat_in_progress.borrow_mut().remove(&addr);
                 // A base class with its own prototype not built yet: the
                 // residual's class makes that prototype (`C.prototype`, with
                 // its `constructor`); the rest of both is filled in.
