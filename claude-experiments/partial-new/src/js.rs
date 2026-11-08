@@ -818,6 +818,11 @@ enum HeapObj {
     /// `Js::choice_delete`) is one in place: every reference to it is then
     /// one to a choice of what it may be, whose sides are only its own.
     Choice { cond: Abs, a: Abs, b: Abs },
+    /// An ordinary object (`base`, held only here) after writes whose keys
+    /// may be known only at runtime, in order (a key a static string or a
+    /// runtime string). Only ever a side of a choice in place (see
+    /// `Js::choice_set_dyn`): its own steps alone meet one, as a choice's.
+    Log { base: Abs, writes: Vec<(Abs, Abs)> },
 }
 
 /// What a property read of a choice of objects finds (see
@@ -839,6 +844,14 @@ fn assume_cond(e: &RExpr, c: &RExpr, truthy: bool) -> RExpr {
         RExpr::Opaque(op, xs) => RExpr::Opaque(op.clone(), xs.iter().map(|x| assume_cond(x, c, truthy)).collect()),
         RExpr::Bin(op, a, b) => RExpr::Bin(*op, Box::new(assume_cond(a, c, truthy)), Box::new(assume_cond(b, c, truthy))),
         _ => e.clone(),
+    }
+}
+
+/// A write of a log (see `HeapObj::Log`) to the object `obj`.
+fn log_write(obj: &RExpr, key: &Abs, val: RExpr) -> Op {
+    match key {
+        Abs::Str(k) => Op::SetProp { obj: obj.clone(), key: k.clone(), val },
+        k => Op::SetIndex { arr: obj.clone(), index: k.to_rexpr(), val },
     }
 }
 
@@ -1036,6 +1049,13 @@ impl HeapObj {
                 }
             }
             HeapObj::Choice { cond, a, b } => out.extend([cond, a, b]),
+            HeapObj::Log { base, writes } => {
+                out.push(base);
+                for (k, v) in writes {
+                    out.push(k);
+                    out.push(v);
+                }
+            }
         }
         out
     }
@@ -1074,6 +1094,13 @@ impl HeapObj {
                 }
             }
             HeapObj::Choice { cond, a, b } => out.extend([cond, a, b]),
+            HeapObj::Log { base, writes } => {
+                out.push(base);
+                for (k, v) in writes {
+                    out.push(k);
+                    out.push(v);
+                }
+            }
         }
         out
     }
@@ -4654,7 +4681,7 @@ fn lookup_prop(heap: &Heap, addr: usize, k: &str) -> Found {
                     Found::Unknown
                 };
             }
-            HeapObj::Builtin { .. } | HeapObj::Choice { .. } => return Found::Unknown,
+            HeapObj::Builtin { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => return Found::Unknown,
             // `%GeneratorPrototype%` (next/return/throw, served by `GetProp`),
             // `%IteratorPrototype%` (its helpers) and `Object.prototype`.
             HeapObj::Generator { .. } => {
@@ -6454,7 +6481,7 @@ impl Js {
                         self.ensure_prototype(s, addr);
                     }
                     let needs_escape = match &s.heap[&addr] {
-                        HeapObj::Choice { .. } => true,
+                        HeapObj::Choice { .. } | HeapObj::Log { .. } => true,
                         // A generator's `next`/`return`/`throw`.
                         HeapObj::Generator { .. } if matches!(k.as_str(), "next" | "return" | "throw") => {
                             let b = s.alloc(HeapObj::Builtin { kind: format!("Generator.prototype.{k}"), data: vec![] });
@@ -6788,6 +6815,27 @@ impl Js {
                 self.advance(s)
             }
             Instr::SetIndexOp => {
+                // A choice of objects (or a write log): each written, as it
+                // is the one (a key known now, or a string one at runtime).
+                if let Some(c) = Js::choice_at(s, 2) {
+                    let len = s.top().ostack.len();
+                    let (key, v) = (s.top().ostack[len - 2].clone(), s.top().ostack[len - 1].clone());
+                    let done = match &key {
+                        Abs::Ref(_) => false,
+                        Abs::Dyn(e) => {
+                            self.info_abs(s, &key).is_some_and(|i| i.types == crate::facts::T_STR) && self.choice_set_dyn(s, c, e, v, pc, out)
+                        }
+                        k => match self.prop_key_static(s, k) {
+                            Some(k) if !matches!(s.heap.get(&c), Some(HeapObj::Log { .. })) => self.choice_set(s, c, &k, v, pc, out),
+                            _ => false,
+                        },
+                    };
+                    if done {
+                        s.top_mut().ostack.truncate(len - 3);
+                        return self.advance(s);
+                    }
+                    self.escape_choice_at(s, 2, out);
+                }
                 let v = s.top_mut().ostack.pop().unwrap();
                 let i = s.top_mut().ostack.pop().unwrap();
                 let a = s.top_mut().ostack.pop().unwrap();
@@ -8663,7 +8711,7 @@ impl Js {
         let mut esc = Vec::new();
         for i in base..len {
             let Abs::Ref(a) = &s.top().ostack[i] else { continue };
-            if !matches!(s.heap.get(a), Some(HeapObj::Choice { .. })) {
+            if !matches!(s.heap.get(a), Some(HeapObj::Choice { .. } | HeapObj::Log { .. })) {
                 continue;
             }
             let pos = i - base;
@@ -8677,7 +8725,7 @@ impl Js {
                 Instr::OpaqueOp { op, arity: 3 } => op == "?:" && pos == 0,
                 Instr::Bin(Bop::Eq | Bop::Ne) => true,
                 Instr::GetIndex => pos == 0,
-                Instr::SetPropOp(_) | Instr::DeletePropOp(_) => pos == 0,
+                Instr::SetPropOp(_) | Instr::DeletePropOp(_) | Instr::SetIndexOp => pos == 0,
                 Instr::CallMethod(n) => {
                     pos == 0
                         || (*n == 3 && pos == 2 && self.is_object_define_property(&s.top().ostack[base + 1]))
@@ -8707,7 +8755,7 @@ impl Js {
     fn escape_choice_at(&self, s: &mut State, i: usize, out: &mut Vec<Op>) {
         let len = s.top().ostack.len();
         if let Abs::Ref(a) = s.top().ostack[len - 1 - i] {
-            if matches!(s.heap.get(&a), Some(HeapObj::Choice { .. })) {
+            if matches!(s.heap.get(&a), Some(HeapObj::Choice { .. } | HeapObj::Log { .. })) {
                 self.escape(s, a, &mut std::collections::HashSet::new(), out);
             }
         }
@@ -8717,7 +8765,7 @@ impl Js {
     fn choice_at(s: &State, i: usize) -> Option<usize> {
         let st = &s.top().ostack;
         match st.get(st.len().checked_sub(1 + i)?)? {
-            Abs::Ref(a) if matches!(s.heap.get(a), Some(HeapObj::Choice { .. })) => Some(*a),
+            Abs::Ref(a) if matches!(s.heap.get(a), Some(HeapObj::Choice { .. } | HeapObj::Log { .. })) => Some(*a),
             _ => None,
         }
     }
@@ -8743,6 +8791,28 @@ impl Js {
                 Found::Missing => Some(ChoiceRead::Val(Abs::Undef)),
                 _ => None,
             },
+            // A write log: the last write that may be of `k`, else the
+            // base's own data property. (Not an inherited one: a write with
+            // a runtime key may have been to `__proto__`.)
+            HeapObj::Log { base: Abs::Ref(b), writes } => {
+                let mut r = match s.heap.get(b)?.own(k)? {
+                    Prop { val: PVal::Data(v), .. } => ChoiceRead::Val(v.clone()),
+                    _ => return None,
+                };
+                for (key, v) in writes {
+                    r = match key {
+                        Abs::Str(k2) if k2 == k => ChoiceRead::Val(v.clone()),
+                        Abs::Str(_) => r,
+                        Abs::Dyn(e) => ChoiceRead::Pick(
+                            Abs::Dyn(RExpr::Bin(Bop::Eq, Box::new(e.clone()), Box::new(RExpr::Str(k.to_string())))),
+                            Box::new(ChoiceRead::Val(v.clone())),
+                            Box::new(r),
+                        ),
+                        _ => return None,
+                    };
+                }
+                Some(r)
+            }
             HeapObj::Array(arr) => {
                 if let Some(p) = arr.props.iter().find(|p| p.key == k) {
                     return match &p.val {
@@ -8886,15 +8956,42 @@ impl Js {
             return false;
         }
         for (leaf, _) in &leaves {
-            let Some(o @ HeapObj::Object { class: ObjClass::Ordinary, .. }) = s.heap.get(leaf) else { return false };
+            // (A write log's base keeps its own `k` whatever was written.)
+            let o = match s.heap.get(leaf) {
+                Some(o @ HeapObj::Object { class: ObjClass::Ordinary, .. }) => o,
+                Some(HeapObj::Log { base: Abs::Ref(b), .. }) => match s.heap.get(b) {
+                    Some(o @ HeapObj::Object { class: ObjClass::Ordinary, .. }) => o,
+                    _ => return false,
+                },
+                _ => return false,
+            };
             let Some(p) = o.own(k) else { return false };
-            let PVal::Data(old) = &p.val else { return false };
-            if p.attrs & WRITABLE == 0 || (old != &v && (matches!(old, Abs::Ref(_)) || matches!(v, Abs::Ref(_)))) {
+            if !matches!(p.val, PVal::Data(_)) || p.attrs & WRITABLE == 0 {
+                return false;
+            }
+            let Some(old) = self.leaf_value(s, *leaf, k) else { return false };
+            if old != v && (matches!(old, Abs::Ref(_)) || matches!(v, Abs::Ref(_))) {
                 return false;
             }
         }
         self.choice_write(s, leaves, k, v, pc, out);
         true
+    }
+
+    /// The value of `k`, an own data property, of the object or write log
+    /// at `leaf` (`None` when it takes an object to be one value).
+    fn leaf_value(&self, s: &State, leaf: usize, k: &str) -> Option<Abs> {
+        match s.heap.get(&leaf)? {
+            HeapObj::Log { .. } => {
+                let r = self.choice_read(s, leaf, k)?;
+                let mut probe = s.clone();
+                self.build_choice_read(&mut probe, r).filter(|v| !matches!(v, Abs::Ref(_)))
+            }
+            o => match &o.own(k)?.val {
+                PVal::Data(v) => Some(v.clone()),
+                _ => None,
+            },
+        }
     }
 
     /// Write `v` to property `k` of each object a choice may be (`leaves`,
@@ -8912,14 +9009,93 @@ impl Js {
             v => v,
         };
         for (leaf, path) in leaves {
-            let Some(PVal::Data(old)) = s.heap[&leaf].own(k).map(|p| p.val.clone()) else { unreachable!() };
+            let old = self.leaf_value(s, leaf, k).expect("checked by the caller");
             let mut new = v.clone();
             for (c, side) in path.iter().rev() {
                 let (t, f) = if *side { (new, old.clone()) } else { (old.clone(), new) };
                 new = self.choice_join(s, c, t, f).expect("primitive sides join");
             }
-            set_data_prop(s.heap.get_mut(&leaf).unwrap(), k, new);
+            match s.heap.get_mut(&leaf).unwrap() {
+                HeapObj::Log { writes, .. } => writes.push((Abs::Str(k.to_string()), new)),
+                o => set_data_prop(o, k, new),
+            }
         }
+    }
+
+    /// `o[key] = v` on the choice (or write log) at `addr`, for a runtime
+    /// string `key`: each ordinary object it may be (its prototype the
+    /// unmodified `Object.prototype`, only writable data properties of its
+    /// own) or write log gets the write logged (see `HeapObj::Log`), the
+    /// object becoming a log in place; one it is only under conditions
+    /// becomes, in place, a choice by those conditions of the logged copy
+    /// and the one as it was. `false` (nothing done) otherwise.
+    fn choice_set_dyn(&self, s: &mut State, addr: usize, key: &RExpr, v: Abs, pc: usize, out: &mut Vec<Op>) -> bool {
+        let mut leaves = Vec::new();
+        if matches!(s.heap.get(&addr), Some(HeapObj::Log { .. })) {
+            leaves.push((addr, Vec::new()));
+        } else if !self.choice_leaves(s, addr, &mut Vec::new(), &mut leaves) {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (leaf, _) in &leaves {
+            let plain = |o: &HeapObj| {
+                matches!(o, HeapObj::Object { props, proto, class: ObjClass::Ordinary }
+                    if *proto == INTRINSIC_PROTO && props.iter().all(|p| matches!(p.val, PVal::Data(_)) && p.attrs & WRITABLE != 0))
+            };
+            let ok = match s.heap.get(leaf) {
+                Some(HeapObj::Log { base: Abs::Ref(b), .. }) => s.heap.get(b).is_some_and(plain),
+                Some(o) => plain(o),
+                None => false,
+            };
+            if !ok || !seen.insert(*leaf) || !self.pristine("Object") {
+                return false;
+            }
+        }
+        let v = self.emit_if_maythrow(s, pc, 0, v, out);
+        let v = match v {
+            Abs::Dyn(e) if leaves.len() > 1 && !rexpr_is_atom(&e) && !matches!(e, RExpr::Global(_)) => {
+                let t = self.aux_var(50, pc, 1);
+                self.emit_temp(s, t, e, pc, out);
+                Abs::Dyn(RExpr::Var(t))
+            }
+            v => v,
+        };
+        let write = (Abs::Dyn(key.clone()), v);
+        for (leaf, path) in leaves {
+            let o = s.heap[&leaf].clone();
+            let logged = match &o {
+                // (A log's base is its own: the copy logged gets a copy of
+                // it, unless it replaces the log.)
+                HeapObj::Log { base, writes } => {
+                    let mut writes = writes.clone();
+                    writes.push(write.clone());
+                    let base = match base {
+                        Abs::Ref(b) if !path.is_empty() => Abs::Ref(s.alloc(s.heap[b].clone())),
+                        b => b.clone(),
+                    };
+                    HeapObj::Log { base, writes }
+                }
+                o => HeapObj::Log { base: Abs::Ref(s.alloc(o.clone())), writes: vec![write.clone()] },
+            };
+            if path.is_empty() {
+                s.heap.insert(leaf, logged);
+                continue;
+            }
+            let logged = Abs::Ref(s.alloc(logged));
+            let kept = Abs::Ref(s.alloc(o));
+            let mut inner = logged;
+            for (i, (c, side)) in path.iter().enumerate().rev() {
+                let (a, b) = if *side { (inner, kept.clone()) } else { (kept.clone(), inner) };
+                let ch = HeapObj::Choice { cond: c.clone(), a, b };
+                if i == 0 {
+                    s.heap.insert(leaf, ch);
+                    inner = Abs::Ref(leaf);
+                } else {
+                    inner = Abs::Ref(s.alloc(ch));
+                }
+            }
+        }
+        true
     }
 
     /// Whether every value the choice at `addr` may be is an object.
@@ -12137,7 +12313,7 @@ impl Js {
                     HeapObj::Closure { known: false, .. } | HeapObj::Generator { .. } => return None,
                     HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto.clone(),
                     HeapObj::Array(_) => return Some((out, Abs::Undef)),
-                    HeapObj::Builtin { .. } | HeapObj::Choice { .. } => return None,
+                    HeapObj::Builtin { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => return None,
                 };
                 match proto {
                     Abs::Ref(p) => {
@@ -12921,7 +13097,7 @@ impl Js {
                 }
                 match &s.heap[a] {
                     HeapObj::Closure { .. } => return Some(false),
-                    HeapObj::Builtin { .. } | HeapObj::Generator { .. } | HeapObj::Choice { .. } => return None,
+                    HeapObj::Builtin { .. } | HeapObj::Generator { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => return None,
                     HeapObj::Array(xs) => {
                         // (Arrays have no own `toJSON`; `Array.prototype` has none.)
                         stack.push(*a);
@@ -13013,7 +13189,7 @@ impl Js {
                             None => Some(Abs::Bool(false)),
                         }
                     }
-                    HeapObj::Builtin { .. } | HeapObj::Generator { .. } | HeapObj::Choice { .. } => None,
+                    HeapObj::Builtin { .. } | HeapObj::Generator { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => None,
                 }
             }
             "isPrototypeOf" => {
@@ -13046,7 +13222,7 @@ impl Js {
                 // (`Symbol.toStringTag` is not modeled; a modeled object has none.)
                 HeapObj::Object { class: ObjClass::Arguments { .. }, .. } => Some(Abs::Str("[object Arguments]".into())),
                 HeapObj::Object { .. } => Some(Abs::Str("[object Object]".into())),
-                HeapObj::Builtin { .. } | HeapObj::Choice { .. } => None,
+                HeapObj::Builtin { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => None,
             },
             "valueOf" => Some(this.clone()),
             _ => None,
@@ -13934,6 +14110,15 @@ impl Js {
                 let (ea, eb) = (self.mat_inline(a, heap, out, seen), self.mat_inline(b, heap, out, seen));
                 out.push(Op::Assign { var: dst, expr: RExpr::Opaque("?:".into(), vec![cond.to_rexpr(), ea, eb]) });
             }
+            // A write log: its base, then the writes in order.
+            HeapObj::Log { base, writes } => {
+                let b = self.mat_inline(base, heap, out, seen);
+                for (k, v) in writes {
+                    let val = self.mat_inline(v, heap, out, seen);
+                    out.push(log_write(&b, k, val));
+                }
+                out.push(Op::Assign { var: dst, expr: b });
+            }
             // A generator not started yet is the residual generator function
             // called with its arguments; a suspended one cannot be rebuilt.
             HeapObj::Generator { frame: Some(f), state: GEN_START, .. } => {
@@ -14345,6 +14530,15 @@ impl Js {
                 let (ea, eb) = (self.mat_value(a, heap, shells, fills, seen), self.mat_value(b, heap, shells, fills, seen));
                 shells.push(Op::Assign { var: dst, expr: RExpr::Opaque("?:".into(), vec![cond.to_rexpr(), ea, eb]) });
             }
+            // (Its base is a shell; the writes come after the base's fills.)
+            HeapObj::Log { base, writes } => {
+                let b = self.mat_value(base, heap, shells, fills, seen);
+                shells.push(Op::Assign { var: dst, expr: b.clone() });
+                for (k, v) in writes {
+                    let val = self.mat_value(v, heap, shells, fills, seen);
+                    fills.push(log_write(&b, k, val));
+                }
+            }
             HeapObj::Generator { frame: Some(f), state: GEN_START, .. } => {
                 let f = (**f).clone();
                 let rfid = self.residual_fn_for(f.func);
@@ -14720,6 +14914,7 @@ impl Js {
                 HeapObj::Generator { .. } => "Generator".to_string(),
                 HeapObj::Builtin { kind, .. } => format!("Builtin({kind})"),
                 HeapObj::Choice { .. } => "Choice".to_string(),
+                HeapObj::Log { .. } => "Log".to_string(),
             };
             eprintln!(
                 "[ESC] pc={pc} instr={:?} addr={addr} kind={kind} reach={}",
@@ -15420,6 +15615,7 @@ impl Js {
                                         Some(HeapObj::Generator { .. }) => "gen",
                                         Some(HeapObj::Builtin { .. }) => "bui",
                                         Some(HeapObj::Choice { .. }) => "cho",
+                                        Some(HeapObj::Log { .. }) => "log",
                                         None => "?",
                                     }
                                 );
