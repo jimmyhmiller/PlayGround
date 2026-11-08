@@ -588,7 +588,7 @@ pub enum RExpr {
     /// The class of constructor `fid` made from its source (with `parent`
     /// as its heritage): it is as its definition left it (see
     /// `Instr::MarkClass`).
-    ClassSrc { fid: usize, parent: Option<Box<RExpr>>, caps: Vec<RExpr>, unboxed: Vec<bool> },
+    ClassSrc { fid: usize, parent: Option<Box<RExpr>>, caps: Vec<RExpr>, unboxed: Vec<bool>, omit: Vec<String> },
     /// A method (`kind` 0), getter (1) or setter (2) a class definition put
     /// on `obj` under `key`: reading it has no effect.
     OwnMember { obj: Box<RExpr>, key: String, kind: u8 },
@@ -16144,7 +16144,10 @@ impl Js {
                 }
             }
         }
-        shells.push(Op::Assign { var: dst, expr: RExpr::ClassSrc { fid, parent, caps, unboxed } });
+        // (A root's `render` its model body replaces: left out of the
+        // source, defined after it: see `react_class_made`.)
+        let omit: Vec<String> = if self.react_replaced_render(addr, heap).is_some() { vec!["render".to_string()] } else { Vec::new() };
+        shells.push(Op::Assign { var: dst, expr: RExpr::ClassSrc { fid, parent, caps, unboxed, omit: omit.clone() } });
         let p = objs[1].0;
         let pvar = Js::escape_var(p);
         seen.insert(p, pvar);
@@ -16159,7 +16162,7 @@ impl Js {
                 Some(HeapObj::Closure { props, .. } | HeapObj::Object { props, .. }) => props.clone(),
                 _ => Vec::new(),
             };
-            for pr in props.iter().filter(|pr| pr.key != skip) {
+            for pr in props.iter().filter(|pr| pr.key != skip && !(holder == p && omit.contains(&pr.key))) {
                 let vals: Vec<(&Abs, u8)> = match &pr.val {
                     PVal::Data(v) => vec![(v, 0)],
                     PVal::Accessor { get, set } => vec![(get, 1), (set, 2)],

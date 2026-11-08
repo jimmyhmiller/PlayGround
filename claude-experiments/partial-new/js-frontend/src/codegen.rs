@@ -1811,14 +1811,14 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::ArrayLit(xs) => array_literal(xs),
         RExpr::Hole => unreachable!("a hole is only an element of an array literal"),
         RExpr::Verbatim(t, _) => wrap(P_ASSIGN, t.clone()),
-        RExpr::ClassSrc { fid, parent, caps, unboxed } => {
+        RExpr::ClassSrc { fid, parent, caps, unboxed, omit } => {
             // (A variable in a cell passed as the cell is read as `x.value`;
             // one passed as its final cell's value, as is.)
             let text = CLASS_TEXT.with(|m| {
                 m.borrow().get(fid).map(|t| {
                     let cells: std::collections::BTreeSet<String> =
                         t.src.captures.iter().zip(unboxed).filter(|((_, cell), u)| *cell && !**u).map(|((n, _), _)| n.clone()).collect();
-                    let (before, after) = crate::source_mode::class_text_with_cells(&t.src, &cells)
+                    let (before, after) = crate::source_mode::class_text_with_cells(&t.src, &cells, omit)
                         .unwrap_or_else(|| panic!("internal: the class of function {fid} cannot be printed with its cells"));
                     (before, after, t.params.clone())
                 })

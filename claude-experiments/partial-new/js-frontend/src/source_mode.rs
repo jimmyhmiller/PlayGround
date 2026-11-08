@@ -71,18 +71,27 @@ pub fn expr(js_name: &str, src: &FnSource) -> Option<String> {
 /// between them), or the whole text for a base class. `None` for any other
 /// source, or one that names a global the residual defines.
 pub fn class_text(src: &FnSource) -> Option<(String, Option<String>)> {
-    class_text_with_cells(src, &BTreeSet::new())
+    class_text_with_cells(src, &BTreeSet::new(), &[])
 }
 
 /// `class_text`, the variables `cells` (some the source names, see
 /// `FnSource::captures`) read and written through their cells
-/// (`x.value`).
-pub fn class_text_with_cells(src: &FnSource, cells: &BTreeSet<String>) -> Option<(String, Option<String>)> {
+/// (`x.value`), and without the (non-static, statically named) methods
+/// `omit` names.
+pub fn class_text_with_cells(src: &FnSource, cells: &BTreeSet<String>, omit: &[String]) -> Option<(String, Option<String>)> {
     let FnNode::Class { class, name, hint } = &src.node else { return None };
     if src.globals.iter().any(|g| residual_name(g)) {
         return None;
     }
     let mut class = class.clone();
+    class.body.retain(|m| match m {
+        ast::ClassMember::Method(m) if !m.is_static && m.kind == ast::MethodKind::Method => match &m.key {
+            ast::PropName::Ident(i) => !omit.iter().any(|o| *o == *i.sym),
+            ast::PropName::Str(s) => !omit.iter().any(|o| *o == s.value.to_string_lossy()),
+            _ => true,
+        },
+        _ => true,
+    });
     if !class_with_cells(&mut class, cells) {
         return None;
     }

@@ -1553,20 +1553,7 @@ impl Js {
     /// function names it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn react_class_made(&self, dst: usize, addr: usize, heap: &Heap, shells: &mut Vec<Op>, fills: &mut Vec<Op>, seen: &mut HashMap<usize, usize>) {
-        let Some(react) = &self.react else { return };
-        let Some(HeapObj::Closure { props, .. }) = heap.get(&addr) else { return };
-        let Some(PVal::Data(Abs::Ref(proto))) = props.iter().find(|p| p.key == "prototype").map(|p| p.val.clone()) else { return };
-        let Some(PVal::Data(Abs::Ref(r))) = heap.get(&proto).and_then(|o| o.own("render")).map(|p| p.val.clone()) else { return };
-        let Some(HeapObj::Closure { fid, captured, once, .. }) = heap.get(&r) else { return };
-        if !react.methods.borrow().contains(fid) {
-            return;
-        }
-        // (Only a root's model body: a root refused renders as the class's
-        // own `render`.)
-        let forms = self.cap_forms(*fid, r, captured, *once, heap);
-        if self.react_root_fn(*fid, &forms).is_none() {
-            return;
-        }
+        let Some((proto, r)) = self.react_replaced_render(addr, heap) else { return };
         let f = self.aux_var(58, addr, 0);
         self.mat_obj(f, r, heap, shells, fills, seen);
         seen.insert(r, f);
@@ -1578,6 +1565,25 @@ impl Js {
         });
         let define = RExpr::Get(Box::new(RExpr::Global("Object".into())), "defineProperty".into());
         shells.push(Op::Eval { dst: self.aux_var(58, addr, 2), expr: RExpr::Call(Box::new(define), vec![pv, RExpr::Str("render".into()), RExpr::Var(desc)]) });
+    }
+
+    /// When the class whose constructor is at `addr` has a root's `render`
+    /// whose model body replaces it (see `react_class_made`): its prototype
+    /// and that method (the class's source is made without it).
+    pub(super) fn react_replaced_render(&self, addr: usize, heap: &Heap) -> Option<(usize, usize)> {
+        let react = self.react.as_ref()?;
+        let Some(HeapObj::Closure { props, .. }) = heap.get(&addr) else { return None };
+        let Some(PVal::Data(Abs::Ref(proto))) = props.iter().find(|p| p.key == "prototype").map(|p| p.val.clone()) else { return None };
+        let Some(PVal::Data(Abs::Ref(r))) = heap.get(&proto).and_then(|o| o.own("render")).map(|p| p.val.clone()) else { return None };
+        let Some(HeapObj::Closure { fid, captured, once, .. }) = heap.get(&r) else { return None };
+        if !react.methods.borrow().contains(fid) {
+            return None;
+        }
+        // (Only a root's model body: a root refused renders as the class's
+        // own `render`.)
+        let forms = self.cap_forms(*fid, r, captured, *once, heap);
+        self.react_root_fn(*fid, &forms)?;
+        Some((proto, r))
     }
 
     /// The residual function of a root's closure (`fid`, captures as
