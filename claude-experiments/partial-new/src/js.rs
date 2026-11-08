@@ -350,14 +350,19 @@ pub struct FuncDef {
     pub script_entry: Option<String>,
     /// A class constructor whose class the residual may emit from its
     /// source when the class is as its definition left it (see
-    /// `Instr::MarkClass`).
-    pub class_source: bool,
+    /// `Instr::MarkClass`): the source is passed these of its captures, in
+    /// order (the variables it names, see `RExpr::ClassSrc`).
+    pub class_source: Option<Vec<usize>>,
     /// Per capture: it is a variable's `{value}` cell (made by the
     /// lowering; reading its `value` runs nothing and cannot throw).
     pub cell_captures: Vec<bool>,
     /// For a class's constructor: the methods its definition gives its
     /// prototype, by name (a static name), and their functions.
     pub proto_methods: Vec<(String, usize)>,
+    /// How the function uses its own `this`: `Some(names)` when every use
+    /// reads `this.<name>` (a static name, never written, `this` never
+    /// passed on), else `None` (or not known).
+    pub this_reads: Option<Vec<String>>,
     pub kind: FnKind,
     /// An async function (or async arrow or method): calls of it are never
     /// inlined, its body is a residual `async` function.
@@ -579,7 +584,7 @@ pub enum RExpr {
     /// The class of constructor `fid` made from its source (with `parent`
     /// as its heritage): it is as its definition left it (see
     /// `Instr::MarkClass`).
-    ClassSrc { fid: usize, parent: Option<Box<RExpr>> },
+    ClassSrc { fid: usize, parent: Option<Box<RExpr>>, caps: Vec<RExpr>, unboxed: Vec<bool> },
     /// A method (`kind` 0), getter (1) or setter (2) a class definition put
     /// on `obj` under `key`: reading it has no effect.
     OwnMember { obj: Box<RExpr>, key: String, kind: u8 },
@@ -1142,8 +1147,10 @@ enum ObjClass {
     Arguments { strict: bool, mapped: usize },
     /// The cell (`{value}`) of a captured variable nothing assigns after
     /// its initialization (see `Stmt::FinalCell`): its value is final.
-    /// Otherwise an ordinary object.
-    FinalCell,
+    /// Otherwise an ordinary object. `made`: the variable runtime code got
+    /// it as, once it escaped (it stays modeled: no code writes it, see
+    /// `Js::escape`), which every later reference is.
+    FinalCell { made: Option<usize> },
 }
 
 /// A dynamic `if` whose arms assign primitive slots differently: on reaching
@@ -1393,7 +1400,7 @@ impl HeapObj {
     /// A plain data object: intrinsic prototype, only default-attribute data
     /// properties. The common case, materialized as an object literal.
     fn is_plain_object(&self) -> bool {
-        matches!(self, HeapObj::Object { props, proto: Abs::Undef, class: ObjClass::Ordinary | ObjClass::FinalCell }
+        matches!(self, HeapObj::Object { props, proto: Abs::Undef, class: ObjClass::Ordinary | ObjClass::FinalCell { .. } }
             if props.iter().all(|p| p.attrs == DEFAULT_ATTRS && matches!(p.val, PVal::Data(_))))
     }
 }
@@ -1803,20 +1810,23 @@ impl State {
             }
         }
         let mut named: std::collections::HashSet<usize> = vars.into_iter().collect();
-        // (And what a kept fact names: a known function's captures.)
+        // (And what a kept fact names: a known function's captures, its
+        // methods and its [[Prototype]].)
         let mut todo: Vec<usize> = named.iter().copied().collect();
         while let Some(v) = todo.pop() {
             let Some(kf) = self.facts.get(&v).and_then(|i| i.callee.clone()) else { continue };
-            for c in &kf.caps {
-                let e = match &c.value {
-                    crate::facts::KnownVal::Expr(e) | crate::facts::KnownVal::Module(_, e) => e,
-                };
-                let mut vs = Vec::new();
+            let known = kf.caps.iter().map(|c| &c.value).chain(kf.methods.iter().map(|(_, m)| m));
+            let mut vs = Vec::new();
+            for k in known {
+                let (crate::facts::KnownVal::Expr(e) | crate::facts::KnownVal::Module(_, e)) = k;
                 crate::coalesce::rexpr_vars(e, &mut vs);
-                for w in vs {
-                    if named.insert(w) {
-                        todo.push(w);
-                    }
+            }
+            if let Some(p) = &kf.object.parent {
+                crate::coalesce::rexpr_vars(p, &mut vs);
+            }
+            for w in vs {
+                if named.insert(w) {
+                    todo.push(w);
                 }
             }
         }
@@ -3334,6 +3344,8 @@ pub struct Js {
     fn_cell_captures: Vec<Vec<bool>>,
     /// Per function: `FuncDef::proto_methods`.
     proto_methods: Vec<Vec<(String, usize)>>,
+    /// Per function: `FuncDef::this_reads`.
+    this_reads: Vec<Option<Vec<String>>>,
     /// Escape variables that may hold a primitive: a choice with a
     /// primitive side materialized (any other escape variable holds an
     /// object).
@@ -3342,7 +3354,7 @@ pub struct Js {
     symbol_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Per function: a class constructor whose class may be emitted from
     /// its source (`FuncDef::class_source`).
-    fn_class_source: Vec<bool>,
+    fn_class_source: Vec<Option<Vec<usize>>>,
     /// While a function's own prototype is being materialized: that
     /// prototype, which the function's materialization may then take from
     /// it (`proto_taken` set when it did). See `mat_obj`.
@@ -3607,7 +3619,7 @@ enum Shape {
     /// calls of it run that code (`facts::KnownFn`; `object` its). Its
     /// captures' runtime values are passed in too (after the closure's own
     /// captures, in the order `Js::import_paths` gives).
-    Fn { fid: usize, caps: Vec<CapForm>, object: crate::facts::FnObject },
+    Fn { fid: usize, caps: Vec<CapForm>, object: crate::facts::FnObject, methods: Vec<(String, Shape)> },
     /// A module handle (see `HeapObj::Builtin`'s `Module`), passed in: the
     /// module `require(name)` gave.
     Module(String),
@@ -3626,13 +3638,20 @@ struct Taken {
 
 /// Where a value a closure passes its residual function lies, from the
 /// closure's captures: capture `top` (the value of the final cell it is when
-/// `top_cell`), then each step a capture of the function there (`(j, cell)`:
-/// its `j`th, the value of the final cell it is when `cell`).
+/// `top_cell`), then each step into the function there.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct ImportPath {
     top: usize,
     top_cell: bool,
-    steps: Vec<(usize, bool)>,
+    steps: Vec<PathStep>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum PathStep {
+    /// Its `j`th capture (the value of the final cell it is when `cell`).
+    Cap(usize, bool),
+    /// The method its prototype has of this name (a class's).
+    Method(String),
 }
 
 /// A generated residual function: `function __rf{id}(cap.., param..) { body }`.
@@ -4113,8 +4132,9 @@ impl Js {
             referenced_building: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_cell_captures: program.iter().map(|f| f.cell_captures.clone()).collect(),
             proto_methods: program.iter().map(|f| f.proto_methods.clone()).collect(),
+            this_reads: program.iter().map(|f| f.this_reads.clone()).collect(),
             symbol_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
-            fn_class_source: program.iter().map(|f| f.class_source).collect(),
+            fn_class_source: program.iter().map(|f| f.class_source.clone()).collect(),
             pending_proto: std::cell::Cell::new(None),
             proto_taken: std::cell::Cell::new(false),
             mat_closure_depth: std::cell::Cell::new(0),
@@ -4361,7 +4381,7 @@ impl Js {
     /// The value of the final cell `c` is, if it is one.
     fn final_cell_value(heap: &Heap, c: &Abs) -> Option<Abs> {
         let Abs::Ref(a) = c else { return None };
-        let Some(HeapObj::Object { props, class: ObjClass::FinalCell, .. }) = heap.get(a) else { return None };
+        let Some(HeapObj::Object { props, class: ObjClass::FinalCell { .. }, .. }) = heap.get(a) else { return None };
         match props.first().map(|p| &p.val) {
             Some(PVal::Data(v)) => Some(v.clone()),
             _ => None,
@@ -4402,8 +4422,29 @@ impl Js {
                         }
                     })
                     .collect();
+                // (A class's methods, as its definition gave its prototype.)
+                let mut methods = Vec::new();
+                if let Some(HeapObj::Closure { props, .. }) = heap.get(a) {
+                    let proto = props.iter().find(|p| p.key == "prototype").and_then(|p| match &p.val {
+                        PVal::Data(Abs::Ref(r)) => Some(*r),
+                        _ => None,
+                    });
+                    for (name, _) in &self.proto_methods[fid] {
+                        let m = proto.and_then(|r| heap.get(&r)).and_then(|o| o.own(name)).and_then(|p| match &p.val {
+                            PVal::Data(v @ Abs::Ref(_)) => Some(v.clone()),
+                            _ => None,
+                        });
+                        if let Some(m) = m {
+                            if *budget == 0 {
+                                break;
+                            }
+                            *budget -= 1;
+                            methods.push((name.clone(), self.shape_of(&m, heap, budget, path)));
+                        }
+                    }
+                }
                 path.pop();
-                Shape::Fn { fid, caps, object }
+                Shape::Fn { fid, caps, object, methods }
             }
             _ => Shape::Runtime,
         }
@@ -4413,7 +4454,7 @@ impl Js {
     fn fn_object(&self, addr: usize, heap: &Heap) -> crate::facts::FnObject {
         use crate::facts::{FnObject, FnObjectValue};
         let Some(HeapObj::Closure { props, ident: None, known: true, .. }) = heap.get(&addr) else {
-            return FnObject { proto_as_made: false, props: vec![("?".into(), None)] };
+            return FnObject { proto_as_made: false, props: vec![("?".into(), None)], parent: None };
         };
         let own = self.own_prototype(addr, heap, WRITABLE);
         let proto_as_made = own.is_some_and(|o| matches!(heap.get(&o), Some(HeapObj::Object { props, .. }) if props.len() == 1))
@@ -4443,24 +4484,34 @@ impl Js {
                 (p.key.clone(), v)
             })
             .collect();
-        FnObject { proto_as_made, props: out }
+        let parent = match heap.get(&addr) {
+            Some(HeapObj::Closure { proto: Abs::Dyn(e), .. }) => Some(e.clone()),
+            _ => None,
+        };
+        FnObject { proto_as_made, props: out, parent }
     }
 
     /// The values a closure passes its residual function after its own
     /// captures (see `Shape::Fn`), in order: where each lies.
     fn import_paths(forms: &[CapForm]) -> Vec<ImportPath> {
         fn walk(shape: &Shape, at: &ImportPath, out: &mut Vec<ImportPath>) {
-            let Shape::Fn { caps, .. } = shape else { return };
+            let Shape::Fn { caps, methods, .. } = shape else { return };
             for (j, f) in caps.iter().enumerate() {
                 let (sh, cell) = match f {
                     CapForm::Value(sh) => (sh, false),
                     CapForm::FinalCell(sh) => (sh, true),
                 };
                 let mut p = at.clone();
-                p.steps.push((j, cell));
+                p.steps.push(PathStep::Cap(j, cell));
                 if !matches!(sh, Shape::Static(_)) {
                     out.push(p.clone());
                 }
+                walk(sh, &p, out);
+            }
+            for (name, sh) in methods {
+                let mut p = at.clone();
+                p.steps.push(PathStep::Method(name.clone()));
+                out.push(p.clone());
                 walk(sh, &p, out);
             }
         }
@@ -4514,10 +4565,23 @@ impl Js {
             .collect();
         for p in Js::import_paths(forms) {
             let mut v = if p.top_cell { cell_value(&captured[p.top]) } else { captured[p.top].clone() };
-            for (j, cell) in &p.steps {
+            for step in &p.steps {
                 let Abs::Ref(a) = &v else { unreachable!("a function a shape knows is a heap closure: {v:?}") };
-                let Some(HeapObj::Closure { captured, .. }) = heap.get(a) else { unreachable!("a function a shape knows is a heap closure") };
-                v = if *cell { cell_value(&captured[*j]) } else { captured[*j].clone() };
+                let Some(HeapObj::Closure { captured, props, .. }) = heap.get(a) else { unreachable!("a function a shape knows is a heap closure") };
+                v = match step {
+                    PathStep::Cap(j, true) => cell_value(&captured[*j]),
+                    PathStep::Cap(j, false) => captured[*j].clone(),
+                    PathStep::Method(name) => {
+                        let proto = props.iter().find(|p| p.key == "prototype").and_then(|p| match &p.val {
+                            PVal::Data(Abs::Ref(r)) => Some(*r),
+                            _ => None,
+                        });
+                        match proto.and_then(|r| heap.get(&r)).and_then(|o| o.own(name)).map(|p| p.val.clone()) {
+                            Some(PVal::Data(m)) => m,
+                            _ => unreachable!("a class's method a shape knows is on its prototype"),
+                        }
+                    }
+                };
             }
             out.push(v);
         }
@@ -4635,7 +4699,7 @@ impl Js {
     /// Facts of `var` (and the variables of what it captured, at `at`) when
     /// `shape` is a function of known code.
     fn known_fn_facts(&self, shape: &Shape, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, facts: &mut crate::facts::Facts, var: usize) {
-        let Shape::Fn { fid, caps, object } = shape else { return };
+        let Shape::Fn { fid, caps, object, methods } = shape else { return };
         let mut kcaps = Vec::with_capacity(caps.len());
         for (j, f) in caps.iter().enumerate() {
             let (sh, cell) = match f {
@@ -4643,7 +4707,7 @@ impl Js {
                 CapForm::FinalCell(sh) => (sh, true),
             };
             let mut p = at.clone();
-            p.steps.push((j, cell));
+            p.steps.push(PathStep::Cap(j, cell));
             let w = match sh {
                 Shape::Static(_) => 0,
                 _ => import_var[&p],
@@ -4651,7 +4715,15 @@ impl Js {
             self.known_fn_facts(sh, &p, import_var, facts, w);
             kcaps.push(crate::facts::KnownCap { cell, value: Js::known_val(sh, w) });
         }
-        let kf = crate::facts::KnownFn { fid: *fid, caps: kcaps, object: object.clone() };
+        let mut kmethods = Vec::with_capacity(methods.len());
+        for (name, sh) in methods {
+            let mut p = at.clone();
+            p.steps.push(PathStep::Method(name.clone()));
+            let w = import_var[&p];
+            self.known_fn_facts(sh, &p, import_var, facts, w);
+            kmethods.push((name.clone(), Js::known_val(sh, w)));
+        }
+        let kf = crate::facts::KnownFn { fid: *fid, caps: kcaps, object: object.clone(), methods: kmethods };
         facts.insert(var, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
     }
 
@@ -4670,7 +4742,7 @@ impl Js {
         Abs::Ref(s.alloc(HeapObj::Object {
             props: vec![Prop { key: "value".to_string(), val: PVal::Data(v), attrs: DEFAULT_ATTRS }],
             proto: Abs::Undef,
-            class: ObjClass::FinalCell,
+            class: ObjClass::FinalCell { made: None },
         }))
     }
 
@@ -4793,7 +4865,7 @@ impl Js {
         // The closure's function: its code, its captures what it is given.
         let (mut facts, caps) = self.taken_values(rfid, forms, ncap);
         let kcaps: Vec<crate::facts::KnownCap> = caps.into_iter().map(|t| crate::facts::KnownCap { cell: t.cell, value: t.value }).collect();
-        let kf = crate::facts::KnownFn { fid, caps: kcaps, object: crate::facts::FnObject { proto_as_made: false, props: vec![("?".into(), None)] } };
+        let kf = crate::facts::KnownFn { fid, caps: kcaps, object: crate::facts::FnObject { proto_as_made: false, props: vec![("?".into(), None)], parent: None }, methods: Vec::new() };
         facts.insert(me, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
         // (What the model's contract says of its parameters.)
         for (j, info) in param_facts {
@@ -4943,6 +5015,21 @@ impl Js {
             }
             _ => None,
         }
+    }
+
+    /// A runtime value the path knows is an object (or a function).
+    fn runtime_object(&self, s: &State, v: &Abs) -> bool {
+        let Abs::Dyn(RExpr::Var(x)) = v else { return false };
+        !self.facts_off
+            && s.facts.get(x).is_some_and(|i| i.types != 0 && i.types & !(crate::facts::T_OBJ | crate::facts::T_FUNC) == 0)
+    }
+
+    /// A runtime value known to be an ordinary function as made (see
+    /// `facts::Info::ordinary_fn`): a variable it was read into, its info
+    /// declared where it was read (no code changes it).
+    fn ordinary_fn_value(&self, e: &RExpr) -> bool {
+        let RExpr::Var(x) = e else { return false };
+        !self.facts_off && self.pristine("Function") && self.declared_types.borrow().get(x).is_some_and(|(_, i)| i.ordinary_fn)
     }
 
     /// Is `v` an unmodified built-in object: a standard global function or
@@ -5104,8 +5191,9 @@ impl Js {
 
     /// Is `e` a call of a standard built-in with no effect at all: `Date.now()`,
     /// `Math.random()` (its generator state is unobservable), or a `Math`
-    /// function of Numbers (`num`: variables certainly holding one)? Unread,
-    /// such a call can go.
+    /// function of Numbers (`num`: variables certainly holding one)? Or a
+    /// read with none (a typed array's geometry, an ordinary function's
+    /// property)? Unread, such a call or read can go.
     fn pure_builtin_call(
         &self,
         e: &RExpr,
@@ -5114,6 +5202,11 @@ impl Js {
     ) -> bool {
         // The geometry or buffer of a typed array the residual made itself.
         if let RExpr::Get(o, k) = e {
+            // (A property of an ordinary function as made, none an
+            // accessor but `Function.prototype`'s `caller` and `arguments`.)
+            if self.ordinary_fn_value(o) && !matches!(k.as_str(), "caller" | "arguments") {
+                return true;
+            }
             if let RExpr::Var(v) = &**o {
                 if let Some(RExpr::New(c, _)) = defs.get(v) {
                     if let RExpr::Global(g) = &**c {
@@ -5687,10 +5780,13 @@ fn lookup_prop(heap: &Heap, addr: usize, k: &str) -> Found {
 /// Does `[[Set]]` of `k` on heap object `addr` resolve without running code or
 /// consulting an unmodeled intrinsic? True when `k` is an own writable data
 /// property, or is absent all the way up a modeled chain (or shadows a
-/// writable data member of an intrinsic prototype), so the assignment just
-/// updates or creates an own data property. False for an accessor (a setter
-/// runs), a read-only property, `__proto__`, and a function's `name`/`length`.
-fn set_resolves_statically(heap: &Heap, addr: usize, k: &str) -> bool {
+/// writable data member of an intrinsic prototype, or of a runtime one known
+/// to be an ordinary function as made: `ordinary`, see
+/// `facts::Info::ordinary_fn`), so the assignment just updates or creates an
+/// own data property. False for an accessor (a setter runs), a read-only
+/// property, `__proto__`, a function's `name`/`length` and
+/// `Function.prototype`'s `caller`/`arguments`.
+fn set_resolves_statically(heap: &Heap, addr: usize, k: &str, ordinary: &dyn Fn(&RExpr) -> bool) -> bool {
     if k == "__proto__" {
         return false;
     }
@@ -5706,7 +5802,14 @@ fn set_resolves_statically(heap: &Heap, addr: usize, k: &str) -> bool {
         let proto = match o {
             HeapObj::Object { proto, .. } => proto,
             HeapObj::Closure { proto, .. } => {
-                if cur == addr && matches!(k, "name" | "length") {
+                // (A function's own `name` and `length`, not modeled, are
+                // read-only.)
+                if matches!(k, "name" | "length") {
+                    return false;
+                }
+                // (`Function.prototype`'s `caller` and `arguments` are
+                // accessors: their setter throws for a strict function.)
+                if *proto == INTRINSIC_PROTO && matches!(k, "caller" | "arguments") {
                     return false;
                 }
                 proto
@@ -5714,11 +5817,12 @@ fn set_resolves_statically(heap: &Heap, addr: usize, k: &str) -> bool {
             _ => return false,
         };
         match proto {
-            // The intrinsic prototypes' members (other than `__proto__`) are
-            // writable data properties, so an assignment shadows them.
+            // The intrinsic prototypes' members (other than `__proto__`, and
+            // `Function.prototype`'s above) are writable data properties, so
+            // an assignment shadows them.
             Abs::Undef | Abs::Null => return true,
             Abs::Ref(p) => cur = *p,
-            Abs::Dyn(_) => return false,
+            Abs::Dyn(e) => return ordinary(e) && !matches!(k, "name" | "length" | "caller" | "arguments"),
             other => panic!("malformed [[Prototype]] {other:?}"),
         }
     }
@@ -7052,7 +7156,7 @@ impl Js {
             Instr::PushBigInt(d) => self.push(s, Abs::Dyn(RExpr::BigInt(d.clone()))),
             Instr::MarkClass => {
                 if let Some(Abs::Ref(c)) = s.top().ostack.last().cloned() {
-                    if matches!(s.heap.get(&c), Some(HeapObj::Closure { fid, .. }) if self.fn_class_source[*fid]) {
+                    if matches!(s.heap.get(&c), Some(HeapObj::Closure { fid, .. }) if self.fn_class_source[*fid].is_some()) {
                         if let Some(objs) = class_objects(&s.heap, c) {
                             self.class_snapshots.borrow_mut().insert(c, objs);
                         }
@@ -7268,7 +7372,7 @@ impl Js {
                 if let Abs::Ref(a) = s.top().locals[*slot] {
                     if let Some(HeapObj::Object { props, class: class @ ObjClass::Ordinary, .. }) = s.heap.get_mut(&a) {
                         if props.len() == 1 && props[0].key == "value" {
-                            *class = ObjClass::FinalCell;
+                            *class = ObjClass::FinalCell { made: None };
                         }
                     }
                 }
@@ -7871,7 +7975,7 @@ impl Js {
                                 if k == "prototype" {
                                     self.ensure_prototype(s, addr);
                                 }
-                                set_resolves_statically(&s.heap, addr, k)
+                                set_resolves_statically(&s.heap, addr, k, &|e| self.ordinary_fn_value(e))
                             } =>
                     {
                         let v = self.emit_if_maythrow(s, pc, 0, v, out);
@@ -8385,8 +8489,10 @@ impl Js {
                     (_, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef) => {}
                     // (Also a standard built-in object, unmodified: `class C
                     // extends Map`. Its members are read at runtime.)
+                    // (Or a runtime value known to be an object: what the
+                    // chain holds past it is read at runtime.)
                     (Abs::Ref(a), p)
-                        if (matches!(p, Abs::Null | Abs::Ref(_)) || self.builtin_object(p))
+                        if (matches!(p, Abs::Null | Abs::Ref(_)) || self.builtin_object(p) || self.runtime_object(s, p))
                             && matches!(&s.heap[a], HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }) =>
                     {
                         if let Abs::Ref(p) = &proto {
@@ -11177,38 +11283,14 @@ impl Js {
             HeapObj::Closure { captured, props, .. } => (props, &kids[kids.len() - 1], captured.len()),
             _ => return,
         };
-        // Assignment defines an own data property exactly when nothing up the
-        // prototype chain intercepts it (a setter or a read-only property).
-        // The chain is checked in its final modeled state, which is a superset
-        // of whatever the runtime chain holds while this is being built.
+        // (Assignment defines an own data property exactly when nothing up
+        // the prototype chain intercepts it: see `assignment_defines`.)
         let proto = match obj {
             HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto,
             HeapObj::Array(_) => &INTRINSIC_PROTO,
             _ => unreachable!(),
         };
-        let chain_clear = |key: &str| -> bool {
-            let mut cur = proto.clone();
-            for _ in 0..10_000 {
-                match cur {
-                    Abs::Undef => return true,
-                    Abs::Null => return true,
-                    Abs::Ref(p) => match &heap[&p] {
-                        o @ (HeapObj::Object { .. } | HeapObj::Closure { .. }) => {
-                            if let Some(pr) = o.own(key) {
-                                return matches!(pr.val, PVal::Data(_)) && pr.attrs & WRITABLE != 0;
-                            }
-                            cur = match o {
-                                HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto.clone(),
-                                _ => unreachable!(),
-                            };
-                        }
-                        _ => return false,
-                    },
-                    _ => return false,
-                }
-            }
-            false
-        };
+        let chain_clear = |key: &str| self.assignment_defines(heap, matches!(obj, HeapObj::Closure { .. }), proto, key);
         let has_caps = matches!(obj, HeapObj::Closure { captured, .. } if !captured.is_empty());
         let mut k = skip;
         // Consecutive definitions go out as one `Object.defineProperties`
@@ -11289,6 +11371,46 @@ impl Js {
                 });
             }
         }
+    }
+
+    /// Does assigning `key` to an object without it (a function's when
+    /// `function`) whose [[Prototype]] is `proto` define an own data
+    /// property: nothing up the chain intercepts it (a setter or a read-only
+    /// property)? The chain is checked in its final modeled state, which is
+    /// a superset of whatever the runtime chain holds while it is built.
+    fn assignment_defines(&self, heap: &Heap, function: bool, proto: &Abs, key: &str) -> bool {
+        // (A function's own `name` and `length` are read-only, and
+        // `Function.prototype`'s `caller` and `arguments` accessors.)
+        let fn_key = matches!(key, "name" | "length" | "caller" | "arguments");
+        if fn_key && function {
+            return false;
+        }
+        let mut cur = proto.clone();
+        for _ in 0..10_000 {
+            match cur {
+                Abs::Undef => return true,
+                Abs::Null => return true,
+                // (A runtime ordinary function: see `set_resolves_statically`.)
+                Abs::Dyn(e) => return self.ordinary_fn_value(&e) && !fn_key,
+                Abs::Ref(p) => match &heap[&p] {
+                    o @ (HeapObj::Object { .. } | HeapObj::Closure { .. }) => {
+                        if let Some(pr) = o.own(key) {
+                            return matches!(pr.val, PVal::Data(_)) && pr.attrs & WRITABLE != 0;
+                        }
+                        if fn_key && matches!(o, HeapObj::Closure { .. }) {
+                            return false;
+                        }
+                        cur = match o {
+                            HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto.clone(),
+                            _ => unreachable!(),
+                        };
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// A fresh arguments object of `elems` (sloppy or strict), from a residual
@@ -13631,7 +13753,7 @@ impl Js {
                 }
                 // `Object.assign` assigns (setters on the target run): only
                 // when every key assigns plainly.
-                if !all.iter().all(|(k, _)| set_resolves_statically(&s.heap, t, k)) {
+                if !all.iter().all(|(k, _)| set_resolves_statically(&s.heap, t, k, &|e| self.ordinary_fn_value(e))) {
                     return None;
                 }
                 for (k, v) in all {
@@ -15592,10 +15714,13 @@ impl Js {
     }
 
     /// Materialize the class whose constructor is at `addr` from its source
-    /// (`RExpr::ClassSrc`) when its objects are as its definition left them
-    /// (see `class_snapshots`) and none of them is materialized yet: its
-    /// prototype and member functions are then read from it. `false` when
-    /// it is not.
+    /// (`RExpr::ClassSrc`, passed the constructor's captures its source
+    /// names: `FuncDef::class_source`) when its objects are as its
+    /// definition left them (see `class_snapshots`), but for static
+    /// properties the constructor got since, and none of them is
+    /// materialized yet: its prototype and member functions are then read
+    /// from it, and those static properties written on it. `false` when it
+    /// is not.
     #[allow(clippy::too_many_arguments)]
     fn class_from_source(
         &self,
@@ -15605,6 +15730,7 @@ impl Js {
         fid: usize,
         heap: &Heap,
         shells: &mut Vec<Op>,
+        fills: &mut Vec<Op>,
         seen: &mut HashMap<usize, usize>,
     ) -> bool {
         let Some(objs) = self.class_snapshots.borrow().get(&addr).cloned() else {
@@ -15629,8 +15755,22 @@ impl Js {
             };
             now.is_some_and(|now| unescape(then) == unescape(now))
         };
+        // (The constructor: as it was made, and the properties added since,
+        // after those.)
+        let (ctor_now, added): (Option<HeapObj>, Vec<Prop>) = match (&objs[0].1, heap.get(&addr)) {
+            (HeapObj::Closure { props: then, .. }, Some(now @ HeapObj::Closure { props, .. }))
+                if props.len() > then.len() && props.iter().skip(then.len()).all(|p| !then.iter().any(|q| q.key == p.key)) =>
+            {
+                let mut c = now.clone();
+                let HeapObj::Closure { props: cp, .. } = &mut c else { unreachable!() };
+                let added = cp.split_off(then.len());
+                (Some(c), added)
+            }
+            (_, now) => (now.cloned(), Vec::new()),
+        };
         let pending = self.pending_proto.get();
-        if !objs.iter().all(|(a, ob)| same(ob, heap.get(a))) || objs.iter().skip(1).any(|(a, _)| seen.contains_key(a) && pending != Some(*a)) {
+        let as_made = objs.iter().enumerate().all(|(i, (a, ob))| if i == 0 { same(ob, ctor_now.as_ref()) } else { same(ob, heap.get(a)) });
+        if !as_made || objs.iter().skip(1).any(|(a, _)| seen.contains_key(a) && pending != Some(*a)) {
             if env_flag!("CLASS_DEBUG") {
                 for (a, ob) in &objs {
                     if !same(ob, heap.get(a)) {
@@ -15646,18 +15786,58 @@ impl Js {
         let parent = match (o, &self.fn_kinds[fid]) {
             (HeapObj::Closure { .. }, FnKind::ClassCtor { derived: true }) if extends_null => Some(Box::new(RExpr::Null)),
             (HeapObj::Closure { proto, .. }, FnKind::ClassCtor { derived: true }) => {
-                let mut no_fills = Vec::new();
-                let r = self.mat_value(proto, heap, shells, &mut no_fills, seen);
+                // (Made aside: when the parent's fills would have to come
+                // first, it is not made from source, and nothing of it was
+                // made here.)
+                let (mut parent_seen, mut parent_shells, mut no_fills) = (seen.clone(), Vec::new(), Vec::new());
+                let r = self.mat_value(proto, heap, &mut parent_shells, &mut no_fills, &mut parent_seen);
                 if !no_fills.is_empty() {
-                    // (The parent's fills would have to come first: not
-                    // from source then.)
                     return false;
                 }
+                shells.extend(parent_shells);
+                *seen = parent_seen;
                 Some(Box::new(r))
             }
             _ => None,
         };
-        shells.push(Op::Assign { var: dst, expr: RExpr::ClassSrc { fid, parent } });
+        // (The variables its source names: the constructor's captures. The
+        // class reads none of them while it is made: no computed key, no
+        // static initializer; what a cell holds may be filled after it. A
+        // value passed as is (a variable no code assigns, a final cell's
+        // value) is one made before it: none reaching an object being made,
+        // which may be filled later; such a final cell is passed as the
+        // cell.)
+        let HeapObj::Closure { captured, .. } = o else { unreachable!("a class constructor is a closure") };
+        let which = self.fn_class_source[fid].clone().expect("a class made from its source");
+        let in_progress = |v: &Abs| match v {
+            Abs::Ref(r) => {
+                let mut reach = std::collections::HashSet::new();
+                Js::reachable(heap, *r, &mut reach);
+                let making = self.mat_in_progress.borrow();
+                reach.contains(&addr) || reach.iter().any(|x| making.contains(x))
+            }
+            _ => false,
+        };
+        let cells = &self.fn_cell_captures[fid];
+        if which.iter().any(|&i| !cells.get(i).copied().unwrap_or(false) && in_progress(&captured[i])) {
+            return false;
+        }
+        let mut caps = Vec::with_capacity(which.len());
+        let mut unboxed = Vec::with_capacity(which.len());
+        for &i in &which {
+            let cell = cells.get(i).copied().unwrap_or(false);
+            match Js::final_cell_value(heap, &captured[i]).filter(|v| cell && !in_progress(v)) {
+                Some(v) => {
+                    caps.push(self.mat_value(&v, heap, shells, fills, seen));
+                    unboxed.push(true);
+                }
+                None => {
+                    caps.push(self.mat_value(&captured[i], heap, shells, fills, seen));
+                    unboxed.push(false);
+                }
+            }
+        }
+        shells.push(Op::Assign { var: dst, expr: RExpr::ClassSrc { fid, parent, caps, unboxed } });
         let p = objs[1].0;
         let pvar = Js::escape_var(p);
         seen.insert(p, pvar);
@@ -15666,8 +15846,10 @@ impl Js {
         }
         shells.push(Op::Eval { dst: pvar, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(dst)), key: "prototype".into(), kind: 0 } });
         for (holder, var, skip) in [(addr, dst, "prototype"), (p, pvar, "constructor")] {
-            let props = match &heap[&holder] {
-                HeapObj::Closure { props, .. } | HeapObj::Object { props, .. } => props.clone(),
+            // (What the definition made: the constructor without the static
+            // properties added since, written below.)
+            let props = match if holder == addr { ctor_now.as_ref() } else { heap.get(&holder) } {
+                Some(HeapObj::Closure { props, .. } | HeapObj::Object { props, .. }) => props.clone(),
                 _ => Vec::new(),
             };
             for pr in props.iter().filter(|pr| pr.key != skip) {
@@ -15683,6 +15865,41 @@ impl Js {
                             shells.push(Op::Eval { dst: mv, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(var)), key: pr.key.clone(), kind } });
                         }
                     }
+                }
+            }
+        }
+        // (The static properties the class got after its definition.)
+        let HeapObj::Closure { proto, .. } = o else { unreachable!("a class constructor is a closure") };
+        for (i, pr) in added.iter().enumerate() {
+            match &pr.val {
+                PVal::Data(v) => {
+                    let val = self.mat_value(v, heap, shells, fills, seen);
+                    if pr.attrs == DEFAULT_ATTRS && self.assignment_defines(heap, true, proto, &pr.key) {
+                        fills.push(Op::SetProp { obj: RExpr::Var(dst), key: pr.key.clone(), val });
+                        continue;
+                    }
+                    let desc = vec![
+                        ("value".to_string(), val),
+                        ("writable".to_string(), RExpr::Bool(pr.attrs & WRITABLE != 0)),
+                        ("enumerable".to_string(), RExpr::Bool(pr.attrs & ENUMERABLE != 0)),
+                        ("configurable".to_string(), RExpr::Bool(pr.attrs & CONFIGURABLE != 0)),
+                    ];
+                    let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
+                    let call = RExpr::Call(Box::new(define), vec![RExpr::Var(dst), RExpr::Str(pr.key.clone()), RExpr::ObjectLit(desc)]);
+                    fills.push(Op::Eval { dst: self.aux_var(2, addr, 1000 + i), expr: call });
+                }
+                PVal::Accessor { get, set } => {
+                    self.escaped_accessors.set(true);
+                    let (g, st) = (self.mat_value(get, heap, shells, fills, seen), self.mat_value(set, heap, shells, fills, seen));
+                    let desc = vec![
+                        ("get".to_string(), g),
+                        ("set".to_string(), st),
+                        ("enumerable".to_string(), RExpr::Bool(pr.attrs & ENUMERABLE != 0)),
+                        ("configurable".to_string(), RExpr::Bool(pr.attrs & CONFIGURABLE != 0)),
+                    ];
+                    let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
+                    let call = RExpr::Call(Box::new(define), vec![RExpr::Var(dst), RExpr::Str(pr.key.clone()), RExpr::ObjectLit(desc)]);
+                    fills.push(Op::Eval { dst: self.aux_var(2, addr, 1000 + i), expr: call });
                 }
             }
         }
@@ -15954,7 +16171,7 @@ impl Js {
             o @ HeapObj::Closure { fid, captured, once, .. } => {
                 let (o, fid, captured, once) = (o.clone(), *fid, captured.clone(), *once);
                 // A class as its definition left it: made from its source.
-                if self.fn_class_source[fid] && self.class_from_source(dst, addr, &o, fid, heap, shells, seen) {
+                if self.fn_class_source[fid].is_some() && self.class_from_source(dst, addr, &o, fid, heap, shells, fills, seen) {
                     // (A component tree root's `render`: see `react`.)
                     self.react_class_made(dst, addr, heap, shells, fills, seen);
                     return;
@@ -16276,15 +16493,16 @@ impl Js {
         let heap = s.heap.clone();
         let (root, made) = self.materialize_value_made(&Abs::Ref(addr), &heap, out);
         self.react_note_escape(&heap, &made);
-        // (A runtime function of known code and a module handle are their
-        // runtime values already, materialized as them: what is known of them,
-        // and of what they hold, stays.)
         // What runtime code can reach now is what was made of it: the
         // objects materialized (a runtime function of known code and a module
         // handle are their runtime values already; a capture its function is
         // not passed, a final cell passed as its value and the parts a
-        // model's value owns are made of nothing here).
-        let reach: std::collections::HashSet<usize> = made.keys().copied().collect();
+        // model's value owns are made of nothing here). A final cell made
+        // stays as it is: no code writes it (the residual's own code reads
+        // its `value`, which was written for the last time), though what it
+        // holds may be reached.
+        let final_cell = |a: &usize| matches!(heap.get(a), Some(HeapObj::Object { class: ObjClass::FinalCell { .. }, .. }));
+        let reach: std::collections::HashSet<usize> = made.keys().copied().filter(|a| !final_cell(a)).collect();
         for f in &mut s.frames {
             for v in f.values_mut() {
                 invalidate_abs(v, &reach);
@@ -16322,8 +16540,8 @@ impl Js {
         // (A final cell's value is a fact of its runtime variable: no code
         // can change it.)
         if !self.facts_off {
-            for a in &reach {
-                let Some(HeapObj::Object { props, class: ObjClass::FinalCell, .. }) = heap.get(a) else { continue };
+            for a in made.keys() {
+                let Some(HeapObj::Object { props, class: ObjClass::FinalCell { .. }, .. }) = heap.get(a) else { continue };
                 let Some(PVal::Data(v)) = props.first().map(|p| &p.val) else { continue };
                 let e = match v {
                     Abs::Ref(c) if reach.contains(c) || s.escaped.contains(c) => RExpr::Var(Js::escape_var(*c)),
@@ -16337,8 +16555,14 @@ impl Js {
                 self.pending_fixed.borrow_mut().insert(var, fixed);
             }
         }
-        s.escaped.extend(reach.iter().copied());
-        escaped.extend(reach);
+        // (A final cell made is that object from now on.)
+        for (a, var) in &made {
+            if let Some(HeapObj::Object { class: ObjClass::FinalCell { made }, .. }) = s.heap.get_mut(a) {
+                *made = Some(*var);
+            }
+        }
+        s.escaped.extend(made.keys().copied());
+        escaped.extend(made.keys().copied());
         root
     }
 
@@ -16487,6 +16711,7 @@ impl Js {
         match heap.get(&addr)? {
             HeapObj::Closure { ident: Some(v), .. } => Some(RExpr::Var(*v)),
             HeapObj::Builtin { kind, data } if kind == react::MODULE => Some(react::module_value(data)),
+            HeapObj::Object { class: ObjClass::FinalCell { made: Some(v) }, .. } => Some(RExpr::Var(*v)),
             _ => None,
         }
     }
@@ -18467,7 +18692,12 @@ fn visit_rexpr(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
             visit_rexpr(recv, f);
         }
         RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| visit_rexpr(x, f)),
-        RExpr::ClassSrc { parent: Some(p), .. } => visit_rexpr(p, f),
+        RExpr::ClassSrc { parent, caps, .. } => {
+            if let Some(p) = parent {
+                visit_rexpr(p, f);
+            }
+            caps.iter().for_each(|x| visit_rexpr(x, f));
+        }
         _ => {}
     }
 }
@@ -18693,10 +18923,13 @@ fn fmt_rexpr(e: &RExpr) -> String {
         RExpr::BigInt(d) => format!("{d}n"),
         RExpr::Hole => String::new(),
         RExpr::Verbatim(t, _) => format!("({t})"),
-        RExpr::ClassSrc { fid, parent } => match parent {
-            Some(p) => format!("(class:{fid} extends {})", fmt_rexpr(p)),
-            None => format!("(class:{fid})"),
-        },
+        RExpr::ClassSrc { fid, parent, caps, .. } => {
+            let caps = if caps.is_empty() { String::new() } else { format!("[{}]", caps.iter().map(fmt_rexpr).collect::<Vec<_>>().join(", ")) };
+            match parent {
+                Some(p) => format!("(class:{fid}{caps} extends {})", fmt_rexpr(p)),
+                None => format!("(class:{fid}{caps})"),
+            }
+        }
         RExpr::OwnMember { obj, key, kind } => format!("{}.{key}#{kind}", fmt_rexpr(obj)),
         RExpr::NewFn { rfid } => format!("__mk{rfid}()"),
         RExpr::Await(e) => format!("(await {})", fmt_rexpr(e)),
@@ -18807,9 +19040,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -18872,9 +19106,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -18918,9 +19153,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -18989,9 +19225,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19042,9 +19279,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19093,9 +19331,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19141,9 +19380,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19160,9 +19400,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19190,9 +19431,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19239,9 +19481,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19295,9 +19538,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19314,9 +19558,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19349,9 +19594,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19494,9 +19740,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19576,9 +19823,10 @@ mod tests {
             mapped_arguments: false,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: vec![],
             proto_methods: vec![],
+            this_reads: None,
             kind: FnKind::Normal,
             is_async: false,
             strict: false,

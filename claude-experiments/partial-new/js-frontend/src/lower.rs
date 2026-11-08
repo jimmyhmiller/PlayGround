@@ -158,25 +158,151 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
     Ok(c.finish_with_sources())
 }
 
-/// The names a script passes `__optimizeReactComponentTree` (React's model:
-/// see `Compiler::react_roots`).
+/// How a function with `params` and `body` uses its own `this` (see
+/// `FuncDef::this_reads`): nested functions have their own; arrows share it.
+fn this_reads_of(params: &[ast::Pat], body: &ArrowBody) -> Option<Vec<String>> {
+    use swc_ecma_visit::{Visit, VisitWith};
+    #[derive(Default)]
+    struct Uses {
+        names: BTreeSet<String>,
+        other: bool,
+    }
+    fn this_member(e: &ast::Expr) -> bool {
+        matches!(e, ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::This(_)))
+    }
+    impl Visit for Uses {
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+        fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+            self.other = true;
+        }
+        fn visit_super_prop_expr(&mut self, _: &ast::SuperPropExpr) {
+            self.other = true;
+        }
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            if matches!(&*m.obj, ast::Expr::This(_)) {
+                match &m.prop {
+                    ast::MemberProp::Ident(i) => {
+                        self.names.insert(i.sym.to_string());
+                    }
+                    _ => self.other = true,
+                }
+                return;
+            }
+            m.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            match &a.left {
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) if matches!(&*m.obj, ast::Expr::This(_)) => self.other = true,
+                // (A pattern target writes what it names.)
+                ast::AssignTarget::Pat(p) => {
+                    let mut inner = Uses::default();
+                    p.visit_with(&mut inner);
+                    if inner.other || !inner.names.is_empty() {
+                        self.other = true;
+                    }
+                }
+                _ => {}
+            }
+            a.visit_children_with(self);
+        }
+        fn visit_for_head(&mut self, h: &ast::ForHead) {
+            // (A loop head's pattern writes what it names.)
+            if let ast::ForHead::Pat(p) = h {
+                let mut inner = Uses::default();
+                p.visit_with(&mut inner);
+                if inner.other || !inner.names.is_empty() {
+                    self.other = true;
+                }
+            }
+            h.visit_children_with(self);
+        }
+        fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+            if this_member(&u.arg) {
+                self.other = true;
+            }
+            u.visit_children_with(self);
+        }
+        fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+            if u.op == ast::UnaryOp::Delete && this_member(&u.arg) {
+                self.other = true;
+            }
+            u.visit_children_with(self);
+        }
+    }
+    let mut v = Uses::default();
+    for p in params {
+        p.visit_with(&mut v);
+    }
+    match body {
+        ArrowBody::Block(s) => s.iter().for_each(|st| st.visit_with(&mut v)),
+        ArrowBody::BlockOwned(s) => s.iter().for_each(|st| st.visit_with(&mut v)),
+        ArrowBody::Expr(e) => e.visit_with(&mut v),
+        ArrowBody::Fields(..) => return None,
+    }
+    (!v.other).then(|| v.names.into_iter().collect())
+}
+
+/// The classes React's model may need modeled (see
+/// `Compiler::react_roots`): the names a script passes
+/// `__optimizeReactComponentTree`, and those of classes it makes elements of
+/// (`createElement(Name, ...)`) whose definition may be a simple class's
+/// (see `class_may_be_simple`).
 fn react_root_names(module: &ast::Module) -> HashSet<String> {
-    struct Roots(HashSet<String>);
-    impl swc_ecma_visit::Visit for Roots {
+    #[derive(Default)]
+    struct Names {
+        roots: HashSet<String>,
+        types: HashSet<String>,
+        simple_classes: HashSet<String>,
+    }
+    impl swc_ecma_visit::Visit for Names {
         fn visit_call_expr(&mut self, c: &ast::CallExpr) {
             if let ast::Callee::Expr(e) = &c.callee {
-                if matches!(&**e, ast::Expr::Ident(i) if &*i.sym == "__optimizeReactComponentTree") {
-                    if let Some(ast::Expr::Ident(a)) = c.args.first().map(|a| &*a.expr) {
-                        self.0.insert(a.sym.to_string());
+                let first = c.args.first().map(|a| &*a.expr);
+                match (&**e, first) {
+                    (ast::Expr::Ident(i), Some(ast::Expr::Ident(a))) if &*i.sym == "__optimizeReactComponentTree" => {
+                        self.roots.insert(a.sym.to_string());
                     }
+                    (ast::Expr::Member(m), Some(ast::Expr::Ident(a))) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "createElement") => {
+                        self.types.insert(a.sym.to_string());
+                    }
+                    _ => {}
                 }
             }
             swc_ecma_visit::VisitWith::visit_children_with(c, self);
         }
+        fn visit_class_decl(&mut self, d: &ast::ClassDecl) {
+            if class_may_be_simple(&d.class) {
+                self.simple_classes.insert(d.ident.sym.to_string());
+            }
+            swc_ecma_visit::VisitWith::visit_children_with(d, self);
+        }
     }
-    let mut r = Roots(HashSet::new());
+    let mut r = Names::default();
     swc_ecma_visit::VisitWith::visit_with(module, &mut r);
-    r.0
+    let mut out = r.roots;
+    out.extend(r.types.intersection(&r.simple_classes).cloned());
+    out
+}
+
+/// A class whose definition may be React's simple class (the specializer
+/// decides: see the engine's `js/react.rs`): no instance fields, no
+/// constructor or one of nothing but `super(...)`, no lifecycle method.
+fn class_may_be_simple(c: &ast::Class) -> bool {
+    const LIFECYCLE: &[&str] = &[
+        "componentWillMount", "UNSAFE_componentWillMount", "componentDidMount", "componentWillReceiveProps", "UNSAFE_componentWillReceiveProps",
+        "shouldComponentUpdate", "componentWillUpdate", "UNSAFE_componentWillUpdate", "getSnapshotBeforeUpdate", "componentDidUpdate",
+        "componentWillUnmount", "componentDidCatch", "getChildContext",
+    ];
+    c.super_class.is_some()
+        && c.body.iter().all(|m| match m {
+            ast::ClassMember::Method(m) => !matches!(&m.key, ast::PropName::Ident(i) if LIFECYCLE.contains(&&*i.sym)),
+            ast::ClassMember::Constructor(k) => k.body.as_ref().is_some_and(|b| {
+                b.stmts.iter().all(|st| matches!(st, ast::Stmt::Expr(e) if matches!(&*e.expr, ast::Expr::Call(c) if matches!(c.callee, ast::Callee::Super(_)))))
+            }),
+            ast::ClassMember::Empty(_) => true,
+            _ => false,
+        })
 }
 
 /// Constructs that are not modeled at all, rejected up front (rather than
@@ -224,6 +350,10 @@ const PRELUDE: &str = include_str!("prelude.js");
 /// React's rendering as code the specializer runs (`LowerOpts::react`; see
 /// `react_model.js`).
 const REACT_MODEL: &str = include_str!("react_model.js");
+
+/// React's model function deciding whether a class extends React's
+/// `Component` as the specializer knows it (see `Lowerer::lower_class`).
+const REACT_EXTENDS_COMPONENT: &str = "__pe_react_extends_component";
 
 /// Does this body begin with a `"use strict"` directive?
 fn has_use_strict(stmts: &[ast::Stmt]) -> bool {
@@ -471,6 +601,14 @@ enum PrivKind {
     Field,
     Method,
     Accessor { get: bool, set: bool },
+}
+
+/// What a class made from its source names (see `Lowerer::class_source`):
+/// globals, and the variables the residual passes it, each with whether it
+/// is a cell.
+struct ClassSource {
+    globals: BTreeSet<String>,
+    vars: Vec<(String, bool)>,
 }
 
 /// What lowering a class constructor needs to know.
@@ -776,9 +914,10 @@ impl Compiler {
                 mapped_arguments,
                 script_globals: if self.decls[i].module_body.is_some() { std::mem::take(&mut self.script_decls) } else { vec![] },
                 script_entry: if self.decls[i].module_body.is_some() { self.script_entry.clone() } else { None },
-                class_source: false,
+                class_source: None,
                 cell_captures: vec![],
                 proto_methods: vec![],
+                this_reads: None,
                 kind: if self.decls[i].function.as_ref().is_some_and(|f| f.is_generator) {
                     FnKind::Generator
                 } else {
@@ -1835,11 +1974,41 @@ impl Compiler {
     /// static fields. Inside the class, its name is a binding to the
     /// constructor; methods find `super` through their home object.
     fn lower_class(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx) -> R<Expr> {
-        // (Decided in the enclosing scope, before the class's own.)
-        let source_globals = self.class_source_globals(class, name, ctx);
         let react_root = name.is_some_and(|n| self.react_roots.as_ref().is_some_and(|r| r.contains(n)));
-        if source_globals.is_none() && !react_root {
-            if let Some(e) = self.class_at_runtime(class, name, ctx)? {
+        // A class modeled for React's sake (see `react_root_names`) extends
+        // React's `Component`: modeled when the specializer knows its parent
+        // is that (`__pe_react_extends_component`, decided as it runs), else
+        // made at runtime from its source, as any other class. (Its heritage
+        // evaluated once, for either.)
+        if react_root {
+            if let Some(sc) = &class.super_class {
+                let h = ctx.fresh_slot();
+                let heritage = self.lower_expr(sc, ctx)?;
+                if let Some(runtime) = self.class_at_runtime(class, name, ctx, Some(Expr::Var(h)))? {
+                    let modeled = self.lower_class_with(class, name, ctx, true, Some(Expr::Var(h)))?;
+                    let guard = *self.name_to_fid.get(REACT_EXTENDS_COMPONENT).expect("--react adds the model of React");
+                    let r = ctx.fresh_slot();
+                    let test = Expr::Call(Box::new(Expr::Func(guard)), vec![Expr::Var(h)]);
+                    let stmts = vec![Stmt::Let(h, heritage), Stmt::If(test, vec![Stmt::Let(r, modeled)], vec![Stmt::Let(r, runtime)])];
+                    return Ok(Expr::Seq(stmts, Box::new(Expr::Var(r))));
+                }
+                return self.lower_class_with(class, name, ctx, true, Some(Expr::Seq(vec![Stmt::Let(h, heritage)], Box::new(Expr::Var(h)))));
+            }
+        }
+        self.lower_class_with(class, name, ctx, react_root, None)
+    }
+
+    /// `lower_class`: `modeled`, a class modeled (as one the residual may
+    /// make from its source, `class_source`); else made at runtime when it
+    /// can be (`class_at_runtime`). `heritage`: its parent's expression,
+    /// when evaluated before (else its own).
+    fn lower_class_with(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx, modeled: bool, heritage: Option<Expr>) -> R<Expr> {
+        // (Decided in the enclosing scope, before the class's own. A class
+        // modeled for React's sake is made from its source as a class made
+        // at runtime would be: see `class_at_runtime`.)
+        let source = self.class_source(class, name, ctx, modeled);
+        if source.is_none() && !modeled {
+            if let Some(e) = self.class_at_runtime(class, name, ctx, None)? {
                 return Ok(e);
             }
         }
@@ -1848,7 +2017,10 @@ impl Compiler {
         ctx.push();
         let derived = class.super_class.is_some();
         if let Some(sc) = &class.super_class {
-            let e = self.lower_expr(sc, ctx)?;
+            let e = match heritage {
+                Some(h) => h,
+                None => self.lower_expr(sc, ctx)?,
+            };
             let slot = ctx.declare_boxed("%super", false);
             stmts.push(Stmt::Let(slot, e));
         }
@@ -1980,6 +2152,11 @@ impl Compiler {
         if derived {
             opts.extra_free.push("%super".into());
         }
+        // (The variables its source names, which the residual passes it from
+        // the constructor's captures: see `FuncDef::class_source`.)
+        if let Some(src) = &source {
+            opts.extra_free.extend(src.vars.iter().map(|(n, _)| n.clone()));
+        }
         let class_slot = ctx.declare_boxed("%class", false);
         let (params, body): (Vec<ast::Pat>, Vec<ast::Stmt>) = match ctor {
             Some(c) => {
@@ -2000,6 +2177,9 @@ impl Compiler {
             // capture the class and derive the prototype in the body.)
             self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, opts)?
         };
+        let source_caps: Option<Vec<usize>> = source.as_ref().map(|src| {
+            src.vars.iter().map(|(n, _)| caps.iter().position(|(c, _)| c == n).expect("the constructor captures what its class's source names")).collect()
+        });
         let caps = self.capture_exprs(&caps, ctx)?;
         stmts.push(Stmt::Let(class_slot, Expr::Closure(fid, caps)));
         let ctor_fid = fid;
@@ -2197,8 +2377,14 @@ impl Compiler {
         ctx.pop();
         // A class the residual may make from its source: remembered as its
         // definition leaves it (see `Instr::MarkClass`).
-        if let Some(globals) = source_globals {
+        if let (Some(ClassSource { globals, vars }), Some(source_caps)) = (source, source_caps) {
             let mut c = class.clone();
+            // (Its variables in cells are read as `x.value`: rewritten where
+            // it is made, for those passed as cells, see `RExpr::ClassSrc`.)
+            let cells: BTreeSet<String> = vars.iter().filter(|(_, cell)| *cell).map(|(n, _)| n.clone()).collect();
+            if !crate::source_mode::class_with_cells(&mut c.clone(), &cells) {
+                return Ok(Expr::Seq(stmts, Box::new(Expr::Var(class_slot))));
+            }
             if c.super_class.is_some() {
                 c.super_class = Some(Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(
                     crate::source_mode::PARENT_PLACEHOLDER.into(),
@@ -2207,15 +2393,15 @@ impl Compiler {
             }
             let name = name.map(|n| ast::Ident::new_no_ctxt(n.into(), Default::default()));
             let i = ctor_fid - self.decls.len();
-            self.lifted_sources[i] = Some(FnSource { node: FnNode::Class { class: c, name, hint }, captures: vec![], globals, strict: true, rerun: false });
-            self.lifted[i].class_source = true;
+            self.lifted_sources[i] = Some(FnSource { node: FnNode::Class { class: c, name, hint }, captures: vars, globals, strict: true, rerun: false });
+            self.lifted[i].class_source = Some(source_caps);
             return Ok(Expr::Seq(stmts, Box::new(Expr::MarkClass(Box::new(Expr::Var(class_slot))))));
         }
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(class_slot))))
     }
 
     /// A class the residual cannot make from its source later (see
-    /// `class_source_globals`: it has computed keys, private members, static
+    /// `class_source`: it has computed keys, private members, static
     /// fields or blocks) made from its source here, at runtime, where the
     /// original makes it: then its heritage, computed keys and static
     /// initializers run as the original's do. Its heritage and the
@@ -2225,8 +2411,8 @@ impl Compiler {
     /// `None` when it has decorators, names `arguments` or an assigned
     /// variable of an enclosing function, uses `this`, `super`,
     /// `arguments` or `new.target` in a computed key, or cannot be
-    /// printed as is.
-    fn class_at_runtime(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx) -> R<Option<Expr>> {
+    /// printed as is. `heritage_value`: its parent, when evaluated before.
+    fn class_at_runtime(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx, heritage_value: Option<Expr>) -> R<Option<Expr>> {
         if std::env::var_os("PE_NO_RUNTIME_CLASS").is_some() || !class.decorators.is_empty() {
             return Ok(None);
         }
@@ -2346,7 +2532,10 @@ impl Compiler {
         let mut args = Vec::new();
         if let Some(h) = &heritage {
             params.push(crate::source_mode::PARENT_PLACEHOLDER.to_string());
-            args.push(self.lower_expr(h, ctx)?);
+            args.push(match heritage_value {
+                Some(v) => v,
+                None => self.lower_expr(h, ctx)?,
+            });
         }
         for n in &locals {
             params.push(n.clone());
@@ -2361,12 +2550,16 @@ impl Compiler {
         Ok(Some(Expr::Call(Box::new(Expr::Verbatim(wrapper, globals)), args)))
     }
 
-    /// The globals a class names when the residual can make it from its
-    /// source: it refers to nothing of the enclosing functions but its
-    /// heritage (which the residual supplies), has no private members, no
-    /// static fields or blocks and no computed keys (evaluated when the
-    /// class is made), and no decorators. `None` otherwise.
-    fn class_source_globals(&self, class: &ast::Class, name: Option<&str>, ctx: &FnCtx) -> Option<BTreeSet<String>> {
+    /// What a class names when the residual can make it from its source:
+    /// it has no private members, no static fields or blocks and no
+    /// computed keys (evaluated when the class is made), and no decorators,
+    /// and refers to nothing of the enclosing functions but its heritage
+    /// (which the residual supplies) and, with `locals`, variables the
+    /// residual passes it as `class_at_runtime` does: a variable in a cell
+    /// (the cell), or one nothing assigns and that is initialized (its
+    /// value). Its globals, and those variables in order, each with whether
+    /// it is a cell. `None` otherwise.
+    fn class_source(&self, class: &ast::Class, name: Option<&str>, ctx: &FnCtx, locals: bool) -> Option<ClassSource> {
         if !class.decorators.is_empty() {
             return None;
         }
@@ -2403,16 +2596,26 @@ impl Compiler {
             }
         }
         let mut globals = BTreeSet::new();
+        let mut vars: Vec<(String, bool)> = Vec::new();
         for n in free {
-            if Some(n.as_str()) == name || n == "arguments" {
+            if Some(n.as_str()) == name || n == "arguments" || vars.iter().any(|(v, _)| *v == n) {
                 continue;
             }
-            if ctx.resolve_binding(&n).is_some() || ctx.outer_names.contains(&n) || self.name_to_fid.contains_key(&n) {
+            if !(ctx.resolve_binding(&n).is_some() || ctx.outer_names.contains(&n) || self.name_to_fid.contains_key(&n)) {
+                globals.insert(n);
+                continue;
+            }
+            if !locals || !crate::source_mode::is_plain_param_name(&n) {
                 return None;
             }
-            globals.insert(n);
+            let assigned = ctx.assigned.as_ref()?;
+            match ctx.resolve_binding(&n) {
+                Some(b) if b.boxed && b.mapped.is_none() => vars.push((n, true)),
+                Some(b) if ctx.initialized.contains(&b.slot) && !assigned.contains(&n) && !ctx.outer_assigned.contains(&n) => vars.push((n, false)),
+                _ => return None,
+            }
         }
-        Some(globals)
+        Some(ClassSource { globals, vars })
     }
 
     fn finish_with_sources(mut self) -> (Vec<FuncDef>, Vec<Option<FnSource>>) {
@@ -2628,6 +2831,9 @@ impl Compiler {
         opts: LiftOpts,
     ) -> R<(usize, Vec<(String, bool)>)> {
         let kind = opts.kind;
+        // (How it uses its own `this`; a constructor of a class with
+        // instance fields writes them on it.)
+        let this_reads = if opts.ctor.as_ref().is_some_and(|c| c.has_init) { None } else { this_reads_of(params, &body) };
         // free variables visible outside become captures (deterministic order),
         // each tagged with whether it is a boxed cell in the enclosing scope.
         let is_arrow = kind == FnKind::Arrow;
@@ -2762,9 +2968,10 @@ impl Compiler {
             mapped_arguments: ctx.mapped_arguments,
             script_globals: vec![],
             script_entry: None,
-            class_source: false,
+            class_source: None,
             cell_captures: captures.iter().zip(&capture_mapped).map(|((_, boxed), m)| *boxed && m.is_none()).collect(),
             proto_methods: vec![],
+            this_reads,
             kind,
             is_async: opts.is_async,
             strict: ctx.strict,

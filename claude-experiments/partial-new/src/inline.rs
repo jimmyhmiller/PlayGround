@@ -91,7 +91,7 @@ fn children(e: &RExpr) -> Vec<&RExpr> {
         }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![a, b],
         RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) | RExpr::OwnMember { obj: o, .. } => vec![o],
-        RExpr::ClassSrc { parent, .. } => parent.iter().map(|p| &**p).collect(),
+        RExpr::ClassSrc { parent, caps, .. } => parent.iter().map(|p| &**p).chain(caps.iter()).collect(),
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().collect(),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => std::iter::once(&**c).chain(xs.iter()).collect(),
         RExpr::BoundMethod { func, recv } => vec![func, recv],
@@ -251,10 +251,11 @@ fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
             substitute(b, t, value);
         }
         RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) | RExpr::OwnMember { obj: o, .. } => substitute(o, t, value),
-        RExpr::ClassSrc { parent, .. } => {
+        RExpr::ClassSrc { parent, caps, .. } => {
             if let Some(p) = parent {
                 substitute(p, t, value);
             }
+            caps.iter_mut().for_each(|x| substitute(x, t, value));
         }
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => {
             xs.iter_mut().for_each(|x| substitute(x, t, value))
@@ -489,10 +490,11 @@ fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
             f(b);
         }
         RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) | RExpr::OwnMember { obj: o, .. } => f(o),
-        RExpr::ClassSrc { parent, .. } => {
+        RExpr::ClassSrc { parent, caps, .. } => {
             if let Some(p) = parent {
                 f(p);
             }
+            caps.iter_mut().for_each(|x| f(x));
         }
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter_mut().for_each(|x| f(x)),
         RExpr::Call(c, xs) | RExpr::New(c, xs) => {

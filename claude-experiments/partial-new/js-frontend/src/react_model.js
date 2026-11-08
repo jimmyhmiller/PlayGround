@@ -38,13 +38,18 @@ function __pe_react_render_method() {
 // reconciles it with the first of an array).
 function __pe_react_reconcile(node, slot) {
   "use strict";
+  // (A choice of two: each side rendered on the path its condition takes.)
+  if (__pe_react_is_choice(node)) {
+    if (__pe_react_choice_cond(node)) return __pe_react_reconcile_any(__pe_react_choice_side(node, true), slot);
+    return __pe_react_reconcile_any(__pe_react_choice_side(node, false), slot);
+  }
   if (__pe_react_is_array(node)) {
     return __pe_react_items(node, 0, []);
   }
   if (__pe_react_inlinable(node)) {
-    // (Called as React calls it: with no `this`.)
-    var type = node.type;
-    var rendered = type(node.props);
+    // (As React renders it: its function called with its props, no `this`;
+    // or a simple class's `render` on an instance.)
+    var rendered = __pe_react_render_now(node);
     if (!__pe_react_renderable(rendered, node)) return node;
     // (Keyed for the component and its slot: what another component renders
     // there is another element to React, and siblings keep apart.)
@@ -64,6 +69,12 @@ function __pe_react_items(node, i, out) {
   var child = node[i];
   out[i] = __pe_react_is_static(child) ? __pe_react_reconcile(child, i) : child;
   return __pe_react_items(node, i + 1, out);
+}
+
+// `value` rendered when it is the specializer's (`__pe_react_is_static`).
+function __pe_react_reconcile_any(value, slot) {
+  "use strict";
+  return __pe_react_is_static(value) ? __pe_react_reconcile(value, slot) : value;
 }
 
 function __pe_react_root() {
@@ -99,6 +110,34 @@ function __pe_react_renderable(value) {
 function __pe_react_keyed(rendered, node, slot) {
   "use strict";
   return rendered;
+}
+
+// Whether `parent` is React's `Component` (or `PureComponent`) as the
+// specializer knows it: a class extending it is then modeled (see
+// `lower_class`).
+function __pe_react_extends_component(parent) {
+  "use strict";
+  throw new Error("__pe_react_extends_component runs only as the specializer's");
+}
+
+function __pe_react_render_now(node) {
+  "use strict";
+  throw new Error("__pe_react_render_now runs only as the specializer's");
+}
+
+function __pe_react_is_choice(node) {
+  "use strict";
+  return false;
+}
+
+function __pe_react_choice_cond(node) {
+  "use strict";
+  throw new Error("__pe_react_choice_cond runs only as the specializer's");
+}
+
+function __pe_react_choice_side(node, side) {
+  "use strict";
+  throw new Error("__pe_react_choice_side runs only as the specializer's");
 }
 
 function __pe_react_has_children(node) {

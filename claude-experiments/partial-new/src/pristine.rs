@@ -62,7 +62,8 @@ impl Writes {
 
 /// What a write target is known to be.
 enum Target {
-    /// An object the residual made itself (a literal, `[]`, `{}`).
+    /// An object the residual made itself (a literal, `[]`, `{}`, a residual
+    /// function).
     Fresh,
     /// The global object or something reached from built-in `root`.
     Builtin { root: String, global_object: bool },
@@ -170,6 +171,8 @@ fn classify(e: &RExpr, cx: &Ctx, depth: usize) -> Target {
     }
     match e {
         RExpr::ArrayLit(_) | RExpr::ObjectLit(_) => Target::Fresh,
+        // (A residual function: the residual's own, no built-in.)
+        RExpr::FnRef { .. } => Target::Fresh,
         RExpr::Call(c, _)
             if cx.trust.contains("Object")
                 && matches!(&**c, RExpr::Get(o, m) if m == "create" && matches!(&**o, RExpr::Global(g) if g == "Object")) =>
@@ -346,10 +349,11 @@ fn scan_expr(e: &RExpr, cx: &Ctx, w: &mut Writes) {
             scan_expr(b, cx, w);
         }
         RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::OwnMember { obj: o, .. } => scan_expr(o, cx, w),
-        RExpr::ClassSrc { parent, .. } => {
+        RExpr::ClassSrc { parent, caps, .. } => {
             if let Some(p) = parent {
                 scan_expr(p, cx, w);
             }
+            caps.iter().for_each(|x| scan_expr(x, cx, w));
         }
         // `delete o.k` / `delete o[k]` for its value: a write of the key.
         RExpr::Delete(t) => {

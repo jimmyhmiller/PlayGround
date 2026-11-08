@@ -66,6 +66,10 @@ pub struct KnownFn {
     pub fid: usize,
     pub caps: Vec<KnownCap>,
     pub object: FnObject,
+    /// A class's: the methods its definition gave its prototype (by name),
+    /// as they were when this was learned, each a runtime value (whose own
+    /// facts say what it is).
+    pub methods: Vec<(String, KnownVal)>,
 }
 
 /// What a function object held, as far as it is told by values with no
@@ -78,6 +82,9 @@ pub struct FnObject {
     /// Its other own properties: data properties holding a primitive or an
     /// ordinary object of primitives (`None`: any other value), in order.
     pub props: Vec<(String, Option<FnObjectValue>)>,
+    /// Its `[[Prototype]]` when that was a runtime value (a class's parent),
+    /// that value.
+    pub parent: Option<RExpr>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -139,11 +146,18 @@ pub struct Info {
     pub props: Vec<(String, Info)>,
     /// The function the value is, when known.
     pub callee: Option<std::rc::Rc<KnownFn>>,
+    /// The value is an ordinary function as made: its [[Prototype]] the
+    /// unmodified `Function.prototype`, its own properties `length`, `name`
+    /// (read-only) and `prototype` (a writable data property) and others,
+    /// none an accessor or read-only. (A write of any other key to an object
+    /// whose chain reaches it makes an own data property: see
+    /// `set_resolves_statically`.)
+    pub ordinary_fn: bool,
 }
 
 impl Info {
     pub fn top() -> Info {
-        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None, fixed: Vec::new(), props: Vec::new(), callee: None }
+        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None, fixed: Vec::new(), props: Vec::new(), callee: None, ordinary_fn: false }
     }
 
     fn of_types(types: u16) -> Info {
@@ -225,6 +239,7 @@ impl Info {
                 .filter_map(|(k, i)| o.props.iter().find(|(k2, _)| k2 == k).map(|(_, j)| (k.clone(), i.join(j))))
                 .collect(),
             callee: if self.callee == o.callee { self.callee.clone() } else { None },
+            ordinary_fn: self.ordinary_fn && o.ordinary_fn,
         }
     }
 

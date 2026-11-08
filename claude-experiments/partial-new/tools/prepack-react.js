@@ -8,13 +8,15 @@
 // Prepack's own output is made too, for comparison (sizes, createElement
 // sites, functions).
 //
-//   node tools/prepack-react.js <prepack-revived> [--react] [--show] [--json out.json] [filter...]
+//   node tools/prepack-react.js <prepack-revived> [--react] [--show] [--json out.json] [--dir fixtures] [filter...]
 //
 // `--react` specializes with React's model (see src/js/react.rs). `--show`
 // prints each residual next to Prepack's. Status per fixture: PASS (renders
 // as the original), WRONG, CRASH/UNSUPPORTED (the specializer failed),
 // LOADERR (the residual failed to load), ORIG-ERR (the original itself does
-// not run here: it needs a DOM, React Native, ...).
+// not run here: it needs a DOM, React Native, ...). `--dir` runs the
+// fixtures of another directory laid out as test/react is (one folder per
+// category): prepack-probes/test/react holds this repo's own.
 const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
@@ -23,17 +25,18 @@ const { spawnSync } = require('child_process');
 const argv = process.argv.slice(2);
 const PR = argv.shift();
 if (!PR) {
-  console.error('usage: node tools/prepack-react.js <prepack-revived> [--react] [--show] [--json out.json] [filter...]');
+  console.error('usage: node tools/prepack-react.js <prepack-revived> [--react] [--show] [--json out.json] [--dir fixtures] [filter...]');
   process.exit(2);
 }
 const BIN = path.resolve(__dirname, '../target/release/js-frontend');
 const req = (m) => require(require.resolve(m, { paths: [PR] }));
-let show = false, jsonOut = null, react = false;
+let show = false, jsonOut = null, react = false, fixtures = null;
 const filters = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === '--show') show = true;
   else if (argv[i] === '--json') jsonOut = argv[++i];
   else if (argv[i] === '--react') react = true;
+  else if (argv[i] === '--dir') fixtures = path.resolve(argv[++i]);
   else filters.push(argv[i]);
 }
 
@@ -144,7 +147,7 @@ function cyc() {
 }
 function countCalls(code, re) { return (code.match(re) || []).length; }
 
-const dir = path.join(PR, 'test/react');
+const dir = fixtures || path.join(PR, 'test/react');
 const files = [];
 for (const sub of fs.readdirSync(dir)) {
   const p = path.join(dir, sub);

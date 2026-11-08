@@ -71,8 +71,19 @@ pub fn expr(js_name: &str, src: &FnSource) -> Option<String> {
 /// between them), or the whole text for a base class. `None` for any other
 /// source, or one that names a global the residual defines.
 pub fn class_text(src: &FnSource) -> Option<(String, Option<String>)> {
+    class_text_with_cells(src, &BTreeSet::new())
+}
+
+/// `class_text`, the variables `cells` (some the source names, see
+/// `FnSource::captures`) read and written through their cells
+/// (`x.value`).
+pub fn class_text_with_cells(src: &FnSource, cells: &BTreeSet<String>) -> Option<(String, Option<String>)> {
     let FnNode::Class { class, name, hint } = &src.node else { return None };
     if src.globals.iter().any(|g| residual_name(g)) {
+        return None;
+    }
+    let mut class = class.clone();
+    if !class_with_cells(&mut class, cells) {
         return None;
     }
     let text = print(&ast::Expr::Class(ast::ClassExpr { ident: name.clone(), class: Box::new(class.clone()) }))?;

@@ -69,8 +69,9 @@ pub fn program_to_js(
         m.clear();
         for (fid, src) in sources.iter().enumerate() {
             if let Some(src) = src {
-                if let Some((before, after)) = crate::source_mode::class_text(src) {
-                    m.insert(fid, (before, after, src.globals.iter().cloned().collect()));
+                if crate::source_mode::class_text(src).is_some() {
+                    let params = src.captures.iter().map(|(n, _)| n.clone()).collect();
+                    m.insert(fid, ClassText { src: src.clone(), globals: src.globals.iter().cloned().collect(), params });
                 }
             }
         }
@@ -252,7 +253,14 @@ pub fn program_to_js(
             && !flat_refs.contains(&rfid)
             && matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator);
         // (`PE_NO_SOURCE_MODE` always emits the specialized form, to debug it.)
-        let src = rf.fid.and_then(|f| sources.get(f)).and_then(|o| o.as_ref()).filter(|src| src.rerun || std::env::var_os("PE_NO_SOURCE_MODE").is_none());
+        // (A class's source is the class's, made by `RExpr::ClassSrc`, not
+        // its constructor's.)
+        let src = rf
+            .fid
+            .and_then(|f| sources.get(f))
+            .and_then(|o| o.as_ref())
+            .filter(|src| !matches!(src.node, crate::lower::FnNode::Class { .. }))
+            .filter(|src| src.rerun || std::env::var_os("PE_NO_SOURCE_MODE").is_none());
         // (One whose specialization reruns itself at runtime is only ever
         // its source: see `FnSource::rerun`.)
         let forced = src.is_some_and(|src| src.rerun);
@@ -864,10 +872,11 @@ fn for_each_child(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
     match e {
         RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) => {}
         RExpr::OwnMember { obj, .. } => f(obj),
-        RExpr::ClassSrc { parent, .. } => {
+        RExpr::ClassSrc { parent, caps, .. } => {
             if let Some(p) = parent {
                 f(p);
             }
+            caps.iter().for_each(|x| f(x));
         }
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
             f(a);
@@ -1253,9 +1262,17 @@ thread_local! {
     /// standard one: see `string_literal`).
     static STRING_REPEAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The source of each class the residual makes from it (by its
-    /// constructor's fid): the text before and after its heritage (none for
-    /// a base class), and the globals it names.
-    static CLASS_TEXT: RefCell<HashMap<usize, (String, Option<String>, Vec<String>)>> = RefCell::new(HashMap::new());
+    /// constructor's fid).
+    static CLASS_TEXT: RefCell<HashMap<usize, ClassText>> = RefCell::new(HashMap::new());
+}
+
+/// A class the residual makes from its source (see `RExpr::ClassSrc`): its
+/// source, the globals it names and the variables it is passed (by name, in
+/// order).
+struct ClassText {
+    src: crate::lower::FnSource,
+    globals: Vec<String>,
+    params: Vec<String>,
 }
 
 /// Short names for one residual function: its variables, most used first,
@@ -1395,14 +1412,17 @@ fn count_rexpr(e: &RExpr, counts: &mut HashMap<usize, usize>, globals: &mut Hash
         RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::Hole => {}
         // (The globals a function kept as source names.)
         RExpr::Verbatim(_, gs) => globals.extend(gs.iter().cloned()),
-        RExpr::ClassSrc { fid, parent } => {
+        RExpr::ClassSrc { fid, parent, caps, .. } => {
             CLASS_TEXT.with(|m| {
-                if let Some((_, _, gs)) = m.borrow().get(fid) {
-                    globals.extend(gs.iter().cloned());
+                if let Some(t) = m.borrow().get(fid) {
+                    globals.extend(t.globals.iter().cloned());
                 }
             });
             if let Some(p) = parent {
                 count_rexpr(p, counts, globals);
+            }
+            for x in caps {
+                count_rexpr(x, counts, globals);
             }
         }
         RExpr::OwnMember { obj, .. } => count_rexpr(obj, counts, globals),
@@ -1787,9 +1807,34 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::ArrayLit(xs) => array_literal(xs),
         RExpr::Hole => unreachable!("a hole is only an element of an array literal"),
         RExpr::Verbatim(t, _) => wrap(P_ASSIGN, t.clone()),
-        RExpr::ClassSrc { fid, parent } => {
-            let text = CLASS_TEXT.with(|m| m.borrow().get(fid).map(|(a, b, _)| (a.clone(), b.clone())));
-            let (before, after) = text.unwrap_or_else(|| panic!("internal: no source for the class of function {fid}"));
+        RExpr::ClassSrc { fid, parent, caps, unboxed } => {
+            // (A variable in a cell passed as the cell is read as `x.value`;
+            // one passed as its final cell's value, as is.)
+            let text = CLASS_TEXT.with(|m| {
+                m.borrow().get(fid).map(|t| {
+                    let cells: std::collections::BTreeSet<String> =
+                        t.src.captures.iter().zip(unboxed).filter(|((_, cell), u)| *cell && !**u).map(|((n, _), _)| n.clone()).collect();
+                    let (before, after) = crate::source_mode::class_text_with_cells(&t.src, &cells)
+                        .unwrap_or_else(|| panic!("internal: the class of function {fid} cannot be printed with its cells"));
+                    (before, after, t.params.clone())
+                })
+            });
+            let (before, after, params) = text.unwrap_or_else(|| panic!("internal: no source for the class of function {fid}"));
+            if params.len() != caps.len() || caps.len() != unboxed.len() {
+                panic!("internal: the class of function {fid} names {} variables, passed {}", params.len(), caps.len());
+            }
+            // (Passed the variables it names: a function of them, called.)
+            if !caps.is_empty() {
+                let parent_param = crate::source_mode::PARENT_PLACEHOLDER;
+                let (text, mut ps, mut args) = match (parent, after) {
+                    (Some(p), Some(after)) => (format!("{before}{parent_param}{after}"), vec![parent_param.to_string()], vec![js(p, P_ASSIGN)]),
+                    (None, None) => (before, vec![], vec![]),
+                    _ => panic!("internal: a class's heritage and its source disagree"),
+                };
+                ps.extend(params);
+                args.extend(caps.iter().map(|c| js(c, P_ASSIGN)));
+                return format!("(function ({}) {{\n  return {text};\n}})({})", ps.join(", "), args.join(", "));
+            }
             match (parent, after) {
                 (Some(p), Some(after)) => format!("({before}({}){after})", js(p, P_ASSIGN)),
                 (None, None) => format!("({before})"),
