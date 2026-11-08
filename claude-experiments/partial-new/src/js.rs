@@ -2984,6 +2984,9 @@ pub struct Js {
     /// current step, by its runtime variable: `track_defs` keeps them when it
     /// sees the object made.
     pending_fixed: std::cell::RefCell<HashMap<usize, Vec<(String, RExpr)>>>,
+    /// What a step knows of variables its ops define, beyond their
+    /// expressions (applied by `track_defs` as it meets their definitions).
+    pending_info: std::cell::RefCell<HashMap<usize, Info>>,
     /// The runtime variables `__makeSimple` declared to hold objects with no
     /// getters or setters (reading their properties runs nothing).
     simple_vars: std::cell::RefCell<std::collections::HashSet<usize>>,
@@ -3575,6 +3578,7 @@ impl Js {
             choices_off: std::env::var_os("PE_NO_CHOICES").is_some(),
             declared_types: std::cell::RefCell::new(HashMap::new()),
             pending_fixed: std::cell::RefCell::new(HashMap::new()),
+            pending_info: std::cell::RefCell::new(HashMap::new()),
             simple_vars: std::cell::RefCell::new(std::collections::HashSet::new()),
             eager_stores: std::cell::Cell::new(false),
             creation_pc: std::cell::RefCell::new(HashMap::new()),
@@ -6377,6 +6381,19 @@ impl Js {
                         let val = Abs::from_const_rexpr(&e).unwrap_or(Abs::Dyn(e));
                         return self.push(s, val);
                     }
+                    // A data property the path knows something of (nothing
+                    // has changed it since): its constant, or read with what
+                    // is known.
+                    if let Some(pi) = s.facts.get(v).and_then(|i| i.props.iter().find(|(pk, _)| pk == k).map(|(_, pi)| pi.clone())) {
+                        if let Some(c) = pi.eq.as_ref().and_then(Abs::from_const_rexpr) {
+                            return self.push(s, c);
+                        }
+                        let t = self.aux_var(52, pc, *v);
+                        let read = RExpr::Get(Box::new(RExpr::Var(*v)), k.clone());
+                        self.declared_types.borrow_mut().insert(t, (read.clone(), pi));
+                        self.emit_temp(s, t, read, pc, out);
+                        return self.push(s, Abs::Dyn(RExpr::Var(t)));
+                    }
                 }
                 // `Object.prototype.m` (pristine): the modeled intrinsic.
                 if let Abs::Dyn(RExpr::Get(base, p)) = &o {
@@ -8014,10 +8031,12 @@ impl Js {
     fn track_defs(&self, st: &mut State, ops: &[Op]) {
         if self.facts_off || std::env::var_os("PE_NO_TRACK").is_some() {
             self.pending_fixed.borrow_mut().clear();
+            self.pending_info.borrow_mut().clear();
             return;
         }
         self.track_defs_inner(st, ops);
         self.pending_fixed.borrow_mut().clear();
+        self.pending_info.borrow_mut().clear();
     }
 
     fn track_defs_inner(&self, st: &mut State, ops: &[Op]) {
@@ -8046,11 +8065,16 @@ impl Js {
                             _ => crate::facts::Info { types: full.types, ..crate::facts::Info::top() },
                         }
                     };
+                    let info = self.pending_info.borrow().get(var).cloned().unwrap_or(info);
                     if info.is_top() {
                         st.facts.remove(var);
                     } else {
                         st.facts.insert(*var, info);
                     }
+                }
+                Op::NewObject { dst, .. } | Op::NewArray { dst, .. } if self.pending_info.borrow().contains_key(dst) => {
+                    let info = self.pending_info.borrow()[dst].clone();
+                    st.facts.insert(*dst, info);
                 }
                 Op::NewObject { dst, .. } | Op::NewArray { dst, .. } => match self.pending_fixed.borrow().get(dst) {
                     Some(fixed) => {
@@ -9300,6 +9324,30 @@ impl Js {
                 // run without Prepack has there); `__abstract(type, name)`
                 // is the expression `name` evaluated in the global scope,
                 // which reads the globals: they are written out first.
+                // (A template object's properties are the value's: what is
+                // known of each, read before it is passed on.)
+                let tprops: Vec<(String, Info)> = match args.first() {
+                    Some(Abs::Ref(t)) => match s.heap.get(t) {
+                        Some(HeapObj::Object { props, .. }) => props
+                            .iter()
+                            .filter_map(|p| {
+                                let PVal::Data(v) = &p.val else { return None };
+                                let info = match v {
+                                    Abs::Ref(_) => return None,
+                                    Abs::Dyn(RExpr::Var(w)) => s
+                                        .facts
+                                        .get(w)
+                                        .cloned()
+                                        .or_else(|| self.declared_types.borrow().get(w).map(|(_, i)| i.clone()))?,
+                                    v => self.info_abs(s, v)?,
+                                };
+                                Some((p.key.clone(), info))
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
                 let mut escaped = std::collections::HashSet::new();
                 let expr = if args.len() >= 3 {
                     self.operand_rexpr(s, &args[2], &mut escaped, out)
@@ -9326,7 +9374,8 @@ impl Js {
                     mask |= crate::facts::T_UNDEF;
                 }
                 let dst = Js::opaque_call_var(pc);
-                self.declared_types.borrow_mut().insert(dst, (expr.clone(), Info { types: mask, ..Info::top() }));
+                let info = Info { types: mask, props: if self.facts_off { Vec::new() } else { tprops }, ..Info::top() };
+                self.declared_types.borrow_mut().insert(dst, (expr.clone(), info));
                 self.emit_temp(s, dst, expr, pc, out);
                 s.top_mut().pc += 1;
                 self.finish_call(s, Abs::Dyn(RExpr::Var(dst)), Abs::Undef, ret, pc, out);
@@ -9373,6 +9422,21 @@ impl Js {
                 // An annotation for Prepack: nothing happens at runtime.
                 // (`__optimize(f)` and `__makeSimple(o)` and the like return
                 // their argument.)
+                // `__assumeDataProperty(global, "g", v)`: the global `g` is a
+                // data property holding the value `v` describes (read now;
+                // what is known of `v` is known of it while it is tracked).
+                if name == "__assumeDataProperty" && !self.facts_off && !self.in_residual_body.get() {
+                    if let (Some(o), Some(Abs::Str(g)), Some(Abs::Dyn(RExpr::Var(v)))) = (args.first(), args.get(1), args.get(2)) {
+                        let info = s.facts.get(v).cloned().or_else(|| self.declared_types.borrow().get(v).map(|(_, i)| i.clone()));
+                        if let (true, Some(info)) = (is_global_object(o), info) {
+                            let t = self.aux_var(51, pc, 0);
+                            let read = RExpr::Global(g.clone());
+                            self.declared_types.borrow_mut().insert(t, (read.clone(), info));
+                            self.emit_temp(s, t, read, pc, out);
+                            s.globals.insert(g.clone(), (Abs::Dyn(RExpr::Var(t)), false));
+                        }
+                    }
+                }
                 if name == "__makeSimple" {
                     if let Some(Abs::Dyn(RExpr::Var(v))) = args.first() {
                         self.simple_vars.borrow_mut().insert(*v);
@@ -11048,6 +11112,67 @@ impl Js {
                 let heap = s.heap.clone();
                 let copy = self.materialize_value(&Abs::Ref(x), &heap, out);
                 args[1] = Abs::Dyn(copy);
+            }
+        }
+        // `Object.assign(t, ...sources)` (unmodified) of a modeled ordinary
+        // object `t` with a runtime source, each runtime source one
+        // `__makeSimple` declared (plain data properties, none of them
+        // `__proto__`): at runtime. Each source is copied in turn by plain
+        // writes `t` has no setter for, so after it the properties the
+        // modeled sources after the last runtime one write are known of `t`
+        // (until something may change them).
+        if let (Abs::Dyn(RExpr::Get(f, m)), Some(Abs::Ref(t))) = (&callee, args.first().cloned()) {
+            let plain_target = matches!(s.heap.get(&t), Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary })
+                if *proto == INTRINSIC_PROTO && props.iter().all(|p| matches!(p.val, PVal::Data(_)) && p.attrs & WRITABLE != 0 && p.key != "__proto__"));
+            if m == "assign"
+                && matches!(&**f, RExpr::Global(g) if g == "Object")
+                && self.pristine("Object")
+                && !self.facts_off
+                && plain_target
+                && args[1..].iter().any(|a| matches!(a, Abs::Dyn(_)))
+                && args[1..].iter().all(|a| match a {
+                    Abs::Dyn(RExpr::Var(v)) => self.simple_vars.borrow().contains(v),
+                    Abs::Dyn(_) => false,
+                    _ => true,
+                })
+            {
+                let mut known: Vec<(String, Info)> = Vec::new();
+                let mut ok = true;
+                for src in &args[1..] {
+                    match src {
+                        Abs::Dyn(_) => known.clear(),
+                        _ => match self.copyable_props(s, src) {
+                            Some(list) => {
+                                for (k, v) in list {
+                                    if k == "__proto__" {
+                                        ok = false;
+                                    }
+                                    known.retain(|(k2, _)| *k2 != k);
+                                    if let Some(i) = self.info_abs(s, &v) {
+                                        known.push((k, i));
+                                    }
+                                }
+                            }
+                            None => ok = false,
+                        },
+                    }
+                }
+                if ok {
+                    let mut escaped = std::collections::HashSet::new();
+                    let rargs: Vec<RExpr> = args.iter().map(|a| self.operand_rexpr(s, a, &mut escaped, out)).collect();
+                    let target = rargs[0].clone();
+                    let r = self.runtime_call(s, callee.to_rexpr(), rargs, pc, out);
+                    let info = Info { types: crate::facts::T_OBJ, truthy: Some(true), props: known, ..Info::top() };
+                    for e in [target, r.to_rexpr()] {
+                        if let RExpr::Var(v) = e {
+                            s.facts.insert(v, info.clone());
+                            self.pending_info.borrow_mut().insert(v, info.clone());
+                        }
+                    }
+                    s.top_mut().pc += 1;
+                    self.finish_call(s, r, Abs::Undef, ret, pc, out);
+                    return Step::Continue;
+                }
             }
         }
         // `JSON.stringify(o)` (unmodified) of a modeled object holding
@@ -14824,6 +14949,19 @@ impl Js {
     }
 
     fn freeze_readers(&self, s: &mut State, pc: usize, out: &mut Vec<Op>, reads: &dyn Fn(&RExpr) -> bool) {
+        // (What is known of a runtime object's property is a pending read
+        // of it, as `v.k` or `v["k"]`: code that may change either drops it.)
+        let affected = |v: usize, k: &str| {
+            reads(&RExpr::Get(Box::new(RExpr::Var(v)), k.to_string()))
+                || reads(&RExpr::Index(Box::new(RExpr::Var(v)), Box::new(RExpr::Str(k.to_string()))))
+        };
+        let stale: Vec<usize> = s.facts.iter().filter(|(v, i)| i.props.iter().any(|(k, _)| affected(**v, k))).map(|(v, _)| *v).collect();
+        for v in stale {
+            if let Some(mut i) = s.facts.get(&v).cloned() {
+                i.props.retain(|(k, _)| !affected(v, k));
+                s.facts.insert(v, i);
+            }
+        }
         let fi = s.frames.len() - 1;
         for slot in 0..s.frames[fi].locals.len() {
             if let Abs::Dyn(e) = &s.frames[fi].locals[slot] {

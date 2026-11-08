@@ -20,3 +20,5 @@ node docs/p3/p3rust.js | grep -c identical | sed 's/^/P3 via Rust: targets ident
 node docs/p3/rust-p2-check.js | tr '\n' ' '; echo
 cargo run -q -p js-frontend --release --bin fuzz -- --seed 7 --count 300 --batch 150 --no-shrink 2>&1 | tail -2
 node tools/corpus.js | tail -1 || true
+# Probes that need Prepack's intrinsics (prepack-hard.js format).
+node tools/prepack-hard.js prepack-probes --suite probes | tail -1 || true

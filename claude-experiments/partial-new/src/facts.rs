@@ -76,11 +76,15 @@ pub struct Info {
     /// Own data properties of the object the value is that can never change
     /// (it is frozen), with their values.
     pub fixed: Vec<(String, RExpr)>,
+    /// What is known of own data properties of the object the value is,
+    /// until something may change them: the value of `v.k` (code that may
+    /// write it drops it; see `Js::freeze_readers`).
+    pub props: Vec<(String, Info)>,
 }
 
 impl Info {
     pub fn top() -> Info {
-        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None, fixed: Vec::new() }
+        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None, fixed: Vec::new(), props: Vec::new() }
     }
 
     fn of_types(types: u16) -> Info {
@@ -156,6 +160,11 @@ impl Info {
             ne: self.ne.iter().filter(|c| o.ne.contains(c)).cloned().collect(),
             cases: if self.cases == o.cases { self.cases.clone() } else { None },
             fixed: self.fixed.iter().filter(|p| o.fixed.contains(p)).cloned().collect(),
+            props: self
+                .props
+                .iter()
+                .filter_map(|(k, i)| o.props.iter().find(|(k2, _)| k2 == k).map(|(_, j)| (k.clone(), i.join(j))))
+                .collect(),
         }
     }
 
