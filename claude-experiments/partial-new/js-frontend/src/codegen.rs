@@ -580,7 +580,15 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
         // the factory's strictness.)
         out.push_str("  \"use strict\";\n");
     }
-    if is_method {
+    if matches!(rf.kind, FnKind::Arrow) && !rf.generator && rf.args_var.is_none() {
+        // (An arrow stays one, named by its property definition.)
+        if name.is_empty() {
+            let _ = write!(out, "  return {asy}({ps}) => {{\n{body}  }};\n");
+        } else {
+            let (key, access) = method_key(name);
+            let _ = write!(out, "  return {{{key}: {asy}({ps}) => {{\n{body}  }}}}{access};\n");
+        }
+    } else if is_method {
         let (key, access) = method_key(name);
         let _ = write!(out, "  return {{{asy}{star}{key}({ps}) {{\n{body}  }}}}{access};\n");
     } else if own_name || name.is_empty() {

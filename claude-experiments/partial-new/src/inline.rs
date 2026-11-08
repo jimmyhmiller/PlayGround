@@ -857,6 +857,11 @@ pub fn fold_literals(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) -> boo
                 changed |= fold_expr(e, &objs);
             }
         }
+        // (A statement evaluated only for what it does, now a literal, does
+        // nothing.)
+        let before = b.ops.len();
+        b.ops.retain(|op| !matches!(op, Op::Effect(e) if pure_literal(e) && !matches!(e, RExpr::Var(_))));
+        changed |= b.ops.len() != before;
         if let Terminator::Cond { cond: Cond::Falsy(e), t, f } = &mut b.term {
             changed |= subst_consts(e, &consts);
             changed |= fold_expr(e, &objs);
@@ -962,6 +967,31 @@ fn fold_expr(e: &mut RExpr, objs: &HashSet<usize>) -> bool {
         },
         RExpr::Bin(op @ (crate::js::Bop::Eq | crate::js::Bop::Ne), a, b) => {
             prim_strict_eq(a, b).map(|r| RExpr::Bool(if *op == crate::js::Bop::Eq { r } else { !r }))
+        }
+        // A string literal's length.
+        RExpr::Get(o, k) if k == "length" && matches!(&**o, RExpr::Str(_)) => {
+            let RExpr::Str(x) = &**o else { unreachable!() };
+            Some(RExpr::Num(crate::jsnum::JsNum::int(x.encode_utf16().count() as i64)))
+        }
+        // Arithmetic and concatenation of literals.
+        RExpr::Bin(op, a, b) => {
+            use crate::js::Bop;
+            use crate::jsnum::JsNum;
+            match (*op, &**a, &**b) {
+                (Bop::Add, RExpr::Num(x), RExpr::Num(y)) => Some(RExpr::Num(JsNum::new(x.f() + y.f()))),
+                (Bop::Sub, RExpr::Num(x), RExpr::Num(y)) => Some(RExpr::Num(JsNum::new(x.f() - y.f()))),
+                (Bop::Mul, RExpr::Num(x), RExpr::Num(y)) => Some(RExpr::Num(JsNum::new(x.f() * y.f()))),
+                (Bop::Add, RExpr::Str(x), RExpr::Str(y)) => Some(RExpr::Str(format!("{x}{y}"))),
+                (Bop::Add, RExpr::Str(x), RExpr::Num(y)) => Some(RExpr::Str(format!("{x}{}", y.to_js_string()))),
+                (Bop::Add, RExpr::Num(x), RExpr::Str(y)) => Some(RExpr::Str(format!("{}{y}", x.to_js_string()))),
+                (Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge, RExpr::Num(x), RExpr::Num(y)) => Some(RExpr::Bool(match op {
+                    Bop::Lt => x.f() < y.f(),
+                    Bop::Le => x.f() <= y.f(),
+                    Bop::Gt => x.f() > y.f(),
+                    _ => x.f() >= y.f(),
+                })),
+                _ => None,
+            }
         }
         _ => None,
     };

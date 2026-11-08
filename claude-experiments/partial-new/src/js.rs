@@ -8189,16 +8189,6 @@ impl Js {
         None
     }
 
-    /// Whether a value of the state (a frame's, a global's, a heap
-    /// object's) refers to the object at `addr`.
-    fn referenced_elsewhere(&self, s: &State, addr: usize) -> bool {
-        let hit = |v: &Abs| matches!(v, Abs::Ref(a) if *a == addr);
-        s.frames.iter().any(|f| f.values().any(hit))
-            || s.globals.values().any(|(v, _)| hit(v))
-            || s.fns.values().any(hit)
-            || s.heap.iter().any(|(_, o)| o.children().into_iter().any(hit))
-    }
-
     /// The Prepack intrinsic `v` names, when the environment defines them
     /// (`__abstract`, or `global.__abstract`).
     fn env_intrinsic(&self, v: &Abs) -> Option<&'static str> {
