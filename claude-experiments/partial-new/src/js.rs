@@ -1818,7 +1818,7 @@ impl State {
             let known = kf.caps.iter().map(|c| &c.value).chain(kf.methods.iter().map(|(_, m)| m));
             let mut vs = Vec::new();
             for k in known {
-                let (crate::facts::KnownVal::Expr(e) | crate::facts::KnownVal::Module(_, e)) = k;
+                let (crate::facts::KnownVal::Expr(e) | crate::facts::KnownVal::Handle(_, _, e)) = k;
                 crate::coalesce::rexpr_vars(e, &mut vs);
             }
             if let Some(p) = &kf.object.parent {
@@ -3625,20 +3625,20 @@ enum Shape {
     /// captures' runtime values are passed in too (after the closure's own
     /// captures, in the order `Js::import_paths` gives).
     Fn { fid: usize, caps: Vec<CapForm>, object: crate::facts::FnObject, methods: Vec<(String, Shape)> },
-    /// A module handle (see `HeapObj::Builtin`'s `Module`), passed in: the
-    /// module `require(name)` gave.
-    Module(String),
+    /// A handle of a host model (see `react::is_handle`), passed in: of
+    /// this kind and static parts (the module `require(name)` gave, ...).
+    Handle(String, Vec<RExpr>),
     /// The value taken at `index` (the closure's own captures, then the
     /// values `Js::import_paths` locates), met again: not passed again (a
-    /// module handle's name in `module`).
-    Alias { index: usize, module: Option<String> },
+    /// handle's kind and static parts in `handle`).
+    Alias { index: usize, handle: Option<(String, Vec<RExpr>)> },
 }
 
 /// The values a residual function is given so far, by identity (see
 /// `Shape::Alias`): a heap object, or a runtime variable.
 struct Taker {
     next: usize,
-    ids: HashMap<TakeKey, (usize, Option<String>)>,
+    ids: HashMap<TakeKey, (usize, Option<(String, Vec<RExpr>)>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -3656,27 +3656,22 @@ impl Taker {
         }
     }
 
-    /// `v` given at the next index (`module`: a module handle's name).
+    /// `v` given at the next index (a handle's kind and static parts, see
+    /// `Js::handle_parts`).
     fn take(&mut self, v: &Abs, heap: &Heap) {
-        let module = match v {
-            Abs::Ref(a) => match heap.get(a) {
-                Some(HeapObj::Builtin { kind, data }) if kind == react::MODULE => match &data[0] {
-                    Abs::Str(n) => Some(n.clone()),
-                    _ => None,
-                },
-                _ => None,
-            },
+        let handle = match v {
+            Abs::Ref(a) => Js::handle_parts(heap, *a),
             _ => None,
         };
         if let Some(k) = Taker::key(v) {
-            self.ids.entry(k).or_insert((self.next, module));
+            self.ids.entry(k).or_insert((self.next, handle));
         }
         self.next += 1;
     }
 
     fn alias(&self, v: &Abs) -> Option<Shape> {
-        let (index, module) = self.ids.get(&Taker::key(v)?)?.clone();
-        Some(Shape::Alias { index, module })
+        let (index, handle) = self.ids.get(&Taker::key(v)?)?.clone();
+        Some(Shape::Alias { index, handle })
     }
 }
 
@@ -4532,10 +4527,9 @@ impl Js {
     fn shape_of(&self, v: &Abs, heap: &Heap, budget: &mut usize, path: &mut Vec<usize>, taker: &mut Taker) -> Shape {
         match v {
             Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => Shape::Static(v.clone()),
-            Abs::Ref(a) if matches!(heap.get(a), Some(HeapObj::Builtin { kind, .. }) if kind == react::MODULE) => {
-                let Some(HeapObj::Builtin { data, .. }) = heap.get(a) else { unreachable!() };
-                let Abs::Str(name) = &data[0] else { unreachable!("a module handle is named") };
-                Shape::Module(name.clone())
+            Abs::Ref(a) if Js::handle_parts(heap, *a).is_some() => {
+                let (kind, statics) = Js::handle_parts(heap, *a).expect("a handle");
+                Shape::Handle(kind, statics)
             }
             Abs::Ref(a) if !path.contains(a) => {
                 let Some(HeapObj::Closure { fid, captured, .. }) = heap.get(a) else { return Shape::Runtime };
@@ -4857,8 +4851,10 @@ impl Js {
     fn known_val(sh: &Shape, var: usize) -> crate::facts::KnownVal {
         match sh {
             Shape::Static(v) => crate::facts::KnownVal::Expr(v.to_rexpr()),
-            Shape::Module(name) | Shape::Alias { module: Some(name), .. } => crate::facts::KnownVal::Module(name.clone(), RExpr::Var(var)),
-            Shape::Runtime | Shape::Fn { .. } | Shape::Alias { module: None, .. } => crate::facts::KnownVal::Expr(RExpr::Var(var)),
+            Shape::Handle(kind, statics) | Shape::Alias { handle: Some((kind, statics)), .. } => {
+                crate::facts::KnownVal::Handle(kind.clone(), statics.clone(), RExpr::Var(var))
+            }
+            Shape::Runtime | Shape::Fn { .. } | Shape::Alias { handle: None, .. } => crate::facts::KnownVal::Expr(RExpr::Var(var)),
         }
     }
 
@@ -4902,8 +4898,10 @@ impl Js {
     fn taken_abs(&self, s: &mut State, t: Taken) -> Abs {
         let v = match t.value {
             crate::facts::KnownVal::Expr(e) => Abs::from_const_rexpr(&e).unwrap_or(Abs::Dyn(e)),
-            crate::facts::KnownVal::Module(name, e) => {
-                Abs::Ref(s.alloc(HeapObj::Builtin { kind: react::MODULE.into(), data: vec![Abs::Str(name), Abs::Dyn(e)].into() }))
+            crate::facts::KnownVal::Handle(kind, statics, e) => {
+                let mut data: Vec<Abs> = statics.iter().map(|x| Abs::from_const_rexpr(x).expect("a handle's static part is a constant")).collect();
+                data.push(Abs::Dyn(e));
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind, data: data.into() }))
             }
         };
         if !t.cell {
@@ -6549,7 +6547,7 @@ fn object_key(heap: &Heap, base: &Abs, key: Abs) -> Abs {
 
 /// A module handle or a value a host model made (see `react`).
 fn is_model_value(kind: &str) -> bool {
-    matches!(kind, react::MODULE | react::ELEMENT | react::CREATE_ELEMENT)
+    react::is_handle(kind) || matches!(kind, react::ELEMENT | react::CREATE_ELEMENT | react::CREATE_CONTEXT)
 }
 
 /// Is `v` `%ThrowTypeError%`?
@@ -7818,6 +7816,10 @@ impl Js {
                     match &s.heap[&addr] {
                         HeapObj::Builtin { kind, .. } if kind == react::MODULE => {
                             let v = self.module_member(s, addr, k, pc, out);
+                            return self.push(s, v);
+                        }
+                        HeapObj::Builtin { kind, .. } if kind == react::CONTEXT => {
+                            let v = self.context_member(s, addr, k);
                             return self.push(s, v);
                         }
                         HeapObj::Builtin { kind, .. } if kind == react::ELEMENT => {
@@ -16898,12 +16900,23 @@ impl Js {
         (!props.is_empty()).then(|| Info { types: crate::facts::T_OBJ, truthy: Some(true), props, ..Info::top() })
     }
 
+    /// The kind and static parts of the host model's handle at `addr` (see
+    /// `react::is_handle`): its data but its runtime value, the last.
+    fn handle_parts(heap: &Heap, addr: usize) -> Option<(String, Vec<RExpr>)> {
+        match heap.get(&addr)? {
+            HeapObj::Builtin { kind, data } if react::is_handle(kind) => {
+                Some((kind.clone(), (0..data.len() - 1).map(|i| data[i].to_rexpr()).collect()))
+            }
+            _ => None,
+        }
+    }
+
     /// The runtime value a handle at `addr` is (a runtime function of known
-    /// code, a module handle), if it is one.
+    /// code, a host model's handle), if it is one.
     fn handle_expr(heap: &Heap, addr: usize) -> Option<RExpr> {
         match heap.get(&addr)? {
             HeapObj::Closure { ident: Some(v), .. } => Some(RExpr::Var(*v)),
-            HeapObj::Builtin { kind, data } if kind == react::MODULE => Some(react::module_value(data)),
+            HeapObj::Builtin { kind, data } if react::is_handle(kind) => Some(react::handle_value(data)),
             HeapObj::Object { class: ObjClass::FinalCell { made: Some(v) }, .. } => Some(RExpr::Var(*v)),
             _ => None,
         }

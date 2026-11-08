@@ -114,9 +114,10 @@ pub struct KnownCap {
 pub enum KnownVal {
     /// This runtime expression (a static primitive, or a variable).
     Expr(RExpr),
-    /// The module `require(name)` gave (the environment's contract: see
-    /// `Js`'s `Module` handles), this runtime value.
-    Module(String, RExpr),
+    /// A handle of a host model (the module `require(name)` gave, a React
+    /// context, ...: `Js`'s handles, see `react::is_handle`) of this kind and
+    /// static parts, this runtime value.
+    Handle(String, Vec<RExpr>, RExpr),
 }
 
 /// What is known about one runtime value.

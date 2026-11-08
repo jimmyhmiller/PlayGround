@@ -59,6 +59,26 @@ use super::*;
 pub(super) const MODULE: &str = "Module";
 pub(super) const ELEMENT: &str = "ReactElement";
 pub(super) const CREATE_ELEMENT: &str = "ReactCreateElement";
+pub(super) const CREATE_CONTEXT: &str = "ReactCreateContext";
+/// A context `React.createContext` made, its Provider, its Consumer: each a
+/// handle (`[id, runtime value]`; the id tells the context apart).
+pub(super) const CONTEXT: &str = "ReactContext";
+pub(super) const PROVIDER: &str = "ReactProvider";
+pub(super) const CONSUMER: &str = "ReactConsumer";
+
+/// A built-in value that is a runtime value's handle: its data are static
+/// parts, then that runtime value (see `Js::handle_parts`).
+pub(super) fn is_handle(kind: &str) -> bool {
+    matches!(kind, MODULE | CONTEXT | PROVIDER | CONSUMER)
+}
+
+/// The runtime value a handle (`data`, see `is_handle`) is.
+pub(super) fn handle_value(data: &BData) -> RExpr {
+    match &data[data.len() - 1] {
+        Abs::Dyn(e) => e.clone(),
+        v => unreachable!("a handle holds its runtime value last: {v:?}"),
+    }
+}
 
 /// The model functions of `react_model.js`, by name.
 const RENDER: &str = "__pe_react_render";
@@ -75,6 +95,11 @@ const RENDERABLE: &str = "__pe_react_renderable";
 const KEYED: &str = "__pe_react_keyed";
 const RENDER_NOW: &str = "__pe_react_render_now";
 const IS_CHOICE: &str = "__pe_react_is_choice";
+const PROVIDER_OF: &str = "__pe_react_provider_of";
+const CONSUMER_OF: &str = "__pe_react_consumer_of";
+const IS_KNOWN_FN: &str = "__pe_react_is_known_fn";
+const CONSUMABLE: &str = "__pe_react_consumable";
+const NEEDS_NO_CONTEXT: &str = "__pe_react_needs_no_context";
 const EXTENDS_COMPONENT: &str = "__pe_react_extends_component";
 const CHOICE_COND: &str = "__pe_react_choice_cond";
 const CHOICE_SIDE: &str = "__pe_react_choice_side";
@@ -143,6 +168,11 @@ pub(super) struct React {
     hoists: RefCell<HashMap<usize, Vec<HoistElem>>>,
     /// How many values the root function being made takes before them.
     building_ntake: std::cell::Cell<usize>,
+    /// The contexts `React.createContext` made this pass (ids).
+    contexts: std::cell::Cell<usize>,
+    /// The contexts whose Consumers a root's body renders as elements,
+    /// never in place (by root, context id; as `never`).
+    never_consumed: RefCell<std::collections::HashSet<(usize, usize)>>,
 }
 
 /// A static element a root's residual function is given (made once, where
@@ -204,7 +234,7 @@ impl Js {
 impl React {
     pub(super) fn new(names: &[String]) -> React {
         let mut model = HashMap::new();
-        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT] {
+        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT] {
             let fid = names.iter().position(|m| m == n).unwrap_or_else(|| panic!("--react: the model function `{n}` (react_model.js) is not in the program"));
             model.insert(n, fid);
         }
@@ -222,6 +252,8 @@ impl React {
             class_renders: RefCell::new(HashMap::new()),
             escaped_fns: RefCell::new(HashMap::new()),
             building_ntake: std::cell::Cell::new(0),
+            contexts: std::cell::Cell::new(0),
+            never_consumed: RefCell::new(Default::default()),
         }
     }
 
@@ -238,6 +270,7 @@ impl React {
         self.proto_writes.borrow_mut().clear();
         self.class_renders.borrow_mut().clear();
         self.escaped_fns.borrow_mut().clear();
+        self.contexts.set(0);
         self.again.set(false);
     }
 }
@@ -317,8 +350,12 @@ impl Js {
             let c = s.alloc(HeapObj::Builtin { kind: CREATE_ELEMENT.into(), data: vec![Abs::Ref(addr)].into() });
             return Abs::Ref(c);
         }
+        if k == "createContext" {
+            let c = s.alloc(HeapObj::Builtin { kind: CREATE_CONTEXT.into(), data: vec![Abs::Ref(addr)].into() });
+            return Abs::Ref(c);
+        }
         let types = match k {
-            "Component" | "PureComponent" | "cloneElement" | "createContext" | "createRef" | "forwardRef" | "isValidElement" | "createFactory" => crate::facts::T_FUNC,
+            "Component" | "PureComponent" | "cloneElement" | "createRef" | "forwardRef" | "isValidElement" | "createFactory" => crate::facts::T_FUNC,
             "Children" => crate::facts::T_OBJ,
             "version" => crate::facts::T_STR,
             _ => return Abs::Dyn(read),
@@ -420,7 +457,11 @@ impl Js {
         mat: &mut dyn FnMut(&Abs) -> RExpr,
     ) -> RExpr {
         match kind {
-            MODULE => module_value(data),
+            MODULE | CONTEXT | PROVIDER | CONSUMER => handle_value(data),
+            CREATE_CONTEXT => {
+                let m = mat(&data[0]);
+                RExpr::Get(Box::new(m), "createContext".into())
+            }
             CREATE_ELEMENT => {
                 let m = mat(&data[0]);
                 RExpr::Get(Box::new(m), "createElement".into())
@@ -509,8 +550,51 @@ impl Js {
                 }
                 made?
             }
+            HeapObj::Builtin { kind, data } if kind == CREATE_CONTEXT => {
+                // (Made at runtime, as written: its value a context handle,
+                // told apart from others by an id.)
+                let m = data[0].clone();
+                let callee = RExpr::Get(Box::new(Js::handle_expr(&s.heap, match m { Abs::Ref(a) => a, _ => unreachable!("createContext of a module") }).expect("a module handle")), "createContext".into());
+                let mut escaped = std::collections::HashSet::new();
+                let rargs: Vec<RExpr> = args.iter().map(|a| self.operand_rexpr(s, a, &mut escaped, out)).collect();
+                let v = self.runtime_call(s, callee, rargs, pc, out);
+                let id = react.contexts.get();
+                react.contexts.set(id + 1);
+                let c = s.alloc(HeapObj::Builtin { kind: CONTEXT.into(), data: vec![Abs::Num(JsNum::int(id as i64)), v].into() });
+                Abs::Ref(c)
+            }
             HeapObj::Closure { fid, .. } => match react.model_fn(*fid)? {
                 IS_ARRAY => Abs::Bool(matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Array(_))))),
+                PROVIDER_OF => match args.first().and_then(|e| self.provider_context(s, e)) {
+                    Some(id) => Abs::Num(JsNum::int(id as i64)),
+                    None => Abs::Bool(false),
+                },
+                CONSUMER_OF => match args.first().and_then(|e| self.consumer_context(s, e)) {
+                    Some(id) if !react.never_consumed.borrow().contains(&(react_root(self), id)) => Abs::Num(JsNum::int(id as i64)),
+                    _ => Abs::Bool(false),
+                },
+                IS_KNOWN_FN => Abs::Bool(match args.first() {
+                    Some(Abs::Ref(a)) => matches!(s.heap.get(a), Some(HeapObj::Closure { known: true, ident: None, .. })),
+                    Some(Abs::Dyn(RExpr::Var(v))) => !self.facts_off && s.facts.get(v).is_some_and(|i| i.callee.is_some()),
+                    _ => false,
+                }),
+                NEEDS_NO_CONTEXT => Abs::Bool(match args.first() {
+                    Some(Abs::Str(_) | Abs::Num(_) | Abs::Bool(_) | Abs::Null) => true,
+                    Some(v @ Abs::Ref(_)) if Js::is_element(&s.heap, Some(v)) => Js::reads_no_context(&s.heap, v, 0),
+                    _ => false,
+                }),
+                CONSUMABLE => {
+                    let r = Js::renderable(&s.heap, args.first().unwrap_or(&Abs::Undef));
+                    if r {
+                        react.inlined.set(react.inlined.get() + 1);
+                    } else if let Some(id) = args.get(1).and_then(|e| self.consumer_context(s, e)) {
+                        // (Not rendered in place here: nowhere in this root.)
+                        if react.never_consumed.borrow_mut().insert((react_root(self), id)) {
+                            react.grew.set(true);
+                        }
+                    }
+                    Abs::Bool(r)
+                }
                 // (React's `Component` or `PureComponent`, read from its
                 // module: see `module_member`.)
                 EXTENDS_COMPONENT => Abs::Bool(matches!(args.first(), Some(Abs::Dyn(e)) if self.ordinary_fn_value(e))),
@@ -576,7 +660,12 @@ impl Js {
                     let (Some(v), Some(node), Some(Abs::Num(slot))) = (args.first(), args.get(1), args.get(2)) else {
                         unreachable!("__pe_react_keyed(rendered, element, slot)")
                     };
-                    let f = self.element_component(s, node).expect("__pe_react_keyed of an element rendered in place");
+                    // (What it stands for: its component, or the context of
+                    // the Consumer it is.)
+                    let f = match self.element_component(s, node) {
+                        Some(f) => f.to_string(),
+                        None => format!("c{}", self.consumer_context(s, node).expect("__pe_react_keyed of an element rendered in place")),
+                    };
                     // (Where the element is, to React: its key when it has
                     // one, else its place among its siblings; apart, as
                     // React keeps an element's key apart from a place.)
@@ -676,6 +765,79 @@ impl Js {
         self.plain_function(s, &data[E_TYPE]).map(|(f, _)| f).or_else(|| self.simple_class(s, &data[E_TYPE]).map(|c| c.fid))
     }
 
+    /// `context.k` for a context handle: its Provider and Consumer, handles
+    /// too; anything else read at runtime.
+    pub(super) fn context_member(&self, s: &mut State, addr: usize, k: &str) -> Abs {
+        let HeapObj::Builtin { data, .. } = &s.heap[&addr] else { unreachable!("a context handle") };
+        let (id, value) = (data[0].clone(), handle_value(data));
+        let read = RExpr::Get(Box::new(value), k.to_string());
+        let kind = match k {
+            "Provider" => PROVIDER,
+            "Consumer" => CONSUMER,
+            _ => return Abs::Dyn(read),
+        };
+        Abs::Ref(s.alloc(HeapObj::Builtin { kind: kind.into(), data: vec![id, Abs::Dyn(read)].into() }))
+    }
+
+    /// Whether nothing in element `v` reads a context at runtime: host
+    /// elements and fragments (known props) all the way down, their children
+    /// primitives, such elements, or arrays of them.
+    fn reads_no_context(heap: &Heap, v: &Abs, depth: usize) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match v {
+            Abs::Str(_) | Abs::Num(_) | Abs::Bool(_) | Abs::Null | Abs::Undef => true,
+            Abs::Ref(a) => match heap.get(a) {
+                Some(HeapObj::Array(xs)) => (0..xs.len()).all(|i| xs.get(i).is_none_or(|x| Js::reads_no_context(heap, x, depth + 1))),
+                Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => {
+                    if !Js::renders_children(heap, data) || data[E_PROPS_KNOWN] != Abs::Bool(true) || matches!(&data[E_TYPE], Abs::Ref(_)) {
+                        return false;
+                    }
+                    match &data[E_PROPS] {
+                        Abs::Ref(p) => match heap.get(p) {
+                            Some(o @ HeapObj::Object { .. }) => match o.own("children") {
+                                None => true,
+                                Some(pr) => matches!(&pr.val, PVal::Data(c) if Js::reads_no_context(heap, c, depth + 1)),
+                            },
+                            _ => false,
+                        },
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The context (its id) whose handle of kind `kind` an element's type is.
+    fn context_of(s: &State, e: &Abs, kind: &str) -> Option<usize> {
+        let Abs::Ref(e) = e else { return None };
+        let Some(HeapObj::Builtin { kind: ek, data }) = s.heap.get(e) else { return None };
+        if ek != ELEMENT {
+            return None;
+        }
+        let Abs::Ref(t) = &data[E_TYPE] else { return None };
+        match s.heap.get(t)? {
+            HeapObj::Builtin { kind: tk, data: td } if tk == kind => match &td[0] {
+                Abs::Num(n) => Some(n.f() as usize),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The context whose Provider element `e` is (with no ref).
+    fn provider_context(&self, s: &State, e: &Abs) -> Option<usize> {
+        Js::context_of(s, e, PROVIDER)
+    }
+
+    /// The context whose Consumer element `e` is.
+    fn consumer_context(&self, s: &State, e: &Abs) -> Option<usize> {
+        Js::context_of(s, e, CONSUMER)
+    }
+
     /// What the function object an element's type is holds, when known.
     fn element_type_object(&self, s: &State, e: &Abs) -> Option<crate::facts::FnObject> {
         let Abs::Ref(e) = e else { return None };
@@ -692,6 +854,7 @@ impl Js {
     fn renders_children(heap: &Heap, data: &BData) -> bool {
         match &data[E_TYPE] {
             Abs::Str(_) => true,
+            Abs::Ref(t) if matches!(heap.get(t), Some(HeapObj::Builtin { kind, .. }) if kind == PROVIDER) => true,
             Abs::Dyn(RExpr::Get(b, k)) if k == "Fragment" => {
                 matches!(&data[E_MODULE], Abs::Ref(m) if matches!(heap.get(m), Some(HeapObj::Builtin { data: md, .. }) if **b == module_value(md)))
             }
@@ -816,7 +979,7 @@ impl Js {
                     .iter()
                     .map(|(n, k)| match k {
                         crate::facts::KnownVal::Expr(e) => (n.clone(), Abs::Dyn(e.clone())),
-                        crate::facts::KnownVal::Module(..) => unreachable!("a method is no module"),
+                        crate::facts::KnownVal::Handle(..) => unreachable!("a method is no handle"),
                     })
                     .collect();
                 (kf.fid, kf.object.clone(), methods)
@@ -923,7 +1086,9 @@ impl Js {
         // read from the model.)
         let plain = self.plain_function(s, &ty).or_else(|| self.simple_class(s, &ty).map(|c| (c.fid, c.defaults)));
         let defaults = plain.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
-        let props_known = matches!(ty, Abs::Str(_)) || fragment || plain.is_some();
+        // (A context's Provider and Consumer have no `defaultProps`.)
+        let context_type = matches!(&ty, Abs::Ref(t) if matches!(s.heap.get(t), Some(HeapObj::Builtin { kind, .. }) if kind == PROVIDER || kind == CONSUMER));
+        let props_known = matches!(ty, Abs::Str(_)) || fragment || context_type || plain.is_some();
         let mut key = Abs::Null;
         let mut r = Abs::Null;
         let mut props: Vec<Prop> = Vec::new();

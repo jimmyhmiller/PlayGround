@@ -3308,6 +3308,17 @@ impl Compiler {
                 };
                 let kind = if is_var { BindKind::Var } else { BindKind::Lexical };
                 self.bind_pat(&d.name, init, kind, ctx, out)?;
+                // (A `var` it writes once: final once it is written, as for
+                // `var x = e`.)
+                if is_var {
+                    for n in scope::pat_names(&d.name) {
+                        if ctx.once_cells.contains(&n) {
+                            if let Some(b) = ctx.scopes[0].get(&n).copied().filter(|b| b.boxed && b.mapped.is_none()) {
+                                out.push(Stmt::FinalCell(b.slot));
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let name = pat_ident(&d.name)?;
