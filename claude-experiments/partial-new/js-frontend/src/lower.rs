@@ -313,6 +313,10 @@ struct FnCtx {
     /// Names that must be boxed in THIS function (captured + mutated `var`s or
     /// parameters).
     boxed_set: HashSet<String>,
+    /// Of `boxed_set`, the names no code assigns (boxed only to be seen by
+    /// a closure made before their initialization): once a `let`/`const`
+    /// of one is initialized, its cell is final (`Stmt::FinalCell`).
+    final_cells: HashSet<String>,
     /// Of `boxed_set`, the names that are PARAMETERS. Their `{value}` cell is
     /// initialized from the incoming argument (`p = {value: p}`), not from
     /// `undefined` like a hoisted local.
@@ -468,6 +472,7 @@ impl FnCtx {
             loop_depth: 0,
             outer_names,
             boxed_set: HashSet::new(),
+            final_cells: HashSet::new(),
             boxed_params: HashSet::new(),
             hoisted_fns: HashSet::new(),
             is_async: false,
@@ -774,6 +779,7 @@ impl Compiler {
         }
         ctx.boxed_set = boxed_locals(&info, &param_names, &fn_decl_names(stmts));
         ctx.boxed_set.retain(|n| !ctx.dead.contains(n));
+        ctx.final_cells = ctx.boxed_set.iter().filter(|n| !info.assigned.contains(*n)).cloned().collect();
         // Sloppy code with simple parameters: `arguments[i]` and parameter
         // `i` are one variable while the call passed that argument. That is
         // only observable when a parameter is assigned or `arguments` is
@@ -977,12 +983,19 @@ impl Compiler {
     /// (a loop head's per-iteration binding, a declaration in a scope with no
     /// block prologue).
     fn init_boxed_lexical(&mut self, name: &str, value: Expr, ctx: &mut FnCtx, out: &mut Vec<Stmt>) {
-        match ctx.scopes.last().unwrap().get(name).copied() {
-            Some(b) if b.boxed => out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value)),
+        let slot = match ctx.scopes.last().unwrap().get(name).copied() {
+            Some(b) if b.boxed => {
+                out.push(Stmt::SetProp(Expr::Var(b.slot), "value".to_string(), value));
+                b.slot
+            }
             _ => {
                 let slot = ctx.declare_boxed(name, true);
                 out.push(Stmt::Let(slot, Expr::Object(vec![("value".to_string(), value)])));
+                slot
             }
+        };
+        if ctx.final_cells.contains(name) {
+            out.push(Stmt::FinalCell(slot));
         }
     }
 

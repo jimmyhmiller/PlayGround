@@ -275,6 +275,10 @@ pub enum Stmt {
     /// The local `slot` holds a value of one of the types `mask` (`facts`
     /// bits) from here on: a trusted TypeScript annotation. Nothing runs.
     AssumeType(usize, u16),
+    /// The local `slot` holds the cell of a captured variable that nothing
+    /// assigns from here on (a `let`/`const` just initialized that no code
+    /// assigns): its value is final. Nothing runs.
+    FinalCell(usize),
     /// `try { body } catch (e?) { handler }`. Exceptions are modeled as control
     /// flow: a `throw` reached during specialization becomes a jump to the
     /// catch. `finally` is not yet modeled.
@@ -470,6 +474,8 @@ enum Instr {
     Pop,
     /// `[] -> []`: see `Stmt::AssumeType`.
     AssumeType(usize, u16),
+    /// `[] -> []`: see `Stmt::FinalCell`.
+    FinalCell(usize),
 }
 
 // ---------------------------------------------------------------------------
@@ -871,7 +877,8 @@ fn stack_operands(i: &Instr) -> usize {
         | Instr::PushHandler { .. }
         | Instr::TryFinally { .. }
         | Instr::PopHandler
-        | Instr::AssumeType(..) => 0,
+        | Instr::AssumeType(..)
+        | Instr::FinalCell(_) => 0,
     }
 }
 
@@ -887,6 +894,10 @@ enum ObjClass {
     /// indices alias parameters (see `lower`'s mapped-parameter rewrite),
     /// which deleting or redefining one would break.
     Arguments { strict: bool, mapped: usize },
+    /// The cell (`{value}`) of a captured variable nothing assigns after
+    /// its initialization (see `Stmt::FinalCell`): its value is final.
+    /// Otherwise an ordinary object.
+    FinalCell,
 }
 
 /// A dynamic `if` whose arms assign primitive slots differently: on reaching
@@ -1096,7 +1107,7 @@ impl HeapObj {
     /// A plain data object: intrinsic prototype, only default-attribute data
     /// properties. The common case, materialized as an object literal.
     fn is_plain_object(&self) -> bool {
-        matches!(self, HeapObj::Object { props, proto: Abs::Undef, class: ObjClass::Ordinary }
+        matches!(self, HeapObj::Object { props, proto: Abs::Undef, class: ObjClass::Ordinary | ObjClass::FinalCell }
             if props.iter().all(|p| p.attrs == DEFAULT_ATTRS && matches!(p.val, PVal::Data(_))))
     }
 }
@@ -1686,7 +1697,7 @@ fn analyze_loop_mutations(
             }
             Instr::NewRegExp { .. } => stack.push(None),
             Instr::JmpIfFalsy(_) => popn!(1),
-            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) => {}
+            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) | Instr::FinalCell(_) => {}
         }
     }
     (bases, true)
@@ -1889,7 +1900,7 @@ fn analyze_dispatch_drivers(
             Instr::DeletePropOp(_) => {
                 let _ = pop!();
             }
-            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) => {}
+            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) | Instr::FinalCell(_) => {}
         }
     }
     drivers
@@ -2151,6 +2162,7 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
             }
             Stmt::Switch(disc, clauses) => compile_switch(disc, clauses, code, aux),
             Stmt::AssumeType(slot, mask) => code.push(Instr::AssumeType(*slot, *mask)),
+            Stmt::FinalCell(slot) => code.push(Instr::FinalCell(*slot)),
             Stmt::Throw(e) => {
                 compile_expr(e, code, aux);
                 code.push(Instr::Throw);
@@ -6135,6 +6147,16 @@ impl Js {
                     v
                 };
                 self.push(s, v)
+            }
+            Instr::FinalCell(slot) => {
+                if let Abs::Ref(a) = s.top().locals[*slot] {
+                    if let Some(HeapObj::Object { props, class: class @ ObjClass::Ordinary, .. }) = s.heap.get_mut(&a) {
+                        if props.len() == 1 && props[0].key == "value" {
+                            *class = ObjClass::FinalCell;
+                        }
+                    }
+                }
+                self.advance(s)
             }
             Instr::AssumeType(slot, mask) => {
                 // What the variable's value is known to be (a residual
@@ -14461,6 +14483,24 @@ impl Js {
                 (*addr, h)
             })
             .collect();
+        // (A final cell's value is a fact of its runtime variable: no code
+        // can change it.)
+        if !self.facts_off {
+            for a in &reach {
+                let Some(HeapObj::Object { props, class: ObjClass::FinalCell, .. }) = heap.get(a) else { continue };
+                let Some(PVal::Data(v)) = props.first().map(|p| &p.val) else { continue };
+                let e = match v {
+                    Abs::Ref(c) if reach.contains(c) || s.escaped.contains(c) => RExpr::Var(Js::escape_var(*c)),
+                    Abs::Ref(_) => continue,
+                    v => v.to_rexpr(),
+                };
+                let var = Js::escape_var(*a);
+                let fixed = vec![("value".to_string(), e)];
+                let info = Info { types: crate::facts::T_OBJ, truthy: Some(true), fixed: fixed.clone(), ..Info::top() };
+                s.facts.insert(var, info);
+                self.pending_fixed.borrow_mut().insert(var, fixed);
+            }
+        }
         s.escaped.extend(reach.iter().copied());
         escaped.extend(reach);
         root
@@ -15767,7 +15807,7 @@ impl Js {
                     "the Rust reference interpreter cannot run a function kept as source; validate with the Node oracle"
                 ),
                 Instr::PushBool(b) => ostack.push(JsVal::Bool(*b)),
-                Instr::AssumeType(..) => {}
+                Instr::AssumeType(..) | Instr::FinalCell(_) => {}
                 Instr::PushUndef => ostack.push(JsVal::Undef),
                 Instr::PushNull => ostack.push(JsVal::Null),
                 Instr::PushThis => panic!(
