@@ -125,21 +125,15 @@ pub fn program_to_js(
             if forced && src.is_none() {
                 continue;
             }
+            // (Its source only when it must rerun at runtime: the
+            // specialized form holds what was computed.)
             let pick = match (spec, src) {
-                (Some(a), Some(b)) => {
-                    if forced || source_wins(&b.0, &a.0) {
-                        inline_from_source.insert(rfid);
-                        Some(b)
-                    } else {
-                        Some(a)
-                    }
-                }
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => {
+                (_, Some(b)) if forced => {
                     inline_from_source.insert(rfid);
                     Some(b)
                 }
-                (None, None) => None,
+                (Some(a), _) => Some(a),
+                (None, _) => None,
             };
             if let Some(entry) = pick {
                 INLINE.with(|m| m.borrow_mut().insert(rfid, entry));
@@ -298,7 +292,7 @@ pub fn program_to_js(
         if nested {
             let spec = nested_factory(rfid, rf, short_names);
             let pick = match from_source {
-                Some(f) if forced || source_wins(&f, &spec) => {
+                Some(f) if forced => {
                     from_source_used.insert(rfid);
                     f
                 }
@@ -307,7 +301,7 @@ pub fn program_to_js(
             let _ = writeln!(s, "{pick}");
             continue;
         }
-        if let Some(f) = from_source {
+        if let Some(f) = from_source.filter(|_| forced) {
             // (The specialized form here is a flat function plus a factory.)
             from_source_used.insert(rfid);
             let _ = writeln!(s, "{f}");
@@ -408,7 +402,7 @@ pub fn program_to_js(
             value
         };
         let value = match src.and_then(|src| crate::source_mode::value(rfid, name, src)).filter(|_| !matches!(rf.kind, FnKind::ClassCtor { .. })) {
-            Some(v) if forced || source_wins(&v, &value) => {
+            Some(v) if forced => {
                 from_source_used.insert(rfid);
                 v
             }
@@ -514,66 +508,6 @@ fn strict_value(rfid: usize, expr: &str, wrap_strict: bool) -> String {
     } else {
         format!("var __rf{rfid} = {expr};")
     }
-}
-
-/// The size of JavaScript text without whitespace (how output size is compared).
-fn js_size(code: &str) -> usize {
-    strip_comments(code).chars().filter(|c| !c.is_whitespace()).count()
-}
-
-/// Whether a function's source form is the one to emit rather than its
-/// specialized form: smaller (comments not counted), or as small and with
-/// comments of the original in it (they are kept).
-fn source_wins(source: &str, specialized: &str) -> bool {
-    let (a, b) = (js_size(source), js_size(specialized));
-    a < b || (a == b && strip_comments(source).len() < source.len())
-}
-
-/// `code` without its comments (outside string and template literals).
-fn strip_comments(code: &str) -> String {
-    let cs: Vec<char> = code.chars().collect();
-    let mut out = String::with_capacity(code.len());
-    let mut i = 0;
-    let mut quote: Option<char> = None;
-    while i < cs.len() {
-        let c = cs[i];
-        if let Some(q) = quote {
-            out.push(c);
-            if c == '\\' && i + 1 < cs.len() {
-                out.push(cs[i + 1]);
-                i += 2;
-                continue;
-            }
-            if c == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '"' || c == '\'' || c == '`' {
-            quote = Some(c);
-            out.push(c);
-            i += 1;
-            continue;
-        }
-        if c == '/' && i + 1 < cs.len() && cs[i + 1] == '*' {
-            let mut j = i + 2;
-            while j + 1 < cs.len() && !(cs[j] == '*' && cs[j + 1] == '/') {
-                j += 1;
-            }
-            i = j + 2;
-            continue;
-        }
-        if c == '/' && i + 1 < cs.len() && cs[i + 1] == '/' {
-            while i < cs.len() && cs[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
 }
 
 /// `__mk<rfid>(captures...)` holding the closure's body: it returns a
