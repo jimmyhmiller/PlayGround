@@ -10865,21 +10865,6 @@ impl Js {
                 Some(Abs::Ref(t))
             }
             ("Object", "defineProperty") if args.len() == 3 => {
-                // (Onto a runtime object: a descriptor nothing else can see
-                // needs no `false` attribute, the default.)
-                if let (false, Abs::Ref(d)) = (matches!(arg(0), Abs::Ref(_)), arg(2)) {
-                    if !self.referenced_elsewhere(s, d) {
-                        if let Some(HeapObj::Object { props, proto, .. }) = s.heap.get_mut(&d) {
-                            if *proto == INTRINSIC_PROTO {
-                                props.retain(|p| {
-                                    !(matches!(p.key.as_str(), "enumerable" | "configurable" | "writable")
-                                        && p.attrs == DEFAULT_ATTRS
-                                        && matches!(p.val, PVal::Data(Abs::Bool(false))))
-                                });
-                            }
-                        }
-                    }
-                }
                 let Abs::Ref(o) = arg(0) else { return None };
                 if !matches!(&s.heap[&o], HeapObj::Object { .. }) {
                     return None;
