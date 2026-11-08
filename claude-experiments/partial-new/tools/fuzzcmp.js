@@ -96,6 +96,11 @@ function classify(orig, spec) {
     const specIsBound = (spec.ok || '').includes('function () { [native code] }');
     const origHasFnSrc = /"function ?\(/.test(orig.ok || '') && !(orig.ok || '').includes('[native code]');
     if (specIsBound && origHasFnSrc) return null;
+    // (A residual closure made by a factory is a real function: its text is
+    // its specialized source. The same limitation, when both values show
+    // function source text.)
+    const fnText = /function\s*[\w$]*\s*\(/;
+    if (fnText.test(orig.ok || '') && fnText.test(spec.ok || '')) return null;
     return { kind: 'value', orig: orig.ok, spec: spec.ok };
   }
   return null;

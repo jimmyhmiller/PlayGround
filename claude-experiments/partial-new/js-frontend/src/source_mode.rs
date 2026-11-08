@@ -140,6 +140,24 @@ fn needs_directive(src: &FnSource) -> bool {
 /// A name the residual itself defines (`__rf<n>`, `__mk<n>`, its `__pe_`
 /// helpers, a factory's `__this`, a wrapper's `__f`): a global of the same
 /// name would be shadowed.
+/// `class` with each name in `cells` (a variable of an enclosing function
+/// the class gets as its `{value}` cell) read and written as `name.value`;
+/// `false` (unchanged) when the rewrite cannot express it (a binding of
+/// such a name inside, a direct `eval`).
+pub fn class_with_cells(class: &mut ast::Class, cells: &BTreeSet<String>) -> bool {
+    if cells.is_empty() {
+        return true;
+    }
+    let mut check = Check { boxed: cells, refuse: false, allow_eval: false, class_mode: true };
+    class.visit_with(&mut check);
+    if check.refuse {
+        return false;
+    }
+    let mut rw = Rewrite { boxed: cells };
+    class.visit_mut_with(&mut rw);
+    true
+}
+
 /// Whether `n` can be a parameter of a wrapper the residual makes: an
 /// identifier that is no name the residual reserves.
 pub fn is_plain_param_name(n: &str) -> bool {
@@ -198,7 +216,7 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
     }
     let mut node = src.node.clone();
     // Refuse what the rewrite cannot express.
-    let mut check = Check { boxed: &boxed, refuse: false, allow_eval };
+    let mut check = Check { boxed: &boxed, refuse: false, allow_eval, class_mode: false };
     match &node {
         FnNode::Class { .. } => return None,
         FnNode::Function { func, own_name } => {
@@ -422,14 +440,30 @@ struct Check<'a> {
     boxed: &'a BTreeSet<String>,
     refuse: bool,
     allow_eval: bool,
+    /// Checking a class (`class_with_cells`): its members' own `super` is
+    /// kept, and an assignment to a cell's name is rewritten.
+    class_mode: bool,
 }
 
 impl Visit for Check<'_> {
     fn visit_super(&mut self, _: &ast::Super) {
-        self.refuse = true;
+        if !self.class_mode {
+            self.refuse = true;
+        }
     }
-    fn visit_super_prop_expr(&mut self, _: &ast::SuperPropExpr) {
-        self.refuse = true;
+    fn visit_super_prop_expr(&mut self, s: &ast::SuperPropExpr) {
+        if !self.class_mode {
+            self.refuse = true;
+        }
+        s.visit_children_with(self);
+    }
+    // (For a class: an assignment's target names the cell, `x = v`
+    // becomes `x.value = v`.)
+    fn visit_simple_assign_target(&mut self, t: &ast::SimpleAssignTarget) {
+        if self.class_mode && matches!(t, ast::SimpleAssignTarget::Ident(_)) {
+            return;
+        }
+        t.visit_children_with(self);
     }
     // A binding of a cell's name anywhere inside would shadow it.
     fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
@@ -493,6 +527,45 @@ fn cell_member(id: &ast::Ident) -> ast::MemberExpr {
 }
 
 impl VisitMut for Rewrite<'_> {
+    // (A call of a cell's value has no `this`: `(0, x.value)(...)`, not the
+    // method call `x.value(...)`.)
+    fn visit_mut_callee(&mut self, c: &mut ast::Callee) {
+        if let ast::Callee::Expr(e) = c {
+            if let ast::Expr::Ident(id) = &**e {
+                if self.boxed.contains(&id.sym.to_string()) {
+                    let zero = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: DUMMY_SP, value: 0.0, raw: None }));
+                    let seq = ast::Expr::Seq(ast::SeqExpr { span: DUMMY_SP, exprs: vec![Box::new(zero), Box::new(ast::Expr::Member(cell_member(id)))] });
+                    *e = Box::new(ast::Expr::Paren(ast::ParenExpr { span: DUMMY_SP, expr: Box::new(seq) }));
+                    return;
+                }
+            }
+        }
+        c.visit_mut_children_with(self);
+    }
+    fn visit_mut_tagged_tpl(&mut self, t: &mut ast::TaggedTpl) {
+        if let ast::Expr::Ident(id) = &*t.tag {
+            if self.boxed.contains(&id.sym.to_string()) {
+                let zero = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: DUMMY_SP, value: 0.0, raw: None }));
+                let seq = ast::Expr::Seq(ast::SeqExpr { span: DUMMY_SP, exprs: vec![Box::new(zero), Box::new(ast::Expr::Member(cell_member(id)))] });
+                t.tag = Box::new(ast::Expr::Paren(ast::ParenExpr { span: DUMMY_SP, expr: Box::new(seq) }));
+                t.tpl.visit_mut_with(self);
+                return;
+            }
+        }
+        t.visit_mut_children_with(self);
+    }
+    fn visit_mut_opt_call(&mut self, c: &mut ast::OptCall) {
+        if let ast::Expr::Ident(id) = &*c.callee {
+            if self.boxed.contains(&id.sym.to_string()) {
+                let zero = ast::Expr::Lit(ast::Lit::Num(ast::Number { span: DUMMY_SP, value: 0.0, raw: None }));
+                let seq = ast::Expr::Seq(ast::SeqExpr { span: DUMMY_SP, exprs: vec![Box::new(zero), Box::new(ast::Expr::Member(cell_member(id)))] });
+                c.callee = Box::new(ast::Expr::Paren(ast::ParenExpr { span: DUMMY_SP, expr: Box::new(seq) }));
+                c.args.visit_mut_with(self);
+                return;
+            }
+        }
+        c.visit_mut_children_with(self);
+    }
     fn visit_mut_expr(&mut self, e: &mut ast::Expr) {
         if let ast::Expr::Ident(id) = e {
             if self.boxed.contains(&id.sym.to_string()) {

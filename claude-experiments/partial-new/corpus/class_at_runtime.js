@@ -47,7 +47,33 @@ function main(n) {
     const zero = { v: 42 };
     return new UsesLater();
   }
+  // A variable the class shares with other code that assigns it.
+  let factor = n + 1;
+  function setFactor(v) {
+    factor = v;
+  }
+  class Scaled {
+    #k = 2;
+    scaled(x) {
+      return x * factor * this.#k;
+    }
+    static bump() {
+      factor += 10;
+    }
+  }
+  const sc = new Scaled();
+  const s1 = sc.scaled(3);
+  setFactor(5);
+  Scaled.bump();
+  const s2 = sc.scaled(3);
+  Thing.prototype[Symbol.iterator] = function* () {
+    yield "it";
+  };
   return [
+    s1,
+    s2,
+    factor,
+    [...t].join(""),
     log.join("/"),
     t.a(),
     t.b,

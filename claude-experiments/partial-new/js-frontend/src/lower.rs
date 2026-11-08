@@ -2214,6 +2214,7 @@ impl Compiler {
         let ret = ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(as_expr)) });
         let info = scope::analyze(&[], scope::Body::Stmts(std::slice::from_ref(&ret)), false);
         let mut locals: Vec<String> = Vec::new();
+        let mut cells: BTreeSet<String> = BTreeSet::new();
         let mut globals = BTreeSet::new();
         for n in &info.free {
             if Some(n.as_str()) == name {
@@ -2224,13 +2225,24 @@ impl Compiler {
                 globals.insert(n.clone());
                 continue;
             }
-            // (Its value now is its value from now on: nothing assigns it, and
-            // it is initialized.)
-            let initialized = ctx.resolve_binding(n).is_some_and(|b| ctx.initialized.contains(&b.slot));
-            if n == "arguments" || !initialized || assigned.contains(n) || ctx.outer_assigned.contains(n) || !crate::source_mode::is_plain_param_name(n) {
+            if n == "arguments" || !crate::source_mode::is_plain_param_name(n) {
                 return Ok(None);
             }
+            match ctx.resolve_binding(n) {
+                // A variable in a cell: the class gets the cell (it shares
+                // the variable, whatever assigns it when).
+                Some(b) if b.boxed && b.mapped.is_none() => {
+                    cells.insert(n.clone());
+                }
+                // Else its value now is its value from now on: nothing
+                // assigns it, and it is initialized.
+                Some(b) if ctx.initialized.contains(&b.slot) && !assigned.contains(n) && !ctx.outer_assigned.contains(n) => {}
+                _ => return Ok(None),
+            }
             locals.push(n.clone());
+        }
+        if !crate::source_mode::class_with_cells(&mut c, &cells) {
+            return Ok(None);
         }
         if heritage.is_some() {
             c.super_class = Some(Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(crate::source_mode::PARENT_PLACEHOLDER.into(), Default::default()))));
@@ -2250,7 +2262,8 @@ impl Compiler {
         }
         for n in &locals {
             params.push(n.clone());
-            args.push(self.lower_expr(&ast::Expr::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), Default::default())), ctx)?);
+            let b = ctx.resolve_binding(n).expect("a local the class names");
+            args.push(if cells.contains(n) { Expr::Var(b.slot) } else { b.read() });
         }
         let globals: Vec<String> = globals.into_iter().collect();
         if params.is_empty() && !runs_code {

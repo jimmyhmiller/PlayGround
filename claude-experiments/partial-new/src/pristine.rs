@@ -118,8 +118,14 @@ struct Ctx {
 /// Is `e` certainly a symbol (a fresh one from the trusted `Symbol`), so no
 /// global's name as a property key?
 fn is_symbol(e: &RExpr, cx: &Ctx) -> bool {
+    const WELL_KNOWN: &[&str] = &[
+        "asyncIterator", "hasInstance", "isConcatSpreadable", "iterator", "match", "matchAll", "replace", "search", "species",
+        "split", "toPrimitive", "toStringTag", "unscopables",
+    ];
     match e {
         RExpr::Call(c, _) => cx.trust.contains("Symbol") && matches!(&**c, RExpr::Global(g) if g == "Symbol"),
+        // (A well-known symbol of the trusted `Symbol`.)
+        RExpr::Get(o, k) => cx.trust.contains("Symbol") && matches!(&**o, RExpr::Global(g) if g == "Symbol") && WELL_KNOWN.contains(&k.as_str()),
         RExpr::Var(v) => match cx.defs.get(v) {
             Some(ds) if !ds.is_empty() => ds.iter().all(|d| matches!(d, Def::Expr(x) if !matches!(x, RExpr::Var(_)) && is_symbol(x, cx))),
             _ => false,
