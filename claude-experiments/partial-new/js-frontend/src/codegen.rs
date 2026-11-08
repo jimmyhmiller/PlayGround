@@ -122,7 +122,7 @@ pub fn program_to_js(
                 .and_then(|src| crate::source_mode::expr(&fns[rfid].js_name, src).map(|t| (t, src.globals.iter().cloned().collect())));
             let pick = match (spec, src) {
                 (Some(a), Some(b)) => {
-                    if js_size(&b.0) < js_size(&a.0) {
+                    if source_wins(&b.0, &a.0) {
                         inline_from_source.insert(rfid);
                         Some(b)
                     } else {
@@ -258,7 +258,7 @@ pub fn program_to_js(
         if nested {
             let spec = nested_factory(rfid, rf, short_names);
             let pick = match from_source {
-                Some(f) if js_size(&f) < js_size(&spec) => {
+                Some(f) if source_wins(&f, &spec) => {
                     from_source_used.insert(rfid);
                     f
                 }
@@ -361,7 +361,7 @@ pub fn program_to_js(
             value
         };
         let value = match src.and_then(|src| crate::source_mode::value(rfid, name, src)).filter(|_| !matches!(rf.kind, FnKind::ClassCtor { .. })) {
-            Some(v) if js_size(&v) < js_size(&value) => {
+            Some(v) if source_wins(&v, &value) => {
                 from_source_used.insert(rfid);
                 v
             }
@@ -470,7 +470,62 @@ fn strict_value(rfid: usize, expr: &str, wrap_strict: bool) -> String {
 
 /// The size of JavaScript text without whitespace (how output size is compared).
 fn js_size(code: &str) -> usize {
-    code.chars().filter(|c| !c.is_whitespace()).count()
+    strip_comments(code).chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// Whether a function's source form is the one to emit rather than its
+/// specialized form: smaller (comments not counted), or as small and with
+/// comments of the original in it (they are kept).
+fn source_wins(source: &str, specialized: &str) -> bool {
+    let (a, b) = (js_size(source), js_size(specialized));
+    a < b || (a == b && strip_comments(source).len() < source.len())
+}
+
+/// `code` without its comments (outside string and template literals).
+fn strip_comments(code: &str) -> String {
+    let cs: Vec<char> = code.chars().collect();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < cs.len() {
+        let c = cs[i];
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' && i + 1 < cs.len() {
+                out.push(cs[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' || c == '`' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < cs.len() && cs[i + 1] == '*' {
+            let mut j = i + 2;
+            while j + 1 < cs.len() && !(cs[j] == '*' && cs[j + 1] == '/') {
+                j += 1;
+            }
+            i = j + 2;
+            continue;
+        }
+        if c == '/' && i + 1 < cs.len() && cs[i + 1] == '/' {
+            while i < cs.len() && cs[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// `__mk<rfid>(captures...)` holding the closure's body: it returns a

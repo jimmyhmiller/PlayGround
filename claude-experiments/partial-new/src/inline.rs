@@ -287,11 +287,14 @@ fn inline_program(
                 continue;
             };
             let single = !keep.contains(&t) && defs.get(&t) == Some(&1) && uses.get(&t) == Some(&1);
+            // (A value that reads no state and makes only fresh values may go
+            // anywhere in the next statement: nothing there can tell.)
+            let free = op_value(&b.ops[i]).is_some_and(|v| state_free(&v));
             let foldable = single
                 && if i + 1 < b.ops.len() {
-                    use_is_first(&b.ops[i + 1], t)
+                    use_is_first(&b.ops[i + 1], t) || (free && !matches!(&b.ops[i + 1], Op::Try { .. }) && op_exprs(&b.ops[i + 1]).iter().any(|e| mentions(e, t)))
                 } else {
-                    matches!(&b.term, Terminator::Cond { cond: Cond::Falsy(e), .. } if cond_use_is_first(e, t))
+                    matches!(&b.term, Terminator::Cond { cond: Cond::Falsy(e), .. } if cond_use_is_first(e, t) || (free && mentions(e, t)))
                 };
             if !foldable {
                 i += 1;
@@ -590,18 +593,21 @@ fn has_effect(e: &RExpr, pure_call: &dyn Fn(&RExpr) -> bool) -> bool {
 /// value reads only variables and builds values (a function, a literal),
 /// which the condition does not read. It then runs once on every path, as
 /// it did, and is written once.
+/// A value that reads no state and makes only fresh values: variables,
+/// literals, functions, literals of these.
+fn state_free(e: &RExpr) -> bool {
+    match e {
+        RExpr::Var(_) | RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::BigInt(_) | RExpr::This => true,
+        RExpr::NewFn { .. } | RExpr::Verbatim(..) | RExpr::Hole | RExpr::RegexLit(..) => true,
+        RExpr::FnRef { caps, .. } => caps.iter().all(state_free),
+        RExpr::ArrayLit(xs) => xs.iter().all(state_free),
+        RExpr::ObjectLit(fs) => fs.iter().all(|(_, x)| state_free(x)),
+        _ => false,
+    }
+}
+
 pub fn hoist_common_prefix(prog: &mut Program<Op, Cond>) {
     use crate::coalesce::{rexpr_vars, succs};
-    fn state_free(e: &RExpr) -> bool {
-        match e {
-            RExpr::Var(_) | RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::BigInt(_) | RExpr::This => true,
-            RExpr::NewFn { .. } | RExpr::Verbatim(..) | RExpr::Hole | RExpr::RegexLit(..) => true,
-            RExpr::FnRef { caps, .. } => caps.iter().all(state_free),
-            RExpr::ArrayLit(xs) => xs.iter().all(state_free),
-            RExpr::ObjectLit(fs) => fs.iter().all(|(_, x)| state_free(x)),
-            _ => false,
-        }
-    }
     fn same_def(a: &Op, b: &Op) -> Option<usize> {
         match (a, b) {
             (Op::Assign { var: v1, expr: e1 }, Op::Assign { var: v2, expr: e2 }) | (Op::Eval { dst: v1, expr: e1 }, Op::Eval { dst: v2, expr: e2 })

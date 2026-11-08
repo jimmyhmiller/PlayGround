@@ -220,6 +220,7 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
     }
     // A capture is a parameter of the factory: one no binding inside
     // shadows takes a short name no identifier inside uses.
+    let mentions_name;
     {
         let mut idents = Idents::default();
         match &node {
@@ -233,9 +234,11 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
             FnNode::Method(m) => m.function.visit_with(&mut idents),
             FnNode::Class { .. } => return None,
         }
+        mentions_name = idents.all.contains(js_name);
         let mut renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut taken: BTreeSet<String> = idents.all.clone();
         taken.extend(params.iter().cloned());
+        taken.insert(js_name.to_string());
         let mut next = 0usize;
         for p in params.iter_mut() {
             if p == "__this" || idents.bound.contains(p) || p.len() <= 2 {
@@ -274,6 +277,11 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
         // A declaration's name is a binding of its scope (a capture, if the
         // body uses it), not of the function: an anonymous function named by
         // its property definition.
+        // (Its own name when nothing inside names it: the same function.)
+        FnNode::Function { func, own_name: None } if !allow_eval && !mentions_name && is_identifier(js_name) && !RESERVED.contains(&js_name) && !is_reserved_word(js_name) => {
+            let id = ast::Ident::new_no_ctxt(js_name.into(), DUMMY_SP);
+            print(&ast::Expr::Fn(ast::FnExpr { ident: Some(id), function: Box::new(func) }))?
+        }
         FnNode::Function { func, own_name: None } => {
             named(print(&ast::Expr::Fn(ast::FnExpr { ident: None, function: Box::new(func) }))?)
         }
@@ -375,6 +383,18 @@ impl VisitMut for Rename<'_> {
     }
     fn visit_mut_break_stmt(&mut self, _: &mut ast::BreakStmt) {}
     fn visit_mut_continue_stmt(&mut self, _: &mut ast::ContinueStmt) {}
+}
+
+/// A reserved word of strict code (not a binding name).
+fn is_reserved_word(n: &str) -> bool {
+    matches!(
+        n,
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "export"
+            | "extends" | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "return" | "super"
+            | "switch" | "this" | "throw" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" | "let" | "static"
+            | "implements" | "interface" | "package" | "private" | "protected" | "public" | "await" | "enum" | "null" | "true"
+            | "false" | "eval" | "arguments" | "undefined"
+    )
 }
 
 /// The `n`th short name: `a`..`z`, then `a0`.. (as the residual's own).
@@ -521,11 +541,36 @@ fn print(e: &ast::Expr) -> Option<String> {
     let e = &e;
     let cm: Lrc<SourceMap> = Default::default();
     let mut buf = Vec::new();
+    // (With the comments inside the source: they are kept. Only those
+    // strictly inside it: one before it is not its own.)
+    let comments = crate::COMMENTS.with(|c| c.borrow().clone()).map(|all| {
+        use swc_common::comments::Comments;
+        use swc_common::Spanned;
+        let span = e.span();
+        let inside = swc_common::comments::SingleThreadedComments::default();
+        let (leading, trailing) = all.borrow_all();
+        for (pos, cs) in leading.iter() {
+            if *pos > span.lo && *pos < span.hi {
+                for c in cs {
+                    inside.add_leading(*pos, c.clone());
+                }
+            }
+        }
+        for (pos, cs) in trailing.iter() {
+            if *pos > span.lo && *pos < span.hi {
+                for c in cs {
+                    inside.add_trailing(*pos, c.clone());
+                }
+            }
+        }
+        inside
+    });
+
     {
         let mut emitter = Emitter {
             cfg: Config::default(),
             cm: cm.clone(),
-            comments: None,
+            comments: comments.as_ref().map(|c| c as &dyn swc_common::comments::Comments),
             wr: JsWriter::new(cm, "\n", &mut buf, None),
         };
         e.emit_with(&mut emitter).ok()?;

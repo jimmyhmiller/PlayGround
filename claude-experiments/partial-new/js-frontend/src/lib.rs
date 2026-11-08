@@ -110,12 +110,20 @@ pub fn run_reference(src: &str, input: i64) -> Result<DeepVal, String> {
     Ok(vm.run_reference(input))
 }
 
+thread_local! {
+    /// The comments of the source last parsed, by position: a function
+    /// emitted from its source keeps the ones inside it (see `source_mode`).
+    pub(crate) static COMMENTS: std::cell::RefCell<Option<swc_common::comments::SingleThreadedComments>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Parse a TypeScript source string into an SWC module with its types
 /// erased (see `ts`), or a human-readable error.
 pub fn parse_ts(src: &str) -> Result<Module, String> {
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(Lrc::new(FileName::Custom("input.ts".into())), src.to_string());
-    let lexer = Lexer::new(Syntax::Typescript(Default::default()), EsVersion::EsNext, StringInput::from(&*fm), None);
+    let comments = swc_common::comments::SingleThreadedComments::default();
+    let lexer = Lexer::new(Syntax::Typescript(Default::default()), EsVersion::EsNext, StringInput::from(&*fm), Some(&comments));
+    COMMENTS.with(|c| *c.borrow_mut() = Some(comments.clone()));
     let mut parser = Parser::new_from(lexer);
     let mut m = parser.parse_module().map_err(|e| format!("parse error: {:?}", e.kind()))?;
     ts::erase(&mut m)?;
@@ -124,14 +132,28 @@ pub fn parse_ts(src: &str) -> Result<Module, String> {
 
 /// Parse a JS source string into an SWC module, or a human-readable error.
 pub fn parse(src: &str) -> Result<Module, String> {
+    parse_impl(src, false)
+}
+
+/// `parse` for the program being specialized: its comments are kept (see
+/// `COMMENTS`).
+pub fn parse_program(src: &str) -> Result<Module, String> {
+    parse_impl(src, true)
+}
+
+fn parse_impl(src: &str, record: bool) -> Result<Module, String> {
     let cm: Lrc<SourceMap> = Default::default();
     let fm = cm.new_source_file(Lrc::new(FileName::Custom("input.js".into())), src.to_string());
+    let comments = swc_common::comments::SingleThreadedComments::default();
     let lexer = Lexer::new(
         Syntax::Es(Default::default()),
         EsVersion::EsNext,
         StringInput::from(&*fm),
-        None,
+        if record { Some(&comments) } else { None },
     );
+    if record {
+        COMMENTS.with(|c| *c.borrow_mut() = Some(comments.clone()));
+    }
     let mut parser = Parser::new_from(lexer);
     parser
         .parse_module()

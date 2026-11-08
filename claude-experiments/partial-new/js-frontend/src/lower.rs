@@ -90,7 +90,7 @@ pub struct LowerOpts {
 pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<FuncDef>, Vec<Option<FnSource>>)> {
     let closed_script = opts.closed_script;
     let trust_types = opts.typescript && opts.trust_types;
-    let module = if opts.typescript { crate::parse_ts(src)? } else { crate::parse(src)? };
+    let module = if opts.typescript { crate::parse_ts(src)? } else { crate::parse_program(src)? };
     reject_unsupported(&module)?;
     let script_strict = {
         let stmts: Vec<ast::Stmt> =
