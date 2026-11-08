@@ -10288,6 +10288,8 @@ impl Js {
             "Set" if matches!(callee, Abs::Dyn(_)) => Some("Set"),
             "WeakMap" if matches!(callee, Abs::Dyn(_)) => Some("WeakMap"),
             "WeakSet" if matches!(callee, Abs::Dyn(_)) => Some("WeakSet"),
+            "Object" if matches!(callee, Abs::Dyn(_)) => Some("Object"),
+            "String" if matches!(callee, Abs::Dyn(_)) => Some("String"),
             _ => None,
         }
     }
@@ -10296,6 +10298,21 @@ impl Js {
     /// caller residualizes) when the inputs are not static enough to fold.
     fn try_builtin_new(&self, name: &str, args: &[Abs], s: &mut State) -> Option<Abs> {
         match name {
+            // `new Object()` (or of `undefined`/`null`): a fresh ordinary object.
+            "Object" => match args.first() {
+                None | Some(Abs::Undef | Abs::Null) => Some(Abs::Ref(s.alloc(HeapObj::object(vec![])))),
+                _ => None,
+            },
+            // `new String(v)` of a static primitive: a String object (a
+            // runtime value once anything but its identity is used).
+            "String" => {
+                let text = match args.first() {
+                    None => String::new(),
+                    Some(v @ (Abs::Str(_) | Abs::Num(_) | Abs::Bool(_) | Abs::Undef | Abs::Null)) => self.to_string_static(s, v)?,
+                    _ => return None,
+                };
+                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "StringObject".into(), data: vec![Abs::Str(text)] })))
+            }
             "TextDecoder" => {
                 let addr = s.alloc(HeapObj::Builtin { kind: "TextDecoder".into(), data: vec![] });
                 Some(Abs::Ref(addr))
@@ -13839,6 +13856,9 @@ impl Js {
                     }
                 }
             }
+            HeapObj::Builtin { kind, data } if kind == "StringObject" => {
+                out.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global("String".into())), vec![data[0].to_rexpr()]) });
+            }
             HeapObj::Builtin { kind, data } if kind == "RegExp" => {
                 let data = data.clone();
                 // A literal: a fresh intrinsic RegExp whatever `RegExp` names.
@@ -14305,6 +14325,9 @@ impl Js {
             HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
                 let expr = typed_buffer_expr(data);
                 shells.push(Op::Eval { dst, expr });
+            }
+            HeapObj::Builtin { kind, data } if kind == "StringObject" => {
+                shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global("String".into())), vec![data[0].to_rexpr()]) });
             }
             HeapObj::Builtin { kind, data } if kind == "TypedArray" => {
                 let data = data.clone();
