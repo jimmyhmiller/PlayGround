@@ -104,7 +104,8 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
             module.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s.clone()) } else { None }).collect();
         has_use_strict(&stmts)
     };
-    let mut c = Compiler { trust_types, ..Compiler::default() };
+    let react_roots = opts.react.then(|| react_root_names(&module));
+    let mut c = Compiler { trust_types, react_roots: react_roots.clone(), ..Compiler::default() };
     let (module_body, explicit_main) = c.collect_fns(&module, script_strict, entry)?;
     if explicit_main && (!module_body.is_empty() || entry != "main") {
         // A whole script: its top-level code runs first, then `main(input)`.
@@ -112,7 +113,7 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
         // keeps that name.)
         // The script is one function (top-level declarations are its locals
         // and nested functions), ending in `return main(input)`.
-        let mut c = Compiler { closed_script, trust_types, ..Compiler::default() };
+        let mut c = Compiler { closed_script, trust_types, react_roots, ..Compiler::default() };
         let mut stmts: Vec<ast::Stmt> = Vec::new();
         for item in &module.body {
             match item {
@@ -155,6 +156,27 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
     }
     c.lower_declared()?;
     Ok(c.finish_with_sources())
+}
+
+/// The names a script passes `__optimizeReactComponentTree` (React's model:
+/// see `Compiler::react_roots`).
+fn react_root_names(module: &ast::Module) -> HashSet<String> {
+    struct Roots(HashSet<String>);
+    impl swc_ecma_visit::Visit for Roots {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let ast::Callee::Expr(e) = &c.callee {
+                if matches!(&**e, ast::Expr::Ident(i) if &*i.sym == "__optimizeReactComponentTree") {
+                    if let Some(ast::Expr::Ident(a)) = c.args.first().map(|a| &*a.expr) {
+                        self.0.insert(a.sym.to_string());
+                    }
+                }
+            }
+            swc_ecma_visit::VisitWith::visit_children_with(c, self);
+        }
+    }
+    let mut r = Roots(HashSet::new());
+    swc_ecma_visit::VisitWith::visit_with(module, &mut r);
+    r.0
 }
 
 /// Constructs that are not modeled at all, rejected up front (rather than
@@ -235,6 +257,11 @@ struct Compiler {
     closed_script: bool,
     /// See `LowerOpts`.
     trust_types: bool,
+    /// React's model is in use (`LowerOpts::react`): the names the script
+    /// passes `__optimizeReactComponentTree`, whose classes are modeled,
+    /// not made from their source at runtime, so that their `render` is
+    /// code the specializer runs.
+    react_roots: Option<HashSet<String>>,
     /// A whole script's entry function (not one of its globals: the
     /// residual's `main` stands for it).
     script_entry: Option<String>,
@@ -751,6 +778,7 @@ impl Compiler {
                 script_entry: if self.decls[i].module_body.is_some() { self.script_entry.clone() } else { None },
                 class_source: false,
                 cell_captures: vec![],
+                proto_methods: vec![],
                 kind: if self.decls[i].function.as_ref().is_some_and(|f| f.is_generator) {
                     FnKind::Generator
                 } else {
@@ -1809,7 +1837,8 @@ impl Compiler {
     fn lower_class(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx) -> R<Expr> {
         // (Decided in the enclosing scope, before the class's own.)
         let source_globals = self.class_source_globals(class, name, ctx);
-        if source_globals.is_none() {
+        let react_root = name.is_some_and(|n| self.react_roots.as_ref().is_some_and(|r| r.contains(n)));
+        if source_globals.is_none() && !react_root {
             if let Some(e) = self.class_at_runtime(class, name, ctx)? {
                 return Ok(e);
             }
@@ -2111,6 +2140,12 @@ impl Compiler {
                         ast::MethodKind::Getter => PropDef::Accessor { key, getter: true, func, attrs: CONFIGURABLE_ATTR },
                         ast::MethodKind::Setter => PropDef::Accessor { key, getter: false, func, attrs: CONFIGURABLE_ATTR },
                     };
+                    // (What the class's prototype is given, for the
+                    // specializer: see `FuncDef::proto_methods`.)
+                    if let (false, ast::MethodKind::Method, PropDef::Data { key: PropKey::Static(n), .. }) = (m.is_static, m.kind, &def) {
+                        let i = ctor_fid - self.decls.len();
+                        self.lifted[i].proto_methods.push((n.clone(), fid));
+                    }
                     stmts.push(Stmt::ExprStmt(Expr::DefineProps(Box::new(Expr::Var(home)), vec![def])));
                 }
                 _ => {}
@@ -2729,6 +2764,7 @@ impl Compiler {
             script_entry: None,
             class_source: false,
             cell_captures: captures.iter().zip(&capture_mapped).map(|((_, boxed), m)| *boxed && m.is_none()).collect(),
+            proto_methods: vec![],
             kind,
             is_async: opts.is_async,
             strict: ctx.strict,

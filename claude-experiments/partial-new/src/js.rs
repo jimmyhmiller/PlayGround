@@ -355,6 +355,9 @@ pub struct FuncDef {
     /// Per capture: it is a variable's `{value}` cell (made by the
     /// lowering; reading its `value` runs nothing and cannot throw).
     pub cell_captures: Vec<bool>,
+    /// For a class's constructor: the methods its definition gives its
+    /// prototype, by name (a static name), and their functions.
+    pub proto_methods: Vec<(String, usize)>,
     pub kind: FnKind,
     /// An async function (or async arrow or method): calls of it are never
     /// inlined, its body is a residual `async` function.
@@ -3329,6 +3332,8 @@ pub struct Js {
     referenced_building: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Per function: `FuncDef::cell_captures`.
     fn_cell_captures: Vec<Vec<bool>>,
+    /// Per function: `FuncDef::proto_methods`.
+    proto_methods: Vec<Vec<(String, usize)>>,
     /// Escape variables that may hold a primitive: a choice with a
     /// primitive side materialized (any other escape variable holds an
     /// object).
@@ -4107,6 +4112,7 @@ impl Js {
             building_fns: std::cell::RefCell::new(std::collections::HashSet::new()),
             referenced_building: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_cell_captures: program.iter().map(|f| f.cell_captures.clone()).collect(),
+            proto_methods: program.iter().map(|f| f.proto_methods.clone()).collect(),
             symbol_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_class_source: program.iter().map(|f| f.class_source).collect(),
             pending_proto: std::cell::Cell::new(None),
@@ -5309,6 +5315,10 @@ impl Js {
                         added = true;
                     }
                 }
+            }
+            // A component tree root's `render` found after it was made.
+            if self.react_again() {
+                added = true;
             }
             // A function made both as one taking final cells' values and in
             // another form: its closures pass cells, and specialize again.
@@ -7886,6 +7896,7 @@ impl Js {
                     other => {
                         let obj_r = other.to_rexpr();
                         self.forbid_residual_in_try(s, "a property write");
+                        self.react_note_write(s, &obj_r, k, &v);
                         let mut escaped = std::collections::HashSet::new();
                         let val = self.operand_rexpr(s, &v, &mut escaped, out);
                         let key = k.clone();
@@ -8303,6 +8314,10 @@ impl Js {
                         define_own(s.heap.get_mut(a).unwrap(), &k, PVal::Data(v), *attrs);
                         return self.advance(s);
                     }
+                }
+                // (A method a class made at runtime gets: see `react`.)
+                if let (Abs::Dyn(o), Some(k)) = (&obj, self.prop_key_static(s, &key)) {
+                    self.react_note_write(s, o, &k, &v);
                 }
                 let fields = vec![
                     ("value".to_string(), v),
@@ -15940,6 +15955,8 @@ impl Js {
                 let (o, fid, captured, once) = (o.clone(), *fid, captured.clone(), *once);
                 // A class as its definition left it: made from its source.
                 if self.fn_class_source[fid] && self.class_from_source(dst, addr, &o, fid, heap, shells, seen) {
+                    // (A component tree root's `render`: see `react`.)
+                    self.react_class_made(dst, addr, heap, shells, fills, seen);
                     return;
                 }
                 // (Only the captures its residual function reads.)
@@ -16258,6 +16275,7 @@ impl Js {
         }
         let heap = s.heap.clone();
         let (root, made) = self.materialize_value_made(&Abs::Ref(addr), &heap, out);
+        self.react_note_escape(&heap, &made);
         // (A runtime function of known code and a module handle are their
         // runtime values already, materialized as them: what is known of them,
         // and of what they hold, stays.)
@@ -18791,6 +18809,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -18855,6 +18874,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -18900,6 +18920,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -18970,6 +18991,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19022,6 +19044,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19072,6 +19095,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19119,6 +19143,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19137,6 +19162,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19166,6 +19192,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19214,6 +19241,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19269,6 +19297,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19287,6 +19316,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19321,6 +19351,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19465,6 +19496,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -19546,6 +19578,7 @@ mod tests {
             script_entry: None,
             class_source: false,
             cell_captures: vec![],
+            proto_methods: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,

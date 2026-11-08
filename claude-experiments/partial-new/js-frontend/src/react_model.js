@@ -26,6 +26,13 @@ function __pe_react_render1(props) {
   return __pe_react_is_static(tree) ? __pe_react_reconcile(tree, 0) : tree;
 }
 
+// A class's `render` (`this` the instance React renders).
+function __pe_react_render_method() {
+  "use strict";
+  var tree = __pe_react_root_method();
+  return __pe_react_is_static(tree) ? __pe_react_reconcile(tree, 0) : tree;
+}
+
 // `node` an element or array of the specializer's (`__pe_react_is_static`),
 // in slot `slot` of its parent's children (a lone child is slot 0, as React
 // reconciles it with the first of an array).
@@ -62,6 +69,11 @@ function __pe_react_items(node, i, out) {
 function __pe_react_root() {
   "use strict";
   throw new Error("__pe_react_root runs only as the specializer's");
+}
+
+function __pe_react_root_method() {
+  "use strict";
+  throw new Error("__pe_react_root_method runs only as the specializer's");
 }
 
 function __pe_react_is_array(node) {

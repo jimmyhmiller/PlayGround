@@ -47,6 +47,8 @@ pub(super) const CREATE_ELEMENT: &str = "ReactCreateElement";
 /// The model functions of `react_model.js`, by name.
 const RENDER: &str = "__pe_react_render";
 const RENDER1: &str = "__pe_react_render1";
+const RENDER_METHOD: &str = "__pe_react_render_method";
+const ROOT_METHOD: &str = "__pe_react_root_method";
 const ROOT: &str = "__pe_react_root";
 const IS_ARRAY: &str = "__pe_react_is_array";
 const IS_STATIC: &str = "__pe_react_is_static";
@@ -94,6 +96,23 @@ pub(super) struct React {
     /// it was.
     root: std::cell::Cell<Option<usize>>,
     grew: std::cell::Cell<bool>,
+    /// The `render` methods of the classes `__optimizeReactComponentTree`
+    /// named (by source fid; across passes: one found after it was made has
+    /// the program specialized again, `again`).
+    methods: RefCell<std::collections::HashSet<usize>>,
+    again: std::cell::Cell<bool>,
+    /// The functions written as `render` of a runtime object (by the
+    /// object's variable), this pass: a class's prototype made at runtime.
+    render_writes: RefCell<HashMap<usize, usize>>,
+    /// The runtime values written as `prototype` of a runtime object (by the
+    /// objects' variables), this pass.
+    proto_writes: RefCell<HashMap<usize, usize>>,
+    /// The functions written as `C.prototype.render` of a runtime `C` (by
+    /// its variable), this pass.
+    class_renders: RefCell<HashMap<usize, usize>>,
+    /// The functions (source fids) of the closures that escaped, by their
+    /// runtime variables, this pass.
+    escaped_fns: RefCell<HashMap<usize, usize>>,
     /// The static elements a root's residual function (by rfid) is given,
     /// made once where its closure is made (see `react_hoist`).
     hoists: RefCell<HashMap<usize, Vec<HoistElem>>>,
@@ -136,7 +155,7 @@ fn root_self_var(rfid: usize) -> usize {
 impl React {
     pub(super) fn new(names: &[String]) -> React {
         let mut model = HashMap::new();
-        for n in [RENDER, RENDER1, ROOT, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED] {
+        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED] {
             let fid = names.iter().position(|m| m == n).unwrap_or_else(|| panic!("--react: the model function `{n}` (react_model.js) is not in the program"));
             model.insert(n, fid);
         }
@@ -146,6 +165,12 @@ impl React {
             root: std::cell::Cell::new(None),
             grew: std::cell::Cell::new(false),
             hoists: RefCell::new(HashMap::new()),
+            methods: RefCell::new(Default::default()),
+            again: std::cell::Cell::new(false),
+            render_writes: RefCell::new(HashMap::new()),
+            proto_writes: RefCell::new(HashMap::new()),
+            class_renders: RefCell::new(HashMap::new()),
+            escaped_fns: RefCell::new(HashMap::new()),
             building_ntake: std::cell::Cell::new(0),
         }
     }
@@ -159,6 +184,11 @@ impl React {
     pub(super) fn reset(&self) {
         self.roots.borrow_mut().clear();
         self.hoists.borrow_mut().clear();
+        self.render_writes.borrow_mut().clear();
+        self.proto_writes.borrow_mut().clear();
+        self.class_renders.borrow_mut().clear();
+        self.escaped_fns.borrow_mut().clear();
+        self.again.set(false);
     }
 }
 
@@ -218,9 +248,15 @@ impl Js {
             "version" => crate::facts::T_STR,
             _ => return Abs::Dyn(read),
         };
-        // (Read once, into a variable known to be what it is.)
+        // (Read once, into a variable known to be what it is: a class's
+        // `prototype` an object.)
         let t = self.aux_var(54, pc, addr);
-        let info = Info { types, truthy: Some(true), ..Info::top() };
+        let props = if matches!(k, "Component" | "PureComponent") {
+            vec![("prototype".to_string(), Info { types: crate::facts::T_OBJ, truthy: Some(true), ..Info::top() })]
+        } else {
+            Vec::new()
+        };
+        let info = Info { types, truthy: Some(true), props, ..Info::top() };
         self.declared_types.borrow_mut().insert(t, (read.clone(), info));
         self.emit_temp(s, t, read, pc, out);
         Abs::Dyn(RExpr::Var(t))
@@ -471,7 +507,13 @@ impl Js {
                     }
                     Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
                 }
-                ROOT => return Some(self.call_root(s, args, pc, out, ret)),
+                ROOT => return Some(self.call_root(s, args, Abs::Undef, pc, out, ret)),
+                // (A class's `render`: called as React calls it, on the
+                // instance the model body runs on.)
+                ROOT_METHOD => {
+                    let this = s.top().this.clone();
+                    return Some(self.call_root(s, args, this, pc, out, ret));
+                }
                 _ => return None,
             },
             _ => return None,
@@ -689,14 +731,14 @@ impl Js {
     /// `__pe_react_root(props, context)` in a root's model body: the root
     /// function called with them, its code run here whatever it does (see
     /// `Js::react_root_fn`).
-    fn call_root(&self, s: &mut State, args: &[Abs], pc: usize, out: &mut Vec<Op>, ret: RetMode) -> Step<Js> {
+    fn call_root(&self, s: &mut State, args: &[Abs], this: Abs, pc: usize, out: &mut Vec<Op>, ret: RetMode) -> Step<Js> {
         let rfid = self.react_building.get().expect("__pe_react_root runs only in a root's model body");
         let me = Abs::Dyn(RExpr::Var(root_self_var(rfid)));
         let callee = self.known_callee(s, me);
         s.top_mut().ostack.push(callee);
         s.top_mut().ostack.extend(args.iter().cloned());
         let saved = self.probing_known_call.replace(true);
-        let step = self.do_call(s, args.len(), pc, out, Abs::Undef, ret, Abs::Undef);
+        let step = self.do_call(s, args.len(), pc, out, this, ret, Abs::Undef);
         self.probing_known_call.set(saved);
         step
     }
@@ -860,13 +902,121 @@ impl Js {
 
     /// `__optimizeReactComponentTree(root)`: `root` is a component tree's
     /// root.
+    ///
+    /// A class (its prototype holding `render`): its `render` is the root,
+    /// its model body run on the instance (see `react_class_made`).
     pub(super) fn react_mark_root(&self, s: &State, args: &[Abs]) {
         let Some(react) = &self.react else { return };
-        if let Some(Abs::Ref(a)) = args.first() {
-            if let Some(HeapObj::Closure { fid, ident: None, .. }) = s.heap.get(a) {
+        // (A class made at runtime: its prototype and `render` as written.)
+        if let Some(Abs::Dyn(RExpr::Var(c))) = args.first() {
+            // (A class: the `render` its definition gives its prototype.)
+            let render = react
+                .escaped_fns
+                .borrow()
+                .get(c)
+                .and_then(|f| self.proto_methods[*f].iter().find(|(n, _)| n == "render").map(|(_, m)| *m))
+                .or_else(|| react.class_renders.borrow().get(c).copied())
+                .or_else(|| react.proto_writes.borrow().get(c).and_then(|p| react.render_writes.borrow().get(p).copied()));
+            if let Some(r) = render {
+                if react.methods.borrow_mut().insert(r) {
+                    react.again.set(true);
+                }
+            }
+            return;
+        }
+        let Some(Abs::Ref(a)) = args.first() else { return };
+        let Some(HeapObj::Closure { fid, ident: None, props, .. }) = s.heap.get(a) else { return };
+        let render = props.iter().find(|p| p.key == "prototype").and_then(|p| match &p.val {
+            // (A class's prototype it was made with, or one written since.)
+            PVal::Data(Abs::Ref(proto)) => match s.heap.get(proto)?.own("render")?.val {
+                PVal::Data(Abs::Ref(r)) => match s.heap.get(&r)? {
+                    HeapObj::Closure { fid, .. } => Some(*fid),
+                    _ => None,
+                },
+                _ => None,
+            },
+            // (One made at runtime: the function written as its `render`.)
+            PVal::Data(Abs::Dyn(RExpr::Var(x))) => react.render_writes.borrow().get(x).copied(),
+            _ => None,
+        });
+        let render = render.or_else(|| self.proto_methods[*fid].iter().find(|(n, _)| n == "render").map(|(_, m)| *m));
+        match render {
+            Some(r) => {
+                if react.methods.borrow_mut().insert(r) {
+                    react.again.set(true);
+                }
+            }
+            None => {
                 react.roots.borrow_mut().insert(*fid);
             }
         }
+    }
+
+    /// The program is to be specialized again: a root's `render` was found
+    /// after it was made (see `react_mark_root`).
+    pub(super) fn react_again(&self) -> bool {
+        self.react.as_ref().is_some_and(|r| r.again.replace(false))
+    }
+
+    /// The objects an escape made (`made`: by address, their variables):
+    /// the closures among them, by variable (see `react_mark_root`).
+    pub(super) fn react_note_escape(&self, heap: &Heap, made: &HashMap<usize, usize>) {
+        let Some(react) = &self.react else { return };
+        for (a, v) in made {
+            if let Some(HeapObj::Closure { fid, .. }) = heap.get(a) {
+                react.escaped_fns.borrow_mut().insert(*v, *fid);
+            }
+        }
+    }
+
+    /// Runtime code writes closure `v` as `obj.key` (`obj` a runtime value).
+    pub(super) fn react_note_write(&self, s: &State, obj: &RExpr, key: &str, v: &Abs) {
+        let Some(react) = &self.react else { return };
+        match (obj, key, v) {
+            (RExpr::Var(x), "render", Abs::Ref(c)) => {
+                if let Some(HeapObj::Closure { fid, .. }) = s.heap.get(c) {
+                    react.render_writes.borrow_mut().insert(*x, *fid);
+                }
+            }
+            (RExpr::Var(x), "prototype", Abs::Dyn(RExpr::Var(p))) => {
+                react.proto_writes.borrow_mut().insert(*x, *p);
+            }
+            // (`C.prototype.render = f`, C a runtime value: f is C's.)
+            (RExpr::Get(b, p), "render", Abs::Ref(c)) if p == "prototype" => {
+                if let (RExpr::Var(x), Some(HeapObj::Closure { fid, .. })) = (&**b, s.heap.get(c)) {
+                    react.class_renders.borrow_mut().insert(*x, *fid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// After a class (the constructor at `addr`) was made from its source
+    /// as `dst`: when its `render` is a root's, the residual's `render` is its
+    /// model body, defined in place of the source's (as a class method:
+    /// writable, configurable, not enumerable), and every reference to that
+    /// function names it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn react_class_made(&self, dst: usize, addr: usize, heap: &Heap, shells: &mut Vec<Op>, fills: &mut Vec<Op>, seen: &mut HashMap<usize, usize>) {
+        let Some(react) = &self.react else { return };
+        let Some(HeapObj::Closure { props, .. }) = heap.get(&addr) else { return };
+        let Some(PVal::Data(Abs::Ref(proto))) = props.iter().find(|p| p.key == "prototype").map(|p| p.val.clone()) else { return };
+        let Some(PVal::Data(Abs::Ref(r))) = heap.get(&proto).and_then(|o| o.own("render")).map(|p| p.val.clone()) else { return };
+        let Some(HeapObj::Closure { fid, .. }) = heap.get(&r) else { return };
+        if !react.methods.borrow().contains(fid) {
+            return;
+        }
+        let f = self.aux_var(58, addr, 0);
+        self.mat_obj(f, r, heap, shells, fills, seen);
+        seen.insert(r, f);
+        let pv = seen.get(&proto).copied().map(RExpr::Var).unwrap_or_else(|| RExpr::Get(Box::new(RExpr::Var(dst)), "prototype".into()));
+        let desc = self.aux_var(58, addr, 1);
+        shells.push(Op::NewObject {
+            dst: desc,
+            fields: vec![("value".into(), RExpr::Var(f)), ("writable".into(), RExpr::Bool(true)), ("configurable".into(), RExpr::Bool(true))],
+        });
+        let define = RExpr::Get(Box::new(RExpr::Global("Object".into())), "defineProperty".into());
+        shells.push(Op::Eval { dst: self.aux_var(58, addr, 2), expr: RExpr::Call(Box::new(define), vec![pv, RExpr::Str("render".into()), RExpr::Var(desc)]) });
     }
 
     /// The residual function of a root's closure (`fid`, captures as
@@ -876,19 +1026,27 @@ impl Js {
     /// value.
     pub(super) fn react_root_fn(&self, fid: usize, forms: &[CapForm]) -> Option<usize> {
         let react = self.react.as_ref()?;
-        if !react.roots.borrow().contains(&fid) || react.refused.borrow().contains(&fid) || self.react_building.get().is_some() {
+        let method = react.methods.borrow().contains(&fid);
+        if !(method || react.roots.borrow().contains(&fid)) || react.refused.borrow().contains(&fid) || self.react_building.get().is_some() {
             return None;
         }
         // (Not a function whose code the model body cannot run as the root:
         // see `inlinable`.)
-        if !matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Arrow) || self.is_async[fid] || self.arguments_slot[fid].is_some() {
+        let kinds_ok = if method { matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Method) } else { matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Arrow) };
+        if !kinds_ok || self.is_async[fid] || self.arguments_slot[fid].is_some() || (method && !self.pristine("Object")) {
             return None;
         }
         let key = (fid, forms.to_vec());
         if let Some(&r) = self.react_root_memo.borrow().get(&key) {
             return Some(r);
         }
-        let render = if self.nparams[fid] <= 1 { react.model[RENDER1] } else { react.model[RENDER] };
+        let render = if method {
+            react.model[RENDER_METHOD]
+        } else if self.nparams[fid] <= 1 {
+            react.model[RENDER1]
+        } else {
+            react.model[RENDER]
+        };
         // (Made again while a component it had rendered in place turns out
         // not to render so everywhere: see `inlinable`.)
         loop {
@@ -906,7 +1064,8 @@ impl Js {
                 props: vec![("key".to_string(), undef.clone()), ("ref".to_string(), undef)],
                 ..Info::top()
             };
-            let made = self.make_model_body_fn(fid, rfid, forms, render, root_self_var(rfid), &[(0, props_info)]);
+            let param_facts: Vec<(usize, Info)> = if method { Vec::new() } else { vec![(0, props_info)] };
+            let made = self.make_model_body_fn(fid, rfid, forms, render, root_self_var(rfid), &param_facts);
             self.react_building.set(None);
             react.root.set(None);
             if made && react.grew.get() {
