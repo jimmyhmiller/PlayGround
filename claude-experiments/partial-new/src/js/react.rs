@@ -21,7 +21,7 @@
 //! - `Component` and `PureComponent` are ordinary functions, as `react`
 //!   defines them, which the program does not redefine (a class's static
 //!   properties are then written as the program writes them:
-//!   `facts::Info::ordinary_fn`).
+//!   `facts::Info::ordinary`).
 //!
 //! What it models:
 //!
@@ -363,8 +363,9 @@ impl Js {
         // (Read once, into a variable known to be what it is: a class's
         // `prototype` an object.)
         let t = self.aux_var(54, pc, addr);
+        // (Their `prototype`s too: ordinary objects, of data methods only.)
         let props = if matches!(k, "Component" | "PureComponent") {
-            vec![("prototype".to_string(), Info { types: crate::facts::T_OBJ, truthy: Some(true), ..Info::top() })]
+            vec![("prototype".to_string(), Info { types: crate::facts::T_OBJ, truthy: Some(true), ordinary: self.pristine("Object"), ..Info::top() })]
         } else {
             Vec::new()
         };
@@ -372,8 +373,8 @@ impl Js {
         // ordinary functions, as `react` defines them, and the program does
         // not redefine their properties: a class extending one gets its
         // static properties as written.)
-        let ordinary_fn = matches!(k, "Component" | "PureComponent") && self.pristine("Function");
-        let info = Info { types, truthy: Some(true), props, ordinary_fn, ..Info::top() };
+        let ordinary = matches!(k, "Component" | "PureComponent") && self.pristine("Function");
+        let info = Info { types, truthy: Some(true), props, ordinary, ..Info::top() };
         self.declared_types.borrow_mut().insert(t, (read.clone(), info));
         self.emit_temp(s, t, read, pc, out);
         Abs::Dyn(RExpr::Var(t))
@@ -597,7 +598,7 @@ impl Js {
                 }
                 // (React's `Component` or `PureComponent`, read from its
                 // module: see `module_member`.)
-                EXTENDS_COMPONENT => Abs::Bool(matches!(args.first(), Some(Abs::Dyn(e)) if self.ordinary_fn_value(e))),
+                EXTENDS_COMPONENT => Abs::Bool(matches!(args.first(), Some(Abs::Dyn(e)) if self.ordinary_value(e))),
                 // (An element, array or choice of the specializer's: one to
                 // render.)
                 IS_STATIC => Abs::Bool(
@@ -929,19 +930,24 @@ impl Js {
         Some((fid, Js::component_statics(&object)?))
     }
 
-    /// The `defaultProps` of a component whose object holds, besides what
-    /// it was made with, only `displayName`, `propTypes` (development
-    /// checks) and `defaultProps` (a record of primitives); `None` for any
-    /// other property.
+    /// The `defaultProps` of a component whose object holds nothing else
+    /// React reads when it renders it: a `defaultProps` record of
+    /// primitives, if any, and none of the statics of legacy context and of
+    /// state (`contextTypes`, `childContextTypes`, `contextType`,
+    /// `getDerivedStateFromProps`, `getDerivedStateFromError`); `None`
+    /// otherwise. (Others, `displayName`, `propTypes` (development checks)
+    /// and the program's own, React does not read.)
     fn component_statics(object: &crate::facts::FnObject) -> Option<Vec<(String, Abs)>> {
         let mut defaults = Vec::new();
         for (k, v) in &object.props {
             match (k.as_str(), v) {
-                ("displayName" | "propTypes", _) => {}
                 ("defaultProps", Some(crate::facts::FnObjectValue::Record(r))) => {
                     defaults = r.iter().map(|(k, e)| (k.clone(), Abs::from_const_rexpr(e).expect("a record of primitives"))).collect();
                 }
-                _ => return None,
+                ("defaultProps" | "contextTypes" | "childContextTypes" | "contextType" | "getDerivedStateFromProps" | "getDerivedStateFromError", _) => return None,
+                // (A function object of unknown contents: see `fn_object`.)
+                ("?", None) => return None,
+                _ => {}
             }
         }
         Some(defaults)
@@ -954,7 +960,8 @@ impl Js {
     /// instance fields), its prototype's methods (as its definition gave
     /// them) a `render` and others, none a lifecycle method, each reading
     /// of `this` only `props`, `context` and those methods, and its object
-    /// holding only what `component_statics` allows.
+    /// holding only what `component_statics` allows. Or an ES5 class of one
+    /// (`facts::FnObject::es5_class`), its methods what its `prototype` holds.
     fn simple_class(&self, s: &State, t: &Abs) -> Option<SimpleClass> {
         let (fid, object, methods): (usize, crate::facts::FnObject, Vec<(String, Abs)>) = match t {
             Abs::Ref(a) => {
@@ -963,13 +970,17 @@ impl Js {
                     PVal::Data(Abs::Ref(r)) => Some(*r),
                     _ => None,
                 })?;
-                let methods = self.proto_methods[*fid]
-                    .iter()
-                    .map(|(n, _)| match s.heap.get(&proto).and_then(|o| o.own(n)).map(|p| p.val.clone()) {
-                        Some(PVal::Data(v @ Abs::Ref(_))) => Some((n.clone(), v)),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()?;
+                // (An ES5 class's: what its `prototype` holds.)
+                let methods = match self.es5_methods(*a, &s.heap) {
+                    Some(ms) => ms,
+                    None => self.proto_methods[*fid]
+                        .iter()
+                        .map(|(n, _)| match s.heap.get(&proto).and_then(|o| o.own(n)).map(|p| p.val.clone()) {
+                            Some(PVal::Data(v @ Abs::Ref(_))) => Some((n.clone(), v)),
+                            _ => None,
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                };
                 (*fid, self.fn_object(*a, &s.heap), methods)
             }
             Abs::Dyn(RExpr::Var(v)) => {
@@ -986,13 +997,17 @@ impl Js {
             }
             _ => return None,
         };
-        if !matches!(self.fn_kinds[fid], FnKind::ClassCtor { derived: true }) || self.this_reads[fid].as_ref().is_none_or(|r| !r.is_empty()) {
+        // (A class whose constructor does not use `this`, or an ES5 class,
+        // whose constructor is its parent's.)
+        let es5 = object.es5_class && matches!(self.fn_kinds[fid], FnKind::Normal);
+        let class = matches!(self.fn_kinds[fid], FnKind::ClassCtor { derived: true }) && self.this_reads[fid].as_ref().is_some_and(|r| r.is_empty());
+        if !(es5 || class) {
             return None;
         }
         // (Its parent React's: what `React.Component` was read as.)
         let Some(RExpr::Var(p)) = &object.parent else { return None };
         let react_base = matches!(self.declared_types.borrow().get(p), Some((RExpr::Get(_, k), _)) if k == "Component" || k == "PureComponent");
-        if !react_base || methods.len() != self.proto_methods[fid].len() || !methods.iter().any(|(n, _)| n == "render") {
+        if !react_base || (class && methods.len() != self.proto_methods[fid].len()) || !methods.iter().any(|(n, _)| n == "render") {
             return None;
         }
         let defaults = Js::component_statics(&object)?;
@@ -1067,7 +1082,12 @@ impl Js {
         };
         s.top_mut().ostack.push(callee);
         s.top_mut().ostack.extend(args.iter().cloned());
-        self.do_call(s, args.len(), pc, out, this, ret, Abs::Undef)
+        // (Its code runs here even when it branches, as a root's does: see
+        // `call_root`.)
+        let saved = self.probing_known_call.replace(true);
+        let step = self.do_call(s, args.len(), pc, out, this, ret, Abs::Undef);
+        self.probing_known_call.set(saved);
+        step
     }
 
     /// `React.createElement(type, config, ...children)` as an element, when

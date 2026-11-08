@@ -85,6 +85,10 @@ pub struct FnObject {
     /// Its `[[Prototype]]` when that was a runtime value (a class's parent),
     /// that value.
     pub parent: Option<RExpr>,
+    /// It is an ES5 class of that parent: its body only constructs as the
+    /// parent does (`parent.apply(this, arguments)`), its own `prototype`
+    /// an object inheriting from the parent's (see `Js::es5_methods`).
+    pub es5_class: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -147,18 +151,19 @@ pub struct Info {
     pub props: Vec<(String, Info)>,
     /// The function the value is, when known.
     pub callee: Option<std::rc::Rc<KnownFn>>,
-    /// The value is an ordinary function as made: its [[Prototype]] the
-    /// unmodified `Function.prototype`, its own properties `length`, `name`
-    /// (read-only) and `prototype` (a writable data property) and others,
-    /// none an accessor or read-only. (A write of any other key to an object
-    /// whose chain reaches it makes an own data property: see
+    /// The value is an ordinary object, or an ordinary function as made:
+    /// its properties, own and inherited, writable data properties (a
+    /// function's but its read-only `length` and `name` and
+    /// `Function.prototype`'s `caller` and `arguments`: its [[Prototype]]
+    /// the unmodified `Function.prototype`). (A write of any other key to an
+    /// object whose chain reaches it makes an own data property: see
     /// `set_resolves_statically`.)
-    pub ordinary_fn: bool,
+    pub ordinary: bool,
 }
 
 impl Info {
     pub fn top() -> Info {
-        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None, fixed: Vec::new(), props: Vec::new(), callee: None, ordinary_fn: false }
+        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None, fixed: Vec::new(), props: Vec::new(), callee: None, ordinary: false }
     }
 
     fn of_types(types: u16) -> Info {
@@ -240,7 +245,7 @@ impl Info {
                 .filter_map(|(k, i)| o.props.iter().find(|(k2, _)| k2 == k).map(|(_, j)| (k.clone(), i.join(j))))
                 .collect(),
             callee: if self.callee == o.callee { self.callee.clone() } else { None },
-            ordinary_fn: self.ordinary_fn && o.ordinary_fn,
+            ordinary: self.ordinary && o.ordinary,
         }
     }
 

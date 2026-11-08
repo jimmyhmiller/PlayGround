@@ -160,6 +160,25 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
 
 /// How a function with `params` and `body` uses its own `this` (see
 /// `FuncDef::this_reads`): nested functions have their own; arrows share it.
+/// The variable `x` of a body that is only `x.apply(this, arguments)` (see
+/// `FuncDef::this_forward`).
+fn this_forward_of(body: &ArrowBody) -> Option<String> {
+    let stmts: &[ast::Stmt] = match body {
+        ArrowBody::Block(b) => b,
+        ArrowBody::BlockOwned(b) => b,
+        _ => return None,
+    };
+    let [ast::Stmt::Expr(e)] = stmts else { return None };
+    let ast::Expr::Call(c) = &*e.expr else { return None };
+    let ast::Callee::Expr(callee) = &c.callee else { return None };
+    let ast::Expr::Member(m) = &**callee else { return None };
+    let (ast::Expr::Ident(x), ast::MemberProp::Ident(p)) = (&*m.obj, &m.prop) else { return None };
+    let this_then_arguments = matches!(&c.args[..], [a, b] if a.spread.is_none() && b.spread.is_none()
+        && matches!(&*a.expr, ast::Expr::This(_))
+        && matches!(&*b.expr, ast::Expr::Ident(i) if &*i.sym == "arguments"));
+    (&*p.sym == "apply" && this_then_arguments).then(|| x.sym.to_string())
+}
+
 fn this_reads_of(params: &[ast::Pat], body: &ArrowBody) -> Option<Vec<String>> {
     use swc_ecma_visit::{Visit, VisitWith};
     #[derive(Default)]
@@ -915,6 +934,7 @@ impl Compiler {
                 script_globals: if self.decls[i].module_body.is_some() { std::mem::take(&mut self.script_decls) } else { vec![] },
                 script_entry: if self.decls[i].module_body.is_some() { self.script_entry.clone() } else { None },
                 class_source: None,
+                this_forward: None,
                 cell_captures: vec![],
                 proto_methods: vec![],
                 this_reads: None,
@@ -1033,7 +1053,15 @@ impl Compiler {
         if !read_names(params, stmts).contains("eval") {
             let decls = fn_decl_names(stmts);
             for n in &ctx.boxed_set {
-                if param_names.contains(&n.as_str()) || info.assigned.contains(n) || info.catch_bound(n) {
+                if info.assigned.contains(n) || info.catch_bound(n) {
+                    continue;
+                }
+                // (A parameter nothing assigns: final once its cell holds
+                // its argument, at entry, unless `arguments` aliases it.)
+                if param_names.contains(&n.as_str()) {
+                    if ctx.resolve_binding(n).is_some_and(|b| b.mapped.is_none()) && !info.var_initialized.contains(n) && !decls.contains(n) {
+                        ctx.once_cells.insert(n.clone());
+                    }
                     continue;
                 }
                 let is_fn = decls.iter().filter(|d| *d == n).count();
@@ -2633,17 +2661,19 @@ impl Compiler {
         names
             .into_iter()
             .filter_map(|name| ctx.resolve(name).map(|slot| (name, slot)))
-            .map(|(name, slot)| {
+            .flat_map(|(name, slot)| {
                 // A boxed parameter starts holding its incoming argument; wrap it
                 // in place (`p = {value: p}`, the inner `Var(slot)` reading the raw
                 // arg before the assignment rebinds the slot). A boxed local starts
                 // `undefined` (it is hoisted).
-                let init = if ctx.boxed_params.contains(name) {
-                    Expr::Var(slot)
-                } else {
-                    Expr::Undefined
-                };
-                Stmt::Let(slot, Expr::Object(vec![("value".to_string(), init)]))
+                let param = ctx.boxed_params.contains(name);
+                let init = if param { Expr::Var(slot) } else { Expr::Undefined };
+                let mut out = vec![Stmt::Let(slot, Expr::Object(vec![("value".to_string(), init)]))];
+                // (A parameter written once, now: see `once_cells`.)
+                if param && ctx.once_cells.contains(name) {
+                    out.push(Stmt::FinalCell(slot));
+                }
+                out
             })
             .collect()
     }
@@ -2834,6 +2864,7 @@ impl Compiler {
         // (How it uses its own `this`; a constructor of a class with
         // instance fields writes them on it.)
         let this_reads = if opts.ctor.as_ref().is_some_and(|c| c.has_init) { None } else { this_reads_of(params, &body) };
+        let this_forward = if kind == FnKind::Normal { this_forward_of(&body) } else { None };
         // free variables visible outside become captures (deterministic order),
         // each tagged with whether it is a boxed cell in the enclosing scope.
         let is_arrow = kind == FnKind::Arrow;
@@ -2969,6 +3000,7 @@ impl Compiler {
             script_globals: vec![],
             script_entry: None,
             class_source: None,
+            this_forward: this_forward.and_then(|x| captures.iter().position(|(n, _)| *n == x)),
             cell_captures: captures.iter().zip(&capture_mapped).map(|((_, boxed), m)| *boxed && m.is_none()).collect(),
             proto_methods: vec![],
             this_reads,
