@@ -3340,6 +3340,8 @@ pub struct Js {
     /// The strictness of the residual function being made (its residual
     /// writes are its: see `do_call`'s known callees).
     residual_strict: std::cell::Cell<bool>,
+    /// The residual function whose body is being made (`None`: the entry).
+    current_body: std::cell::Cell<Option<usize>>,
     /// A probe (`call_unfolds`) is making the call it probes: that call is
     /// made inline.
     probing_known_call: std::cell::Cell<bool>,
@@ -3633,6 +3635,8 @@ pub struct ResidualFn {
     /// How many values it takes after the source function's captures:
     /// what functions it knows the code of captured (see `Shape::Fn`).
     pub imports: usize,
+    /// How many values it takes after those (`react`'s hoisted elements).
+    pub hoisted: usize,
     pub body: Program<Op, Cond>,
     /// The function's JS `name` (what `f.name` reads in the original).
     pub js_name: String,
@@ -4095,6 +4099,7 @@ impl Js {
             react_building: std::cell::Cell::new(None),
             react_root_memo: RefCell::new(HashMap::new()),
             residual_strict: std::cell::Cell::new(false),
+            current_body: std::cell::Cell::new(None),
             probing_known_call: std::cell::Cell::new(false),
             mat_deferred: std::cell::RefCell::new(Vec::new()),
             mat_in_progress: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -4528,6 +4533,7 @@ impl Js {
             cap_keep: None,
             unboxed: forms.iter().map(|f| matches!(f, CapForm::FinalCell(_))).collect(),
             imports: ntake - ncap,
+            hoisted: 0,
             js_name: self.names[fid].clone(),
             js_length: self.lengths[fid],
             kind: self.fn_kinds[fid],
@@ -4684,9 +4690,11 @@ impl Js {
         let saved_try_stack = std::mem::take(&mut *self.residual_try_stack.borrow_mut());
         let saved_resid = self.in_residual_body.replace(true);
         let saved_strict = self.residual_strict.replace(strict);
+        let saved_body = self.current_body.replace(Some(rfid));
         self.building_fns.borrow_mut().insert(rfid);
         let body = self.specialize_nested(start);
         self.building_fns.borrow_mut().remove(&rfid);
+        self.current_body.set(saved_body);
         self.residual_strict.set(saved_strict);
         self.in_residual_body.set(saved_resid);
         self.probing.set(saved_probing);
@@ -4745,6 +4753,18 @@ impl Js {
             return false;
         }
         self.drop_unread_captures(model, rfid, ntake, nparams, &body);
+        // (The static elements it is given, after the values it takes.)
+        let nh = self.react_hoists(rfid).len();
+        if nh > 0 {
+            let mut rfs = self.residual_fns.borrow_mut();
+            let rf = &mut rfs[rfid];
+            let at = rf.ncaptured;
+            for k in 0..nh {
+                rf.param_vars.insert(at + k, residual_cap_var_id(rfid, ntake + k));
+            }
+            rf.ncaptured += nh;
+            rf.hoisted = nh;
+        }
         self.residual_fns.borrow_mut()[rfid].body = body;
         true
     }
@@ -4787,6 +4807,7 @@ impl Js {
             cap_keep: None,
             unboxed: Vec::new(),
             imports: 0,
+            hoisted: 0,
             js_name: self.names[fid].clone(),
             js_length: 0,
             kind: FnKind::Generator,
@@ -15173,8 +15194,9 @@ impl Js {
                 if let Some(&var) = seen.get(addr) {
                     return RExpr::Var(var);
                 }
-                // (A handle of a runtime value: that value.)
-                if let Some(e) = Js::handle_expr(heap, *addr) {
+                // (A handle of a runtime value: that value. A static element a
+                // root's body is given: that value.)
+                if let Some(e) = Js::handle_expr(heap, *addr).or_else(|| self.react_hoist(heap, *addr)) {
                     return e;
                 }
                 let dst = Js::escape_var(*addr);
@@ -15312,8 +15334,18 @@ impl Js {
                 let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
                 let passed = self.passed_for(rfid, &captured, &forms, heap);
                 let keep = self.caps_kept(rfid, passed.len());
+                let all_passed = passed.clone();
                 let captured: Vec<Abs> = passed.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
-                let caps: Vec<RExpr> = captured.iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
+                let mut caps: Vec<RExpr> = captured.iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
+                if self.residual_fns.borrow()[rfid].hoisted > 0 {
+                    let mut pre = Vec::new();
+                    let hs = {
+                        let mut mat = |v: &Abs| self.mat_inline(v, heap, out, seen);
+                        self.hoisted_values(rfid, &all_passed, &keep, &caps, &mut mat, &mut pre)
+                    };
+                    out.extend(pre);
+                    caps.extend(hs);
+                }
                 self.residual_fns.borrow_mut()[rfid].used_as_value = true;
                 self.materialized_fids.borrow_mut().insert(fid);
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
@@ -15467,8 +15499,9 @@ impl Js {
                 if let Some(&var) = seen.get(addr) {
                     return RExpr::Var(var);
                 }
-                // (A handle of a runtime value: that value.)
-                if let Some(e) = Js::handle_expr(heap, *addr) {
+                // (A handle of a runtime value: that value. A static element a
+                // root's body is given: that value.)
+                if let Some(e) = Js::handle_expr(heap, *addr).or_else(|| self.react_hoist(heap, *addr)) {
                     return e;
                 }
                 let dst = Js::escape_var(*addr);
@@ -15851,6 +15884,7 @@ impl Js {
                 let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
                 let passed = self.passed_for(rfid, &captured, &forms, heap);
                 let keep = self.caps_kept(rfid, passed.len());
+                let all_passed = passed.clone();
                 let captured: Vec<Abs> = passed.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
                 // An ordinary function's own prototype is taken from it (see
                 // below): reserved before its captures, which may reach it,
@@ -15878,7 +15912,16 @@ impl Js {
                 // exists: see `mat_contents`.)
                 self.mat_closure_depth.set(self.mat_closure_depth.get() + 1);
                 self.mat_in_progress.borrow_mut().insert(addr);
-                let caps: Vec<RExpr> = captured.iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                let mut caps: Vec<RExpr> = captured.iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                if self.residual_fns.borrow()[rfid].hoisted > 0 {
+                    let mut pre = Vec::new();
+                    let hs = {
+                        let mut mat = |v: &Abs| self.mat_value(v, heap, shells, fills, seen);
+                        self.hoisted_values(rfid, &all_passed, &keep, &caps, &mut mat, &mut pre)
+                    };
+                    shells.extend(pre);
+                    caps.extend(hs);
+                }
                 self.mat_closure_depth.set(self.mat_closure_depth.get() - 1);
                 // A capture of a function still being made (its own captures
                 // reach this one without an object between): no order makes
@@ -16250,6 +16293,42 @@ impl Js {
             _ => 0,
         };
         o.children().into_iter().enumerate().map(|(i, c)| (i >= skip).then_some(c)).collect()
+    }
+
+    /// The static elements residual function `rfid` is given (see
+    /// `react::HoistElem`), made of the values its closure passes it
+    /// (`passed`; those it takes, `keep`, already materialized as `caps`, the
+    /// rest by `mat`): their expressions, the ops they need on `pre`.
+    fn hoisted_values(&self, rfid: usize, passed: &[Abs], keep: &[bool], caps: &[RExpr], mat: &mut dyn FnMut(&Abs) -> RExpr, pre: &mut Vec<Op>) -> Vec<RExpr> {
+        let hoists = self.react_hoists(rfid);
+        let mut used = Vec::new();
+        for h in &hoists {
+            Js::hoist_given(h, &mut used);
+        }
+        let mut vals: HashMap<usize, RExpr> = HashMap::new();
+        for i in used {
+            if vals.contains_key(&i) {
+                continue;
+            }
+            let v = if keep[i] { caps[keep[..i].iter().filter(|k| **k).count()].clone() } else { mat(&passed[i]) };
+            vals.insert(i, v);
+        }
+        let mut n = 0;
+        let mut out = Vec::with_capacity(hoists.len());
+        for h in &hoists {
+            let mut tmp = || {
+                n += 1;
+                self.aux_var(55, rfid, n)
+            };
+            let e = Js::hoist_expr(h, &|i| vals[&i].clone(), pre, &mut tmp);
+            let dst = {
+                n += 1;
+                self.aux_var(55, rfid, n)
+            };
+            pre.push(Op::Eval { dst, expr: e });
+            out.push(RExpr::Var(dst));
+        }
+        out
     }
 
     /// The runtime value a handle at `addr` is (a runtime function of known

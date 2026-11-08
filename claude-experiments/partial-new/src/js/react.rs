@@ -90,6 +90,37 @@ pub(super) struct React {
     /// it was.
     root: std::cell::Cell<Option<usize>>,
     grew: std::cell::Cell<bool>,
+    /// The static elements a root's residual function (by rfid) is given,
+    /// made once where its closure is made (see `react_hoist`).
+    hoists: RefCell<HashMap<usize, Vec<HoistElem>>>,
+    /// How many values the root function being made takes before them.
+    building_ntake: std::cell::Cell<usize>,
+}
+
+/// A static element a root's residual function is given (made once, where
+/// its closure is made, and the same element in every render: React then
+/// skips it): of a host type or a fragment all the way down, no ref, made of
+/// constants and the values the function is given.
+#[derive(Clone, PartialEq, Debug)]
+pub(super) struct HoistElem {
+    /// The index of React's module among the values given.
+    module: usize,
+    /// A host component's name, or `None`: `React.Fragment`.
+    host: Option<String>,
+    key: Option<String>,
+    props: Vec<(String, HVal)>,
+    /// The children, and whether they are `createElement`'s arguments.
+    children: Vec<HVal>,
+    spread: bool,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum HVal {
+    Const(RExpr),
+    /// The value given at this index.
+    Given(usize),
+    Elem(Box<HoistElem>),
+    Array(Vec<HVal>),
 }
 
 /// The variable a root's model body has the root function's runtime value
@@ -110,6 +141,8 @@ impl React {
             never: RefCell::new(Default::default()),
             root: std::cell::Cell::new(None),
             grew: std::cell::Cell::new(false),
+            hoists: RefCell::new(HashMap::new()),
+            building_ntake: std::cell::Cell::new(0),
         }
     }
 
@@ -121,6 +154,7 @@ impl React {
     /// `Js::reset_for_respecialization`); refusals persist.
     pub(super) fn reset(&self) {
         self.roots.borrow_mut().clear();
+        self.hoists.borrow_mut().clear();
     }
 }
 
@@ -555,6 +589,163 @@ impl Js {
         step
     }
 
+    /// In a root's model body: the element at `addr`, when static (see
+    /// `HoistElem`), as the value the root's residual function is given for
+    /// it.
+    pub(super) fn react_hoist(&self, heap: &Heap, addr: usize) -> Option<RExpr> {
+        let react = self.react.as_ref()?;
+        let rfid = self.react_building.get()?;
+        if self.current_body.get() != Some(rfid) || !Js::is_element(heap, Some(&Abs::Ref(addr))) {
+            return None;
+        }
+        let ntake = react.building_ntake.get();
+        let h = self.hoist_elem(heap, addr, rfid, ntake, 0)?;
+        let mut all = react.hoists.borrow_mut();
+        let list = all.entry(rfid).or_default();
+        let k = match list.iter().position(|x| *x == h) {
+            Some(k) => k,
+            None => {
+                // (Room for it: see `Js::cap_forms`'s budget.)
+                if ntake + list.len() >= 61 {
+                    return None;
+                }
+                list.push(h);
+                list.len() - 1
+            }
+        };
+        Some(RExpr::Var(Js::residual_cap_var(rfid, ntake + k)))
+    }
+
+    fn hoist_elem(&self, heap: &Heap, addr: usize, rfid: usize, ntake: usize, depth: usize) -> Option<HoistElem> {
+        let HeapObj::Builtin { data, .. } = heap.get(&addr)? else { return None };
+        if depth > 32 || data[E_REF] != Abs::Null || data[E_PROPS_KNOWN] != Abs::Bool(true) {
+            return None;
+        }
+        let given = |v: &Abs| -> Option<usize> {
+            let Abs::Dyn(RExpr::Var(x)) = v else { return None };
+            (0..ntake).find(|i| Js::residual_cap_var(rfid, *i) == *x)
+        };
+        let Abs::Ref(m) = &data[E_MODULE] else { return None };
+        let Some(HeapObj::Builtin { data: md, .. }) = heap.get(m) else { return None };
+        let module = given(&md[1])?;
+        let host = match &data[E_TYPE] {
+            Abs::Str(t) => Some(t.clone()),
+            Abs::Dyn(RExpr::Get(b, k)) if k == "Fragment" && **b == module_value(md) => None,
+            _ => return None,
+        };
+        let key = match &data[E_KEY] {
+            Abs::Null => None,
+            Abs::Str(k) => Some(k.clone()),
+            _ => return None,
+        };
+        let hval = |v: &Abs| -> Option<HVal> { self.hoist_val(heap, v, rfid, ntake, depth + 1) };
+        let Abs::Ref(p) = &data[E_PROPS] else { return None };
+        let Some(HeapObj::Object { props: pr, .. }) = heap.get(p) else { return None };
+        let spread = data[E_SPREAD] == Abs::Bool(true);
+        let mut props = Vec::new();
+        let mut children = Vec::new();
+        for x in pr.iter() {
+            let PVal::Data(v) = &x.val else { return None };
+            if x.key == "children" {
+                match (v, spread) {
+                    (Abs::Ref(c), true) => {
+                        let Some(HeapObj::Array(arr)) = heap.get(c) else { return None };
+                        for e in arr.elems.iter() {
+                            children.push(hval(e)?);
+                        }
+                    }
+                    _ => children.push(hval(v)?),
+                }
+            } else {
+                props.push((x.key.clone(), hval(v)?));
+            }
+        }
+        Some(HoistElem { module, host, key, props, children, spread })
+    }
+
+    fn hoist_val(&self, heap: &Heap, v: &Abs, rfid: usize, ntake: usize, depth: usize) -> Option<HVal> {
+        match v {
+            Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Null | Abs::Undef => Some(HVal::Const(v.to_rexpr())),
+            Abs::Dyn(RExpr::Var(x)) => (0..ntake).find(|i| Js::residual_cap_var(rfid, *i) == *x).map(HVal::Given),
+            Abs::Ref(a) => match heap.get(a)? {
+                HeapObj::Builtin { kind, .. } if kind == ELEMENT => Some(HVal::Elem(Box::new(self.hoist_elem(heap, *a, rfid, ntake, depth)?))),
+                HeapObj::Array(arr) if arr.holes.is_empty() && arr.props.is_empty() && depth <= 32 => {
+                    Some(HVal::Array(arr.elems.iter().map(|e| self.hoist_val(heap, e, rfid, ntake, depth + 1)).collect::<Option<Vec<_>>>()?))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The values given that hoisted element `h` is made of (their indices).
+    pub(super) fn hoist_given(h: &HoistElem, out: &mut Vec<usize>) {
+        fn val(v: &HVal, out: &mut Vec<usize>) {
+            match v {
+                HVal::Const(_) => {}
+                HVal::Given(i) => out.push(*i),
+                HVal::Elem(e) => Js::hoist_given(e, out),
+                HVal::Array(xs) => xs.iter().for_each(|x| val(x, out)),
+            }
+        }
+        out.push(h.module);
+        h.props.iter().for_each(|(_, v)| val(v, out));
+        h.children.iter().for_each(|v| val(v, out));
+    }
+
+    /// The static elements root residual function `rfid` is given (see
+    /// `HoistElem`).
+    pub(super) fn react_hoists(&self, rfid: usize) -> Vec<HoistElem> {
+        self.react.as_ref().and_then(|r| r.hoists.borrow().get(&rfid).cloned()).unwrap_or_default()
+    }
+
+    /// The runtime making of hoisted element `h` where its root's closure is
+    /// made, `given` the values it is given there (the ops it needs pushed
+    /// on `pre`, temporaries from `tmp`).
+    pub(super) fn hoist_expr(h: &HoistElem, given: &dyn Fn(usize) -> RExpr, pre: &mut Vec<Op>, tmp: &mut dyn FnMut() -> usize) -> RExpr {
+        let module = given(h.module);
+        let ty = match &h.host {
+            Some(t) => RExpr::Str(t.clone()),
+            None => RExpr::Get(Box::new(module.clone()), "Fragment".into()),
+        };
+        fn val(v: &HVal, given: &dyn Fn(usize) -> RExpr, pre: &mut Vec<Op>, tmp: &mut dyn FnMut() -> usize) -> RExpr {
+            match v {
+                HVal::Const(e) => e.clone(),
+                HVal::Given(i) => given(*i),
+                HVal::Elem(e) => Js::hoist_expr(e, given, pre, tmp),
+                HVal::Array(xs) => {
+                    let elems = xs.iter().map(|x| val(x, given, pre, tmp)).collect();
+                    let a = tmp();
+                    pre.push(Op::NewArray { dst: a, elems });
+                    RExpr::Var(a)
+                }
+            }
+        }
+        let mut fields: Vec<(String, RExpr)> = Vec::new();
+        if let Some(k) = &h.key {
+            fields.push(("key".into(), RExpr::Str(k.clone())));
+        }
+        for (k, v) in &h.props {
+            fields.push((k.clone(), val(v, given, pre, tmp)));
+        }
+        let config = if fields.is_empty() {
+            RExpr::Null
+        } else {
+            let c = tmp();
+            pre.push(Op::NewObject { dst: c, fields });
+            RExpr::Var(c)
+        };
+        let mut args = vec![ty, config];
+        if h.spread {
+            for c in &h.children {
+                args.push(val(c, given, pre, tmp));
+            }
+        } else if let Some(c) = h.children.first() {
+            args.push(val(c, given, pre, tmp));
+        }
+        RExpr::Call(Box::new(RExpr::Get(Box::new(module), "createElement".into())), args)
+    }
+
     /// `__optimizeReactComponentTree(root)`: `root` is a component tree's
     /// root.
     pub(super) fn react_mark_root(&self, s: &State, args: &[Abs]) {
@@ -591,6 +782,7 @@ impl Js {
         loop {
             let rfid = self.residual_fns.borrow().len();
             self.react_building.set(Some(rfid));
+            react.building_ntake.set(self.ncaptured[fid] + Js::import_paths(forms).len());
             react.root.set(Some(fid));
             react.grew.set(false);
             let before = react.inlined.get();
