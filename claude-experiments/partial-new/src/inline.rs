@@ -562,7 +562,14 @@ pub fn drop_dead_defs(
         };
         let a = drop_dead_in(prog, keep, &uses, &effect);
         let b = drop_dead_stores(prog, keep, &effect);
-        if !a && !b {
+        // (A statement run only for what it does, which does nothing.)
+        let mut c = false;
+        for blk in prog.blocks.iter_mut() {
+            let before = blk.ops.len();
+            blk.ops.retain(|op| !matches!(op, Op::Effect(e) if !effect(e)));
+            c |= blk.ops.len() != before;
+        }
+        if !a && !b && !c {
             break;
         }
     }

@@ -2806,6 +2806,9 @@ pub struct Js {
     /// current step, by its runtime variable: `track_defs` keeps them when it
     /// sees the object made.
     pending_fixed: std::cell::RefCell<HashMap<usize, Vec<(String, RExpr)>>>,
+    /// The runtime variables `__makeSimple` declared to hold objects with no
+    /// getters or setters (reading their properties runs nothing).
+    simple_vars: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Per heap address, the bytecode `pc` of the `NewArray`/`NewObject` that
     /// created it. Addresses are never reused, so this is unambiguous. Used by
     /// the duplication profiler to map a duplicated abstract object back to the
@@ -3392,6 +3395,7 @@ impl Js {
             facts_off: std::env::var_os("PE_NO_FACTS").is_some(),
             declared_types: std::cell::RefCell::new(HashMap::new()),
             pending_fixed: std::cell::RefCell::new(HashMap::new()),
+            simple_vars: std::cell::RefCell::new(std::collections::HashSet::new()),
             eager_stores: std::cell::Cell::new(false),
             creation_pc: std::cell::RefCell::new(HashMap::new()),
             heap_field_ids: std::cell::RefCell::new(HashMap::new()),
@@ -3492,6 +3496,9 @@ impl Js {
         crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
         crate::inline::hoist_common_prefix(main);
         crate::inline::inline_temps(main, &keep);
+        // (Inlining can leave a definition dead that was not: a call whose
+        // fresh target is now the literal it was made from.)
+        crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
         crate::inline::fold_global_base(main, &keep);
         // (Until nothing more folds: a value folded to a literal may then be
         // propagated.)
@@ -3515,6 +3522,7 @@ impl Js {
             crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
             crate::inline::hoist_common_prefix(&mut rf.body);
             crate::inline::inline_temps(&mut rf.body, &keep);
+            crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
             crate::inline::fold_global_base(&mut rf.body, &keep);
             for _ in 0..4 {
                 if !crate::inline::fold_literals(&mut rf.body, &keep) {
@@ -3968,6 +3976,18 @@ impl Js {
         }
         let RExpr::Get(o, m) = &**c else { return false };
         let RExpr::Global(g) = &**o else { return false };
+        // `Object.assign({...}, simple...)`: copies own data properties of
+        // objects without getters into a fresh object (sources null or
+        // undefined are skipped): nothing runs.
+        if g == "Object" && m == "assign" && self.pristine("Object") {
+            let fresh = matches!(args.first(), Some(RExpr::ObjectLit(fs)) if fs.iter().all(|(_, x)| matches!(x, RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null)));
+            let simple = |x: &RExpr| match x {
+                RExpr::Var(v) => self.simple_vars.borrow().contains(v),
+                RExpr::Undef | RExpr::Null => true,
+                _ => false,
+            };
+            return fresh && args[1..].iter().all(simple);
+        }
         let pure = match (g.as_str(), m.as_str()) {
             ("Date", "now") | ("Math", "random") => args.is_empty(),
             ("Math", m) => {
@@ -4141,6 +4161,7 @@ impl Js {
         self.residual_fns.borrow_mut().clear();
         self.fn_memo.borrow_mut().clear();
         self.fn_variant_memo.borrow_mut().clear();
+        self.simple_vars.borrow_mut().clear();
         self.resume_memo.borrow_mut().clear();
         self.assumed_pristine.borrow_mut().clear();
         self.fresh_freezes.set(0);
@@ -8393,6 +8414,15 @@ impl Js {
                 // An annotation for Prepack: nothing happens at runtime.
                 // (`__optimize(f)` and `__makeSimple(o)` and the like return
                 // their argument.)
+                if name == "__makeSimple" {
+                    if let Some(Abs::Dyn(RExpr::Var(v))) = args.first() {
+                        self.simple_vars.borrow_mut().insert(*v);
+                        // (The variable it was read from, too.)
+                        if let Some((RExpr::Var(e), _)) = self.declared_types.borrow().get(v) {
+                            self.simple_vars.borrow_mut().insert(*e);
+                        }
+                    }
+                }
                 let v = match name {
                     "__optimize" | "__makeSimple" | "__makePartial" => args.into_iter().next().unwrap_or(Abs::Undef),
                     _ => Abs::Undef,
