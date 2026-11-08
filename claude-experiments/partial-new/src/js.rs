@@ -7287,6 +7287,28 @@ fn is_function_own_or_proto_member(k: &str) -> bool {
         || k == "toString"
 }
 
+/// The string-keyed members of `RegExp.prototype`.
+fn is_regexp_proto_member(k: &str) -> bool {
+    matches!(
+        k,
+        "constructor"
+            | "exec"
+            | "test"
+            | "toString"
+            | "compile"
+            | "dotAll"
+            | "flags"
+            | "global"
+            | "hasIndices"
+            | "ignoreCase"
+            | "multiline"
+            | "source"
+            | "sticky"
+            | "unicode"
+            | "unicodeSets"
+    )
+}
+
 /// Members of `Array.prototype` (its string-keyed ones, those proposed
 /// too).
 fn is_array_proto_member(k: &str) -> bool {
@@ -8685,6 +8707,13 @@ impl Js {
                             if matches!(k.as_str(), "exec" | "test") {
                                 let b = s.alloc(HeapObj::Builtin { kind: format!("RegExp.prototype.{k}"), data: vec![].into() });
                                 return self.push(s, Abs::Ref(b));
+                            }
+                            // A key no one has: a modeled RegExp's only own
+                            // property is `lastIndex` (a write of another one
+                            // escapes it), and neither RegExp.prototype nor
+                            // Object.prototype (pristine) has it.
+                            if !is_regexp_proto_member(k) && !is_object_proto_member(k) && self.pristine("RegExp") && self.pristine("Object") {
+                                return self.push(s, Abs::Undef);
                             }
                             true
                         }
