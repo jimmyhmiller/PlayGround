@@ -345,14 +345,12 @@ pub fn program_to_js(
                 let f = render_function(&format!("{asy}function{star} {name}"), &params, len, &rf.body, short_names, rf.strict);
                 strict_value(rfid, f.trim_end(), wrap_strict)
             }
+            // (A name the function cannot take as its own, because the body
+            // reads a global of that name: given by its property definition.)
             _ => {
-                // (No defaults here: a declaration takes its own directive.)
-                let f = render_function(&flat, &params, usize::MAX, &rf.body, short_names, rf.strict);
-                format!(
-                    "{}\nObject.defineProperty(__rf{rfid}, \"name\", {{ value: {} }});",
-                    f.trim_end(),
-                    js_string(name)
-                )
+                let (key, access) = method_key(name);
+                let f = render_function(&format!("{asy}function{star}"), &params, len, &rf.body, short_names, rf.strict);
+                strict_value(rfid, &format!("{{{key}: {}}}{access}", f.trim_end()), wrap_strict)
             }
         };
         let value = if matches!(rf.kind, FnKind::ClassCtor { derived: false }) && rf.as_class && rf.as_function {
