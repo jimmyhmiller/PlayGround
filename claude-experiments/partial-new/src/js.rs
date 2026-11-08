@@ -2802,6 +2802,10 @@ pub struct Js {
     /// expression assigned (see `track_defs`): the type a `__abstract(type,
     /// ...)` call declares, the sides of an if-converted choice.
     declared_types: std::cell::RefCell<HashMap<usize, (RExpr, Info)>>,
+    /// The fixed properties (see `Info::fixed`) of an object frozen in the
+    /// current step, by its runtime variable: `track_defs` keeps them when it
+    /// sees the object made.
+    pending_fixed: std::cell::RefCell<HashMap<usize, Vec<(String, RExpr)>>>,
     /// Per heap address, the bytecode `pc` of the `NewArray`/`NewObject` that
     /// created it. Addresses are never reused, so this is unambiguous. Used by
     /// the duplication profiler to map a duplicated abstract object back to the
@@ -3387,6 +3391,7 @@ impl Js {
             intrinsics: Vec::new(),
             facts_off: std::env::var_os("PE_NO_FACTS").is_some(),
             declared_types: std::cell::RefCell::new(HashMap::new()),
+            pending_fixed: std::cell::RefCell::new(HashMap::new()),
             eager_stores: std::cell::Cell::new(false),
             creation_pc: std::cell::RefCell::new(HashMap::new()),
             heap_field_ids: std::cell::RefCell::new(HashMap::new()),
@@ -5977,6 +5982,26 @@ impl Js {
                     let eq = static_strict_eq(&a, &b);
                     return self.push(s, Abs::Bool(if *op == Bop::Eq { eq } else { !eq }));
                 }
+                // A modeled object that never escaped has no runtime
+                // identity: no runtime value is it.
+                if matches!(op, Bop::Eq | Bop::Ne) {
+                    // (An object or array a literal in the code made: a
+                    // function's object or prototype has a runtime identity
+                    // of its own.)
+                    let fresh = |v: &Abs| match v {
+                        Abs::Ref(a) => {
+                            !s.escaped.contains(a)
+                                && matches!(s.heap.get(a), Some(HeapObj::Object { .. } | HeapObj::Array(_)))
+                                && self.creation_pc.borrow().get(a).is_some_and(|pc| *pc < self.code.len() && matches!(self.code[*pc], Instr::NewObject(_) | Instr::NewArray(_)))
+                        }
+                        _ => false,
+                    };
+                    if (fresh(&a) && b.is_dynamic()) || (fresh(&b) && a.is_dynamic()) {
+                        let (other, _) = if a.is_dynamic() { (&a, &b) } else { (&b, &a) };
+                        self.keep_effects(s, &[other], pc, out);
+                        return self.push(s, Abs::Bool(*op == Bop::Ne));
+                    }
+                }
                 // An unmodified built-in function or namespace object is no
                 // primitive: strictly unequal to every one.
                 if matches!(op, Bop::Eq | Bop::Ne) {
@@ -6093,6 +6118,13 @@ impl Js {
                     // defines (a data property of the global object).
                     if self.intrinsics.contains(&k.as_str()) {
                         return self.push(s, Abs::Dyn(RExpr::Global(k.clone())));
+                    }
+                }
+                // A property of a frozen object the path knows.
+                if let Abs::Dyn(RExpr::Var(v)) = &o {
+                    if let Some(e) = s.facts.get(v).and_then(|i| i.fixed.iter().find(|(pk, _)| pk == k).map(|(_, e)| e.clone())) {
+                        let val = Abs::from_const_rexpr(&e).unwrap_or(Abs::Dyn(e));
+                        return self.push(s, val);
                     }
                 }
                 // `Object.prototype.m` (pristine): the modeled intrinsic.
@@ -7618,8 +7650,14 @@ impl Js {
     /// may have assigned is no longer known.
     fn track_defs(&self, st: &mut State, ops: &[Op]) {
         if self.facts_off || std::env::var_os("PE_NO_TRACK").is_some() {
+            self.pending_fixed.borrow_mut().clear();
             return;
         }
+        self.track_defs_inner(st, ops);
+        self.pending_fixed.borrow_mut().clear();
+    }
+
+    fn track_defs_inner(&self, st: &mut State, ops: &[Op]) {
         for op in ops {
             // (A fact whose cases name a variable this assigns no longer
             // holds.)
@@ -7651,9 +7689,14 @@ impl Js {
                         st.facts.insert(*var, info);
                     }
                 }
-                Op::NewObject { dst, .. } | Op::NewArray { dst, .. } => {
-                    st.facts.remove(dst);
-                }
+                Op::NewObject { dst, .. } | Op::NewArray { dst, .. } => match self.pending_fixed.borrow().get(dst) {
+                    Some(fixed) => {
+                        st.facts.insert(*dst, Info { types: crate::facts::T_OBJ, truthy: Some(true), fixed: fixed.clone(), ..Info::top() });
+                    }
+                    None => {
+                        st.facts.remove(dst);
+                    }
+                },
                 Op::Try { .. } => {
                     let mut defs = Vec::new();
                     op_defs_deep(op, &mut defs);
@@ -9921,6 +9964,38 @@ impl Js {
         // A Prepack intrinsic the environment defines.
         if let Some(name) = self.env_intrinsic(&callee) {
             return self.call_intrinsic(s, name, args, pc, out, ret);
+        }
+        // `Object.freeze(o)` of a modeled object: the call runs at runtime;
+        // its own data properties can never change after, whatever runtime
+        // code does with it, so the path knows them (`Info::fixed`).
+        let mut args = args;
+        if let (Abs::Dyn(RExpr::Get(ob, m)), Some(Abs::Ref(addr))) = (&callee, args.first().cloned()) {
+            if m == "freeze" && matches!(&**ob, RExpr::Global(g) if g == "Object") && self.pristine("Object") && !self.facts_off {
+                if let Some(HeapObj::Object { .. }) = s.heap.get(&addr) {
+                    let mut escaped = std::collections::HashSet::new();
+                    let r = self.operand_rexpr(s, &Abs::Ref(addr), &mut escaped, out);
+                    if let (RExpr::Var(v), Some(HeapObj::Object { props, .. })) = (&r, s.heap.get(&addr).cloned()) {
+                        let mut fixed = Vec::new();
+                        for p in &props {
+                            if let PVal::Data(val) = &p.val {
+                                let e = match val {
+                                    Abs::Ref(c) if s.escaped.contains(c) => Some(RExpr::Var(Js::escape_var(*c))),
+                                    Abs::Ref(_) => None,
+                                    Abs::Dyn(e) => Some(e.clone()),
+                                    prim => Some(prim.to_rexpr()),
+                                };
+                                if let Some(e) = e {
+                                    fixed.push((p.key.clone(), e));
+                                }
+                            }
+                        }
+                        let info = Info { types: crate::facts::T_OBJ, truthy: Some(true), fixed: fixed.clone(), ..Info::top() };
+                        s.facts.insert(*v, info);
+                        self.pending_fixed.borrow_mut().insert(*v, fixed);
+                    }
+                    args[0] = Abs::Dyn(r);
+                }
+            }
         }
         // `s.toString()` / `s.valueOf()` of a string: the string.
         if args.is_empty() && !self.facts_off {

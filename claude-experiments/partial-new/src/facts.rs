@@ -73,11 +73,14 @@ pub struct Info {
     /// The value of `c ? x : y`: the condition and what each side is (a
     /// decision holds of the value when it holds of both sides).
     pub cases: Option<Box<(RExpr, Info, Info)>>,
+    /// Own data properties of the object the value is that can never change
+    /// (it is frozen), with their values.
+    pub fixed: Vec<(String, RExpr)>,
 }
 
 impl Info {
     pub fn top() -> Info {
-        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None }
+        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None, fixed: Vec::new() }
     }
 
     fn of_types(types: u16) -> Info {
@@ -152,6 +155,7 @@ impl Info {
             eq: if self.eq == o.eq { self.eq.clone() } else { None },
             ne: self.ne.iter().filter(|c| o.ne.contains(c)).cloned().collect(),
             cases: if self.cases == o.cases { self.cases.clone() } else { None },
+            fixed: self.fixed.iter().filter(|p| o.fixed.contains(p)).cloned().collect(),
         }
     }
 
