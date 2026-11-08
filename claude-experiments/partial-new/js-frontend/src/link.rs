@@ -80,7 +80,7 @@ pub fn is_module_program(path: &Path, src: &str, commonjs: bool) -> Result<bool,
         let cm: Lrc<SourceMap> = Default::default();
         match detect(&cm, path, src, ts) {
             Detected::Esm => Ok(true),
-            Detected::Script(_) => Ok(commonjs),
+            Detected::Script => Ok(commonjs),
             // (Not ours to report: the plain-script path parses it itself.)
             Detected::Unparsed => Ok(commonjs),
         }
@@ -90,8 +90,8 @@ pub fn is_module_program(path: &Path, src: &str, commonjs: bool) -> Result<bool,
 enum Detected {
     /// ES module syntax: `import`/`export` declarations or `import.meta`.
     Esm,
-    /// No module syntax: the names it uses free.
-    Script(HashSet<String>),
+    /// No module syntax.
+    Script,
     Unparsed,
 }
 
@@ -99,9 +99,9 @@ enum Detected {
 /// it has module syntax, otherwise a script (CommonJS when loaded as a
 /// module).
 fn detect(cm: &Lrc<SourceMap>, path: &Path, src: &str, ts: bool) -> Detected {
-    let Ok(mut m) = parse_module(cm, path, src, ts) else {
+    let Ok(m) = parse_module(cm, path, src, ts) else {
         return match parse_script(cm, path, src, ts) {
-            Ok(_) => Detected::Script(HashSet::new()),
+            Ok(_) => Detected::Script,
             Err(_) => Detected::Unparsed,
         };
     };
@@ -110,12 +110,7 @@ fn detect(cm: &Lrc<SourceMap>, path: &Path, src: &str, ts: bool) -> Detected {
     if meta.uses || m.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(d) if !matches!(d, ast::ModuleDecl::TsNamespaceExport(_)))) {
         return Detected::Esm;
     }
-    let unresolved = Mark::new();
-    let top = Mark::new();
-    m.visit_mut_with(&mut swc_ecma_transforms_base::resolver(unresolved, top, ts));
-    let mut f = FreeNames { unresolved: SyntaxContext::empty().apply_mark(unresolved), names: HashSet::new() };
-    m.visit_with(&mut f);
-    Detected::Script(f.names)
+    Detected::Script
 }
 
 /// Link the program whose entry is `path` into one program (its source).
@@ -377,7 +372,7 @@ impl Linker {
                         let src = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
                         match detect(&self.cm, &p, &src, is_ts(&p)) {
                             Detected::Esm => Kind::Esm,
-                            Detected::Script(_) => Kind::Cjs,
+                            Detected::Script => Kind::Cjs,
                             Detected::Unparsed => {
                                 // (Reported as the CommonJS parse it fails.)
                                 Kind::Cjs
@@ -877,19 +872,6 @@ impl Visit for Names {
         self.all.insert(i.sym.clone());
         if i.ctxt == self.unresolved {
             self.free.insert(i.sym.clone());
-        }
-    }
-}
-
-struct FreeNames {
-    unresolved: SyntaxContext,
-    names: HashSet<String>,
-}
-
-impl Visit for FreeNames {
-    fn visit_ident(&mut self, i: &ast::Ident) {
-        if i.ctxt == self.unresolved {
-            self.names.insert(i.sym.to_string());
         }
     }
 }
