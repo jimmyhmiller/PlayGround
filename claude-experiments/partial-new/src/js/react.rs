@@ -60,6 +60,11 @@ pub(super) const MODULE: &str = "Module";
 pub(super) const ELEMENT: &str = "ReactElement";
 pub(super) const CREATE_ELEMENT: &str = "ReactCreateElement";
 pub(super) const CREATE_CONTEXT: &str = "ReactCreateContext";
+/// `React.forwardRef` as read from React's module, and what its call made:
+/// a handle (`[render, runtime value]`, the function it was given a value
+/// part: see `handle_value_parts`).
+pub(super) const FORWARD_REF_FN: &str = "ReactForwardRefFn";
+pub(super) const FORWARD_REF: &str = "ReactForwardRef";
 /// A context `React.createContext` made, its Provider, its Consumer: each a
 /// handle (`[id, runtime value]`; the id tells the context apart).
 pub(super) const CONTEXT: &str = "ReactContext";
@@ -69,7 +74,14 @@ pub(super) const CONSUMER: &str = "ReactConsumer";
 /// A built-in value that is a runtime value's handle: its data are static
 /// parts, then that runtime value (see `Js::handle_parts`).
 pub(super) fn is_handle(kind: &str) -> bool {
-    matches!(kind, MODULE | CONTEXT | PROVIDER | CONSUMER)
+    matches!(kind, MODULE | CONTEXT | PROVIDER | CONSUMER | FORWARD_REF)
+}
+
+/// A function of React's module as this module models it (its calls folded
+/// when their inputs are known): `typeof` it is "function", and any other
+/// member of it is read at runtime.
+pub(super) fn is_callable_model(kind: &str) -> bool {
+    matches!(kind, CREATE_ELEMENT | CREATE_CONTEXT | FORWARD_REF_FN)
 }
 
 /// The runtime value a handle (`data`, see `is_handle`) is.
@@ -304,10 +316,13 @@ impl React {
 /// The parts of a handle of kind `kind` that are values (passed into a
 /// residual function as values are, with what is known of them: see
 /// `Shape::Handle`), by index into its data. None of the kinds so far has
-/// one: their parts are constants.
+/// one but a forwardRef's (its render function); the others' parts are
+/// constants.
 pub(super) fn handle_value_parts(kind: &str) -> &'static [usize] {
-    let _ = kind;
-    &[]
+    match kind {
+        FORWARD_REF => &[0],
+        _ => &[],
+    }
 }
 
 /// The runtime value of a module handle.
@@ -397,6 +412,10 @@ impl Js {
         }
         if k == "createContext" {
             let c = s.alloc(HeapObj::Builtin { kind: CREATE_CONTEXT.into(), data: vec![Abs::Ref(addr)].into() });
+            return Abs::Ref(c);
+        }
+        if k == "forwardRef" {
+            let c = s.alloc(HeapObj::Builtin { kind: FORWARD_REF_FN.into(), data: vec![Abs::Ref(addr)].into() });
             return Abs::Ref(c);
         }
         let types = match k {
@@ -503,10 +522,14 @@ impl Js {
         mat: &mut dyn FnMut(&Abs) -> RExpr,
     ) -> RExpr {
         match kind {
-            MODULE | CONTEXT | PROVIDER | CONSUMER => handle_value(data),
+            MODULE | CONTEXT | PROVIDER | CONSUMER | FORWARD_REF => handle_value(data),
             CREATE_CONTEXT => {
                 let m = mat(&data[0]);
                 RExpr::Get(Box::new(m), "createContext".into())
+            }
+            FORWARD_REF_FN => {
+                let m = mat(&data[0]);
+                RExpr::Get(Box::new(m), "forwardRef".into())
             }
             CREATE_ELEMENT => {
                 let m = mat(&data[0]);
@@ -609,6 +632,49 @@ impl Js {
                 let c = s.alloc(HeapObj::Builtin { kind: CONTEXT.into(), data: vec![Abs::Num(JsNum::int(id as i64)), v].into() });
                 Abs::Ref(c)
             }
+            HeapObj::Builtin { kind, data } if kind == FORWARD_REF_FN => {
+                // (Made at runtime, as written: its value a handle holding
+                // the function it was given, when that is one whose code is
+                // known, which an element of it renders: see `forward_ref`.)
+                let m = data[0].clone();
+                let callee = RExpr::Get(Box::new(Js::handle_expr(&s.heap, match m { Abs::Ref(a) => a, _ => unreachable!("forwardRef of a module") }).expect("a module handle")), "forwardRef".into());
+                let mut escaped = std::collections::HashSet::new();
+                let given = args.first().cloned();
+                let rargs: Vec<RExpr> = args.iter().map(|a| self.operand_rexpr(s, a, &mut escaped, out)).collect();
+                let v = self.runtime_call(s, callee, rargs.clone(), pc, out);
+                // (The function it was given, made at runtime now: a closure
+                // of its code that is that runtime value, `ident`, its
+                // captures as the escape left them.)
+                let known = match (&given, rargs.first()) {
+                    (Some(Abs::Ref(c)), Some(RExpr::Var(x))) => match s.heap.get(c) {
+                        Some(HeapObj::Closure { fid, captured, once, .. }) => Some((*fid, captured.clone(), *once, *x)),
+                        _ => None,
+                    },
+                    (Some(Abs::Dyn(RExpr::Var(x))), _) if !self.facts_off && s.facts.get(x).is_some_and(|i| i.callee.is_some()) => {
+                        let f = self.known_callee(s, Abs::Dyn(RExpr::Var(*x)));
+                        match s.heap.get(&match f { Abs::Ref(a) => a, _ => usize::MAX }) {
+                            Some(HeapObj::Closure { fid, captured, once, .. }) => Some((*fid, captured.clone(), *once, *x)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let render = match known {
+                    Some((fid, captured, once, x)) => {
+                        let captured = captured.into_iter().map(|c| self.escaped_known_fn(s, c, 0)).collect();
+                        Abs::Ref(s.alloc(HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: false, once, ident: Some(x) }))
+                    }
+                    None => {
+                        if env_flag!("REACT_DEBUG") {
+                            eprintln!("[REACT] forwardRef of no known function: {:?}", rargs.first());
+                        }
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                        return Some(Step::Continue);
+                    }
+                };
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind: FORWARD_REF.into(), data: vec![render, v].into() }))
+            }
             HeapObj::Closure { fid, .. } => match react.model_fn(*fid)? {
                 IS_ARRAY => Abs::Bool(matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Array(_))))),
                 PROVIDER_OF => match args.first().and_then(|e| self.provider_context(s, e)) {
@@ -688,7 +754,10 @@ impl Js {
                     }
                     if r {
                         react.inlined.set(react.inlined.get() + 1);
-                        if let Some(f) = args.get(1).and_then(|e| self.element_component(s, e)) {
+                        // (A forwardRef's function stays in the output, where
+                        // `React.forwardRef` is given it: no code it replaces.)
+                        let forwards = args.get(1).is_some_and(|e| matches!(e, Abs::Ref(n) if matches!(s.heap.get(n), Some(HeapObj::Builtin { data, .. }) if data.len() > E_TYPE && self.forward_ref(s, &data[E_TYPE]).is_some())));
+                        if let Some(f) = args.get(1).and_then(|e| self.element_component(s, e)).filter(|_| !forwards) {
                             let statics = args.get(1).and_then(|e| self.element_type_object(s, e)).map_or(0, |o| Js::statics_bytes(&o));
                             react.rendered.borrow_mut().insert(f, statics);
                         }
@@ -873,6 +942,7 @@ impl Js {
             .map(|(f, _)| f)
             .or_else(|| self.simple_class(s, &data[E_TYPE]).map(|c| c.fid))
             .or_else(|| self.mountable_class(s, &data[E_TYPE]).map(|(f, _)| f))
+            .or_else(|| self.forward_ref(s, &data[E_TYPE]).map(|(f, _)| f))
     }
 
     /// `context.k` for a context handle: its Provider and Consumer, handles
@@ -988,8 +1058,16 @@ impl Js {
         // (A key known: what it renders is keyed by it, see `KEYED`. A first
         // render attaches no ref.)
         let first = self.first_render_root();
-        if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)) || (data[E_REF] != Abs::Null && !first) {
+        // (A forwardRef's function is given the ref.)
+        let forwards = self.forward_ref(s, &data[E_TYPE]).is_some();
+        if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)) || (data[E_REF] != Abs::Null && !first && !forwards) {
             return false;
+        }
+        // (A forwardRef's element: its function called with its props and
+        // its ref.)
+        if let Some((fid, _)) = self.forward_ref(s, &data[E_TYPE]) {
+            let root = react_root(self);
+            return !self.react.as_ref().is_some_and(|r| r.never.borrow().contains(&(root, fid))) && data[E_PROPS_KNOWN] == Abs::Bool(true);
         }
         let class = self.simple_class(s, &data[E_TYPE]).map(|c| c.fid).or_else(|| if first { self.mountable_class(s, &data[E_TYPE]).map(|(f, _)| f) } else { None });
         let Some(fid) = class.or_else(|| self.plain_function(s, &data[E_TYPE]).map(|(f, _)| f)) else {
@@ -1196,6 +1274,44 @@ impl Js {
             return node;
         }
         Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+    }
+
+    /// `v` as what is known of it after the escape that made it a runtime
+    /// value: a closure that escaped (its abstract copy still in the heap,
+    /// until the next collection) is a closure of its code that is that
+    /// runtime value (`ident`), its captures so too; anything else as it is.
+    fn escaped_known_fn(&self, s: &mut State, v: Abs, depth: usize) -> Abs {
+        let Abs::Dyn(RExpr::Var(x)) = &v else { return v };
+        let x = *x;
+        let Some(a) = x.checked_sub(Js::escape_var(0)).filter(|a| depth < 16 && s.escaped.contains(a)) else { return v };
+        let Some(HeapObj::Closure { fid, captured, once, ident: None, .. }) = s.heap.get(&a).cloned() else { return v };
+        let captured = captured.into_iter().map(|c| self.escaped_known_fn(s, c, depth + 1)).collect();
+        Abs::Ref(s.alloc(HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: false, once, ident: Some(x) }))
+    }
+
+    /// The function `React.forwardRef` was given, when `t` is what it made
+    /// (`FORWARD_REF`) and that function's code is known and React's
+    /// contract lets rendering an element of it be its call
+    /// (`render(props, ref)`, no `this`): a plain function or arrow of two
+    /// parameters at most, not async, not reading `arguments`. Its fid and
+    /// value.
+    fn forward_ref(&self, s: &State, t: &Abs) -> Option<(usize, Abs)> {
+        let Abs::Ref(h) = t else { return None };
+        let Some(HeapObj::Builtin { kind, data }) = s.heap.get(h) else { return None };
+        if kind != FORWARD_REF {
+            return None;
+        }
+        let render = data[0].clone();
+        let fid = match &render {
+            Abs::Ref(c) => match s.heap.get(c)? {
+                HeapObj::Closure { fid, .. } => *fid,
+                _ => return None,
+            },
+            Abs::Dyn(RExpr::Var(v)) if !self.facts_off => s.facts.get(v)?.callee.as_ref()?.fid,
+            _ => return None,
+        };
+        (matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Arrow) && !self.is_async[fid] && self.arguments_slot[fid].is_none() && self.nparams[fid] <= 2)
+            .then_some((fid, render))
     }
 
     /// The static methods a shape of function `fid` carries (`Shape::Fn`):
@@ -1469,6 +1585,19 @@ impl Js {
         // (A class a first render mounts: `__pe_react_mount(type, props,
         // context, getDerivedStateFromProps)`, React's legacy context an
         // empty object.)
+        // (A forwardRef's: `render(props, ref)`, React's own call.)
+        if let Some((_, render)) = self.forward_ref(s, &ty) {
+            let callee = match render {
+                Abs::Dyn(_) => self.known_callee(s, render),
+                r => r,
+            };
+            s.top_mut().ostack.push(callee);
+            s.top_mut().ostack.extend([props, data[E_REF].clone()]);
+            let saved = self.probing_known_call.replace(true);
+            let step = self.do_call(s, 2, pc, out, Abs::Undef, ret, Abs::Undef);
+            self.probing_known_call.set(saved);
+            return step;
+        }
         let mount = if self.simple_class(s, &ty).is_none() && self.first_render_root() { self.mount_of(s, &ty) } else { None };
         if let Some(m) = mount {
             let react = self.react.as_ref().expect("--react");
@@ -1537,7 +1666,10 @@ impl Js {
         let plain = self
             .plain_function(s, &ty)
             .or_else(|| self.simple_class(s, &ty).map(|c| (c.fid, c.defaults)))
-            .or_else(|| if self.first_render_root() { self.mountable_class(s, &ty) } else { None });
+            .or_else(|| if self.first_render_root() { self.mountable_class(s, &ty) } else { None })
+            // (What `React.forwardRef` made holds no `defaultProps`: a
+            // write to it makes it escape, see `forward_ref`.)
+            .or_else(|| self.forward_ref(s, &ty).map(|(f, _)| (f, Vec::new())));
         let defaults = plain.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
         // (A context's Provider and Consumer have no `defaultProps`.)
         let context_type = matches!(&ty, Abs::Ref(t) if matches!(s.heap.get(t), Some(HeapObj::Builtin { kind, .. }) if kind == PROVIDER || kind == CONSUMER));

@@ -6808,7 +6808,7 @@ fn object_key(heap: &Heap, base: &Abs, key: Abs) -> Abs {
 
 /// A module handle or a value a host model made (see `react`).
 fn is_model_value(kind: &str) -> bool {
-    react::is_handle(kind) || matches!(kind, react::ELEMENT | react::CREATE_ELEMENT | react::CREATE_CONTEXT)
+    react::is_handle(kind) || kind == react::ELEMENT || react::is_callable_model(kind)
 }
 
 /// Is `v` `%ThrowTypeError%`?
@@ -8258,7 +8258,7 @@ impl Js {
                         }
                         // (Any other member of a model's value: read at
                         // runtime from it.)
-                        HeapObj::Builtin { kind, .. } if kind == react::ELEMENT || kind == react::CREATE_ELEMENT => true,
+                        HeapObj::Builtin { kind, .. } if kind == react::ELEMENT || react::is_handle(kind) || react::is_callable_model(kind) => true,
                         HeapObj::Builtin { kind, data } => {
                             let bound = HeapObj::Builtin {
                                 kind: format!("{kind}.{k}"),
@@ -9366,7 +9366,7 @@ impl Js {
                     if let Abs::Ref(a) = &operands[0] {
                         let t = match &s.heap[a] {
                             HeapObj::Closure { .. } => "function",
-                            HeapObj::Builtin { kind, .. } if kind.contains(".prototype.") || kind.starts_with("Array.") || kind == react::CREATE_ELEMENT => "function",
+                            HeapObj::Builtin { kind, .. } if kind.contains(".prototype.") || kind.starts_with("Array.") || react::is_callable_model(kind) => "function",
                             HeapObj::Builtin { .. } => "object",
                             _ => "object",
                         };
@@ -17239,8 +17239,10 @@ impl Js {
     /// `react::is_handle`): its data but its runtime value, the last.
     fn handle_parts(heap: &Heap, addr: usize) -> Option<(String, Vec<RExpr>)> {
         match heap.get(&addr)? {
+            // (A value part stands for what is given: see `Shape::Handle`.)
             HeapObj::Builtin { kind, data } if react::is_handle(kind) => {
-                Some((kind.clone(), (0..data.len() - 1).map(|i| data[i].to_rexpr()).collect()))
+                let parts = react::handle_value_parts(kind);
+                Some((kind.clone(), (0..data.len() - 1).map(|i| if parts.contains(&i) { RExpr::Undef } else { data[i].to_rexpr() }).collect()))
             }
             _ => None,
         }
