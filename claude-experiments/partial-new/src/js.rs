@@ -2738,6 +2738,9 @@ pub struct Js {
     /// Memo: source fid -> residual fid (captures are passed as runtime args, so
     /// one residual function per source function).
     fn_memo: std::cell::RefCell<HashMap<usize, usize>>,
+    /// The residual functions specialized for a closure's static captures
+    /// (see `residual_fn_for_closure`), by function and those values.
+    fn_variant_memo: std::cell::RefCell<HashMap<(usize, Vec<Option<Abs>>), usize>>,
     /// Residual generator functions resuming a suspended generator activation,
     /// by (function, resume pc, operand stack depth); see `resume_fn_for`.
     resume_memo: std::cell::RefCell<HashMap<(usize, usize, usize), usize>>,
@@ -3368,6 +3371,7 @@ impl Js {
             main,
             residual_fns: std::cell::RefCell::new(Vec::new()),
             fn_memo: std::cell::RefCell::new(HashMap::new()),
+            fn_variant_memo: std::cell::RefCell::new(HashMap::new()),
             resume_memo: std::cell::RefCell::new(HashMap::new()),
             halt_at: std::cell::RefCell::new(Vec::new()),
             residual_try_stack: std::cell::RefCell::new(Vec::new()),
@@ -3530,6 +3534,39 @@ impl Js {
         }
         let rfid = self.residual_fns.borrow().len();
         self.fn_memo.borrow_mut().insert(fid, rfid);
+        self.make_residual_fn(fid, rfid, &[])
+    }
+
+    /// The residual function of a closure value: for one made once whose
+    /// captured values include static primitives (a captured binding never
+    /// reassigned: its copy is the value for good), one specialized with
+    /// them (its branches on them fold); otherwise `residual_fn_for`.
+    fn residual_fn_for_closure(&self, fid: usize, captured: &[Abs], once: bool) -> usize {
+        let statics: Vec<Option<Abs>> = captured
+            .iter()
+            .map(|c| matches!(c, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null).then(|| c.clone()))
+            .collect();
+        if !once || statics.iter().all(|s| s.is_none()) || std::env::var_os("PE_NO_CAPTURE_VARIANTS").is_some() {
+            return self.residual_fn_for(fid);
+        }
+        let key = (fid, statics.clone());
+        if let Some(&r) = self.fn_variant_memo.borrow().get(&key) {
+            return r;
+        }
+        // (One copy of a function's code: a variant only when no other form
+        // of it exists, so that instances with other values share one.)
+        if self.fn_memo.borrow().contains_key(&fid) || self.fn_variant_memo.borrow().keys().any(|(f, _)| *f == fid) {
+            return self.residual_fn_for(fid);
+        }
+        let rfid = self.residual_fns.borrow().len();
+        self.fn_variant_memo.borrow_mut().insert(key, rfid);
+        self.make_residual_fn(fid, rfid, &statics)
+    }
+
+    /// Make residual function `rfid` for source `fid`, the captures with a
+    /// value in `statics` bound to it (the rest, and the parameters, to the
+    /// function's parameter variables).
+    fn make_residual_fn(&self, fid: usize, rfid: usize, statics: &[Option<Abs>]) -> usize {
         // Reserve the slot so a (mutually) recursive closure can reference itself.
         let mut param_vars: Vec<usize> = (0..self.ncaptured[fid]).map(|i| residual_cap_var_id(rfid, i)).collect();
         param_vars.extend((0..self.nparams[fid]).map(|j| residual_param_var_id(rfid, j)));
@@ -3556,7 +3593,10 @@ impl Js {
         let nparams = self.nparams[fid];
         let mut locals = vec![Abs::Undef; self.nslots[fid]];
         for i in 0..ncap {
-            locals[i] = Abs::Dyn(RExpr::Var(Js::residual_cap_var(rfid, i)));
+            locals[i] = match statics.get(i) {
+                Some(Some(v)) => v.clone(),
+                _ => Abs::Dyn(RExpr::Var(Js::residual_cap_var(rfid, i))),
+            };
         }
         for j in 0..nparams {
             locals[ncap + j] = Abs::Dyn(RExpr::Var(Js::residual_param_var(rfid, j)));
@@ -4072,6 +4112,7 @@ impl Js {
     fn reset_for_respecialization(&self) {
         self.residual_fns.borrow_mut().clear();
         self.fn_memo.borrow_mut().clear();
+        self.fn_variant_memo.borrow_mut().clear();
         self.resume_memo.borrow_mut().clear();
         self.assumed_pristine.borrow_mut().clear();
         self.fresh_freezes.set(0);
@@ -12541,11 +12582,11 @@ impl Js {
                     self.emit_props(dst, addr, &o, &kids, heap, out);
                 }
             }
-            o @ HeapObj::Closure { fid, captured, .. } => {
-                let (o, fid, captured) = (o.clone(), *fid, captured.clone());
+            o @ HeapObj::Closure { fid, captured, once, .. } => {
+                let (o, fid, captured, once) = (o.clone(), *fid, captured.clone(), *once);
                 let caps: Vec<RExpr> =
                     captured.iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
-                let rfid = self.residual_fn_for(fid);
+                let rfid = self.residual_fn_for_closure(fid, &captured, once);
                 self.residual_fns.borrow_mut()[rfid].used_as_value = true;
                 self.materialized_fids.borrow_mut().insert(fid);
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
@@ -12959,8 +13000,8 @@ impl Js {
             // A closure that escapes becomes a generated residual function,
             // referenced with its captured values bound. Emitted in the fill
             // phase so the cells it captures already exist as shells.
-            o @ HeapObj::Closure { fid, captured, .. } => {
-                let (o, fid, captured) = (o.clone(), *fid, captured.clone());
+            o @ HeapObj::Closure { fid, captured, once, .. } => {
+                let (o, fid, captured, once) = (o.clone(), *fid, captured.clone(), *once);
                 // A class as its definition left it: made from its source.
                 if self.fn_class_source[fid] && self.class_from_source(dst, addr, &o, fid, heap, shells, seen) {
                     return;
@@ -12991,7 +13032,7 @@ impl Js {
                     .iter()
                     .map(|c| self.mat_value(c, heap, shells, fills, seen))
                     .collect();
-                let rfid = self.residual_fn_for(fid);
+                let rfid = self.residual_fn_for_closure(fid, &captured, once);
                 self.residual_fns.borrow_mut()[rfid].used_as_value = true;
                 self.materialized_fids.borrow_mut().insert(fid);
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
