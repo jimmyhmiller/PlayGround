@@ -218,6 +218,50 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
         FnNode::Method(m) => m.function.visit_mut_with(&mut rw),
         FnNode::Class { .. } => return None,
     }
+    // A capture is a parameter of the factory: one no binding inside
+    // shadows takes a short name no identifier inside uses.
+    {
+        let mut idents = Idents::default();
+        match &node {
+            FnNode::Function { func, own_name } => {
+                func.visit_with(&mut idents);
+                if let Some(n) = own_name {
+                    idents.all.insert(n.sym.to_string());
+                }
+            }
+            FnNode::Arrow(a) => a.visit_with(&mut idents),
+            FnNode::Method(m) => m.function.visit_with(&mut idents),
+            FnNode::Class { .. } => return None,
+        }
+        let mut renames: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut taken: BTreeSet<String> = idents.all.clone();
+        taken.extend(params.iter().cloned());
+        let mut next = 0usize;
+        for p in params.iter_mut() {
+            if p == "__this" || idents.bound.contains(p) || p.len() <= 2 {
+                continue;
+            }
+            let short = loop {
+                let n = short_name(next);
+                next += 1;
+                if !taken.contains(&n) && !RESERVED.contains(&n.as_str()) {
+                    break n;
+                }
+            };
+            taken.insert(short.clone());
+            renames.insert(p.clone(), short.clone());
+            *p = short;
+        }
+        if !renames.is_empty() {
+            let mut rn = Rename { map: &renames };
+            match &mut node {
+                FnNode::Function { func, .. } => func.visit_mut_with(&mut rn),
+                FnNode::Arrow(a) => a.visit_mut_with(&mut rn),
+                FnNode::Method(m) => m.function.visit_mut_with(&mut rn),
+                FnNode::Class { .. } => return None,
+            }
+        }
+    }
     let named = |text: String| -> String {
         if js_name.is_empty() {
             text
@@ -262,6 +306,88 @@ fn closure_expr_with(js_name: &str, src: &FnSource, allow_eval: bool) -> Option<
     }
     Some((params, expr))
 }
+
+/// Every identifier a function's source names, and the ones it binds.
+#[derive(Default)]
+struct Idents {
+    all: BTreeSet<String>,
+    bound: BTreeSet<String>,
+}
+
+impl Visit for Idents {
+    fn visit_ident(&mut self, i: &ast::Ident) {
+        self.all.insert(i.sym.to_string());
+    }
+    fn visit_binding_ident(&mut self, b: &ast::BindingIdent) {
+        self.bound.insert(b.id.sym.to_string());
+        self.all.insert(b.id.sym.to_string());
+    }
+    fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+        self.bound.insert(f.ident.sym.to_string());
+        f.visit_children_with(self);
+    }
+    fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+        if let Some(i) = &f.ident {
+            self.bound.insert(i.sym.to_string());
+        }
+        f.visit_children_with(self);
+    }
+    fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+        self.bound.insert(c.ident.sym.to_string());
+        c.visit_children_with(self);
+    }
+    fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
+        if let Some(i) = &c.ident {
+            self.bound.insert(i.sym.to_string());
+        }
+        c.visit_children_with(self);
+    }
+    fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
+        c.visit_children_with(self);
+    }
+}
+
+/// Renames references to captured names (`map`), leaving labels alone and
+/// keeping a shorthand property's key.
+struct Rename<'a> {
+    map: &'a std::collections::HashMap<String, String>,
+}
+
+impl VisitMut for Rename<'_> {
+    fn visit_mut_ident(&mut self, i: &mut ast::Ident) {
+        if let Some(n) = self.map.get(&*i.sym) {
+            i.sym = n.as_str().into();
+        }
+    }
+    fn visit_mut_prop(&mut self, p: &mut ast::Prop) {
+        if let ast::Prop::Shorthand(i) = p {
+            if let Some(n) = self.map.get(&*i.sym) {
+                let key = ast::PropName::Ident(ast::IdentName::new(i.sym.clone(), i.span));
+                let value = Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), i.span)));
+                *p = ast::Prop::KeyValue(ast::KeyValueProp { key, value });
+                return;
+            }
+        }
+        p.visit_mut_children_with(self);
+    }
+    fn visit_mut_labeled_stmt(&mut self, l: &mut ast::LabeledStmt) {
+        l.body.visit_mut_with(self);
+    }
+    fn visit_mut_break_stmt(&mut self, _: &mut ast::BreakStmt) {}
+    fn visit_mut_continue_stmt(&mut self, _: &mut ast::ContinueStmt) {}
+}
+
+/// The `n`th short name: `a`..`z`, then `a0`.. (as the residual's own).
+fn short_name(n: usize) -> String {
+    let letter = (b'a' + (n % 26) as u8) as char;
+    if n < 26 {
+        letter.to_string()
+    } else {
+        format!("{letter}{}", n / 26 - 1)
+    }
+}
+
+const RESERVED: &[&str] = &["do", "if", "in", "for", "let", "new", "try", "var", "case", "else", "enum", "eval", "null", "this", "true", "void", "with", "await", "break", "catch", "class", "const", "false", "super", "throw", "while", "yield", "arguments"];
 
 /// Finds what the source form cannot express.
 struct Check<'a> {

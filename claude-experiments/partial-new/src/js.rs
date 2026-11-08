@@ -3487,6 +3487,7 @@ impl Js {
             crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
             crate::inline::inline_temps(main, &keep);
         }
+        crate::inline::trim_holes_before_length(main);
         crate::coalesce::coalesce_vars(main, &keep);
         for (rfid, rf) in self.residual_fns.borrow_mut().iter_mut().enumerate() {
             let _ = rfid;
@@ -3503,6 +3504,7 @@ impl Js {
                 crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
                 crate::inline::inline_temps(&mut rf.body, &keep);
             }
+            crate::inline::trim_holes_before_length(&mut rf.body);
             crate::coalesce::coalesce_vars(&mut rf.body, &keep);
         }
     }
@@ -6315,6 +6317,41 @@ impl Js {
                         }
                     }
                 }
+                // `o.__proto__ = p` on an ordinary object whose chain ends in
+                // the unmodified `Object.prototype` (whose accessor it is):
+                // `p` an object or null is the new prototype (unless that
+                // makes a cycle, a TypeError); anything else is ignored.
+                if k == "__proto__" && self.pristine("Object") {
+                    if let Abs::Ref(addr) = &o {
+                        let addr = *addr;
+                        if let Some(true) = self.proto_accessor_reaches(s, addr) {
+                            match &v {
+                                Abs::Ref(_) | Abs::Null => {
+                                    let mut cur = v.clone();
+                                    let mut cycle = false;
+                                    while let Abs::Ref(c) = cur {
+                                        if c == addr {
+                                            cycle = true;
+                                            break;
+                                        }
+                                        cur = match &s.heap[&c] {
+                                            HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto.clone(),
+                                            _ => Abs::Null,
+                                        };
+                                    }
+                                    if !cycle {
+                                        if let HeapObj::Object { proto, .. } = s.heap.get_mut(&addr).unwrap() {
+                                            *proto = v;
+                                        }
+                                        return self.advance(s);
+                                    }
+                                }
+                                Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef => return self.advance(s),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 // An accessor on the chain: the setter runs with the receiver
                 // as `this` (its result is dropped). Without a setter the write
                 // is ignored in sloppy code and throws in strict code.
@@ -7272,6 +7309,14 @@ impl Js {
                             s.top_mut().ostack.pop().unwrap()
                         };
                         let r = c.to_rexpr();
+                        // (Evaluating the condition may throw inside a try: a
+                        // read of a property of a value that may be nullish, a
+                        // call. A comparison's conversion is not counted here,
+                        // as before: a Symbol compared inside a try is a known
+                        // gap.)
+                        if self.throws(&r) {
+                            self.forbid_residual_in_try(s, "a may-throw branch condition");
+                        }
                         if std::env::var_os("DYNBR_DEBUG").is_some() {
                             eprintln!("[DYNBR] {} pc={} cond={:?}", self.names[s.top().func], pc, r);
                         }
@@ -7900,6 +7945,11 @@ impl Js {
             choices.push((slot, ea, eb, oa || ob));
         }
         if choices.is_empty() {
+            // (The condition still runs for what it does: it may throw.)
+            if self.throws(cond) || self.converts_unknown_in(&m, cond) {
+                self.forbid_residual_in_try(&mut m, "a discarded may-throw expression");
+                out.push(Op::Eval { dst: Js::discard_var(pc), expr: cond.clone() });
+            }
             m.prune_facts();
             return Ok(m);
         }
@@ -7930,6 +7980,9 @@ impl Js {
             // branches learn of its parts applies.)
             e if !self.throws(e) && !self.converts_unknown_in(&m, e) => cond.clone(),
             e => {
+                if self.throws(e) {
+                    self.forbid_residual_in_try(&mut m, "a may-throw branch condition");
+                }
                 let t = fresh(49, 0, &mut busy);
                 self.emit_temp(&mut m, t, e.clone(), pc, out);
                 RExpr::Var(t)
@@ -8111,6 +8164,37 @@ impl Js {
                 }
             }
         }
+    }
+
+    /// For an ordinary object: whether its `__proto__` is the accessor of
+    /// `Object.prototype` (no object on its chain has its own `__proto__`,
+    /// and the chain ends in `Object.prototype`). `None` when the chain is
+    /// not all modeled.
+    fn proto_accessor_reaches(&self, s: &State, addr: usize) -> Option<bool> {
+        let mut cur = addr;
+        for _ in 0..64 {
+            let HeapObj::Object { props, proto, class } = s.heap.get(&cur)? else { return None };
+            if *class != ObjClass::Ordinary || props.iter().any(|p| p.key == "__proto__") {
+                return Some(false);
+            }
+            match proto {
+                p if *p == INTRINSIC_PROTO => return Some(true),
+                Abs::Ref(next) => cur = *next,
+                Abs::Null => return Some(false),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether a value of the state (a frame's, a global's, a heap
+    /// object's) refers to the object at `addr`.
+    fn referenced_elsewhere(&self, s: &State, addr: usize) -> bool {
+        let hit = |v: &Abs| matches!(v, Abs::Ref(a) if *a == addr);
+        s.frames.iter().any(|f| f.values().any(hit))
+            || s.globals.values().any(|(v, _)| hit(v))
+            || s.fns.values().any(hit)
+            || s.heap.iter().any(|(_, o)| o.children().into_iter().any(hit))
     }
 
     /// The Prepack intrinsic `v` names, when the environment defines them
@@ -10779,6 +10863,21 @@ impl Js {
                 Some(Abs::Ref(t))
             }
             ("Object", "defineProperty") if args.len() == 3 => {
+                // (Onto a runtime object: a descriptor nothing else can see
+                // needs no `false` attribute, the default.)
+                if let (false, Abs::Ref(d)) = (matches!(arg(0), Abs::Ref(_)), arg(2)) {
+                    if !self.referenced_elsewhere(s, d) {
+                        if let Some(HeapObj::Object { props, proto, .. }) = s.heap.get_mut(&d) {
+                            if *proto == INTRINSIC_PROTO {
+                                props.retain(|p| {
+                                    !(matches!(p.key.as_str(), "enumerable" | "configurable" | "writable")
+                                        && p.attrs == DEFAULT_ATTRS
+                                        && matches!(p.val, PVal::Data(Abs::Bool(false))))
+                                });
+                            }
+                        }
+                    }
+                }
                 let Abs::Ref(o) = arg(0) else { return None };
                 if !matches!(&s.heap[&o], HeapObj::Object { .. }) {
                     return None;
@@ -15222,11 +15321,20 @@ pub fn member_suffix(key: &str) -> String {
         && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
     if ident {
         format!(".{key}")
+    } else if canonical_index(key) {
+        // (An array index reads the same as its number.)
+        format!("[{key}]")
     } else {
         let mut q = String::new();
         json_quote(key, &mut q);
         format!("[{q}]")
     }
+}
+
+/// A canonical array index string (`"0"`, `"991"`, not `"01"`): the same
+/// property as the number it spells.
+pub fn canonical_index(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 9 && key.bytes().all(|b| b.is_ascii_digit()) && (key == "0" || !key.starts_with('0'))
 }
 
 /// Render `callee(args)`, parenthesizing the callee only when needed.

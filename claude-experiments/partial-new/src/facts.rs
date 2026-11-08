@@ -440,6 +440,10 @@ fn bounded(i: &Info) -> bool {
 }
 
 fn bin_info(op: Bop, a: &Info, b: &Info) -> Info {
+    // (A BigInt result needs both operands BigInts: one mixed with a Number
+    // throws. An object may convert to either.)
+    let maybe_big = |i: &Info| i.types & (T_BIGINT | T_OBJ | T_FUNC) != 0;
+    let numeric = if maybe_big(a) && maybe_big(b) { T_NUM | T_BIGINT } else { T_NUM };
     match op {
         Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne => Info::of_types(T_BOOL),
         Bop::Add => {
@@ -463,7 +467,7 @@ fn bin_info(op: Bop, a: &Info, b: &Info) -> Info {
                 i.nan = a.nan || b.nan || !(bounded(a) && bounded(b));
                 return i;
             }
-            Info::of_types(T_NUM | T_BIGINT)
+            Info::of_types(numeric)
         }
         Bop::Mul => {
             if a.types & !T_PLAIN_NUMERIC == 0 && b.types & !T_PLAIN_NUMERIC == 0 {
@@ -478,10 +482,10 @@ fn bin_info(op: Bop, a: &Info, b: &Info) -> Info {
                 }
                 return i;
             }
-            Info::of_types(T_NUM | T_BIGINT)
+            Info::of_types(numeric)
         }
         Bop::BitAnd | Bop::BitOr | Bop::BitXor | Bop::Shl | Bop::Shr => {
-            if (a.types | b.types) & (T_BIGINT | T_OBJ | T_FUNC) == 0 {
+            if numeric == T_NUM {
                 Info { lo: Bound::incl(-2147483648.0), hi: Bound::incl(2147483647.0), nan: false, ..Info::of_types(T_NUM) }
             } else {
                 Info::of_types(T_NUM | T_BIGINT)

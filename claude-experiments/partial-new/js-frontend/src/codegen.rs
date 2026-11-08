@@ -89,10 +89,15 @@ pub fn program_to_js(
     }
     // (Inline functions rendered from their source.)
     let mut inline_from_source: HashSet<usize> = HashSet::new();
+    // (A function made more than once is written once, in its factory.)
+    let mut made: HashMap<usize, usize> = HashMap::new();
+    for body in std::iter::once(main_prog).chain(fns.iter().map(|rf| &rf.body)) {
+        for_each_program_expr(body, &mut |e| count_new_fns(e, &mut made));
+    }
     let candidates: HashSet<usize> = fns
         .iter()
         .enumerate()
-        .filter(|(i, rf)| rf.fresh_values && rf.ncaptured == 0 && (rf.strict || !made_in_strict.contains(i)))
+        .filter(|(i, rf)| rf.fresh_values && rf.ncaptured == 0 && (rf.strict || !made_in_strict.contains(i)) && made.get(i).copied().unwrap_or(0) <= 1)
         .map(|(i, _)| i)
         .collect();
     loop {
@@ -180,6 +185,8 @@ pub fn program_to_js(
         progs.extend(reachable.iter().map(|&r| &fns[r].body));
         let pool = string_pool(&progs);
         STRING_POOL.with(|p| *p.borrow_mut() = pool);
+        let factories = object_factories(&progs);
+        OBJ_FACTORY.with(|m| *m.borrow_mut() = factories);
         let writes = partial::pristine::scan_all(&progs);
         STRING_REPEAT.with(|c| c.set(!writes.wild && !writes.names.contains("String")));
     }
@@ -219,6 +226,10 @@ pub fn program_to_js(
                 if !flat_refs.contains(&rfid) {
                     continue;
                 }
+                // (The shared value too is one the factory makes: the same
+                // code, written once.)
+                let _ = writeln!(s, "var __rf{rfid} = __mk{rfid}();\n");
+                continue;
             } else {
                 let _ = writeln!(s, "{}", closure_factory(rfid, rf));
             }
@@ -288,7 +299,7 @@ pub fn program_to_js(
             _ => String::new(),
         };
         let render_function = |head: &str, params: &[usize], len: usize, body: &Program<Op, Cond>, short_names: bool, strict: bool| {
-            render_function_with(head, params, len, body, short_names, strict, &guard, false)
+            render_function_with(head, params, len, body, short_names, strict, &guard, false, false)
         };
         // A base class whose prototype the residual takes from it: a
         // `class` (materialized both ways, a plain function whose prototype
@@ -296,7 +307,7 @@ pub fn program_to_js(
         let class_value = matches!(rf.kind, FnKind::ClassCtor { derived: false }) && rf.as_class && !rf.as_function;
         let value = match rf.kind {
             _ if class_value => {
-                let ctor = render_function_with("constructor", &params, len, &rf.body, short_names, rf.strict, "", true);
+                let ctor = render_function_with("constructor", &params, len, &rf.body, short_names, rf.strict, "", true, false);
                 let body = ctor.trim_end().lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
                 if name.is_empty() {
                     format!("var __rf{rfid} = (0, class {{\n{body}\n}});")
@@ -310,6 +321,17 @@ pub fn program_to_js(
             // Arrows and methods are not constructors and have no
             // `prototype`: a method of a literal is the same kind of function,
             // and its key gives it any name.
+            // (An arrow stays one, named by its property definition: its
+            // body has no `this` or `arguments` of its own.)
+            FnKind::Arrow if !rf.generator => {
+                let (key, access) = method_key(name);
+                let f = render_arrow(asy, &params, len, &rf.body, short_names, rf.strict);
+                if name.is_empty() {
+                    strict_value(rfid, &format!("({})", f.trim_end()), wrap_strict)
+                } else {
+                    strict_value(rfid, &format!("{{{key}: {}}}{access}", f.trim_end()), wrap_strict)
+                }
+            }
             FnKind::Arrow | FnKind::Method => {
                 let (key, access) = method_key(name);
                 let f = render_function(&format!("{asy}{star}{key}"), &params, len, &rf.body, short_names, rf.strict);
@@ -392,6 +414,13 @@ pub fn program_to_js(
     }
     if !decl.is_empty() {
         s = format!("{decl}\n{s}");
+    }
+    // The shared object-literal factories.
+    let mut facs: Vec<(String, usize)> = OBJ_FACTORY.with(|m| m.borrow().iter().map(|(t, k)| (t.clone(), *k)).collect());
+    facs.sort_by_key(|(_, k)| *k);
+    if !facs.is_empty() {
+        let defs: Vec<String> = facs.iter().map(|(t, k)| format!("function __o{k}() {{\n  return {t};\n}}\n")).collect();
+        s = format!("{}\n{s}", defs.concat());
     }
     // The pooled strings, defined first.
     let pool = STRING_POOL.with(|p| p.borrow().clone());
@@ -652,6 +681,14 @@ fn pooled_string(s: &str) -> Option<String> {
 }
 
 /// Count every reference (`FnRef`, `NewFn`) to a residual function in `prog`.
+/// Count the `NewFn`s (fresh function objects) in `e`, by function.
+fn count_new_fns(e: &RExpr, out: &mut HashMap<usize, usize>) {
+    if let RExpr::NewFn { rfid } = e {
+        *out.entry(*rfid).or_insert(0) += 1;
+    }
+    for_each_child(e, &mut |c| count_new_fns(c, out));
+}
+
 fn count_fn_refs(prog: &Program<Op, Cond>, out: &mut HashMap<usize, usize>) {
     for_each_program_expr(prog, &mut |e| count_expr_fn_refs(e, out));
 }
@@ -1031,7 +1068,12 @@ fn render_blocks(prog: &Program<Op, Cond>, ind: &str, in_try: bool) -> String {
 /// unless parameters are defaulted (such a function may not carry its own:
 /// the caller then creates it inside a strict function).
 fn render_function(head: &str, params: &[usize], defaults_from: usize, prog: &Program<Op, Cond>, short_names: bool, strict: bool) -> String {
-    render_function_with(head, params, defaults_from, prog, short_names, strict, "", false)
+    render_function_with(head, params, defaults_from, prog, short_names, strict, "", false, false)
+}
+
+/// `render_function` as an arrow function: `(params) => { body }`.
+fn render_arrow(head: &str, params: &[usize], defaults_from: usize, prog: &Program<Op, Cond>, short_names: bool, strict: bool) -> String {
+    render_function_with(head, params, defaults_from, prog, short_names, strict, "", false, true)
 }
 
 /// `render_function`, with `prologue` (a statement) first in the body;
@@ -1046,6 +1088,7 @@ fn render_function_with(
     strict: bool,
     prologue: &str,
     implied_strict: bool,
+    arrow: bool,
 ) -> String {
     let mut decls: BTreeSet<usize> = BTreeSet::new();
     collect_decls(prog, &mut decls);
@@ -1062,7 +1105,7 @@ fn render_function_with(
         .enumerate()
         .map(|(i, v)| if i >= defaults_from { format!("{} = void 0", var_js(*v)) } else { var_js(*v) })
         .collect();
-    let _ = writeln!(s, "{head}({}) {{", param_list.join(", "));
+    let _ = writeln!(s, "{head}({}){} {{", param_list.join(", "), if arrow { " =>" } else { "" });
     if strict && defaults_from >= params.len() && !implied_strict {
         let _ = writeln!(s, "  \"use strict\";");
     }
@@ -1102,6 +1145,10 @@ thread_local! {
     /// (`var __s<i> = "..."`): a literal holding one prints as a
     /// concatenation naming it (see `string_pool`).
     static STRING_POOL: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Object literals of constants the residual makes several times, each
+    /// made by one function (`function __o<k>() { return {...}; }`): the
+    /// literal's text, and `k` (see `object_factories`).
+    static OBJ_FACTORY: RefCell<HashMap<String, usize>> = RefCell::new(HashMap::new());
     /// The residual writes nothing of `String` (so `"x".repeat(n)` is the
     /// standard one: see `string_literal`).
     static STRING_REPEAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1379,13 +1426,7 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
         Op::Assign { var, expr } => format!("{} = {};", var_js(*var), js_assign(expr)),
         Op::Return(RExpr::Undef) => "return;".to_string(),
         Op::Return(e) => format!("return {};", rexpr_to_js(e)),
-        Op::NewObject { dst, fields } => {
-            let fs: Vec<String> = fields
-                .iter()
-                .map(|(k, e)| format!("{}: {}", literal_key(k), js_assign(e)))
-                .collect();
-            format!("{} = {{{}}};", var_js(*dst), fs.join(", "))
-        }
+        Op::NewObject { dst, fields } => format!("{} = {};", var_js(*dst), object_literal(fields)),
         Op::NewArray { dst, elems } => format!("{} = {};", var_js(*dst), array_literal(elems)),
         Op::PushOp { arr, val } => {
             format!("{}.push({});", base_js(arr), js_assign(val))
@@ -1620,11 +1661,78 @@ fn js(e: &RExpr, min: u8) -> String {
                 format!("Object.getOwnPropertyDescriptor({}, {}).{}", js(obj, P_ASSIGN), js_string(key), if *k == 1 { "get" } else { "set" }),
             ),
         },
-        RExpr::ObjectLit(fs) => {
-            let parts: Vec<String> = fs.iter().map(|(k, x)| format!("{}: {}", literal_key(k), js_assign(x))).collect();
-            format!("{{{}}}", parts.join(", "))
+        RExpr::ObjectLit(fs) => object_literal(fs),
+    }
+}
+
+/// An object literal `{k: e, ...}`, or the call of the factory that makes
+/// it (see `OBJ_FACTORY`).
+fn object_literal(fields: &[(String, RExpr)]) -> String {
+    let parts: Vec<String> = fields.iter().map(|(k, x)| format!("{}: {}", literal_key(k), js_assign(x))).collect();
+    let text = format!("{{{}}}", parts.join(", "));
+    match OBJ_FACTORY.with(|m| m.borrow().get(&text).copied()) {
+        Some(k) => format!("__o{k}()"),
+        None => text,
+    }
+}
+
+/// The object literals of constants `progs` make often enough that one
+/// function making each is shorter than writing it at every place: their
+/// text, numbered.
+fn object_factories(progs: &[&Program<Op, Cond>]) -> HashMap<String, usize> {
+    fn constant(e: &RExpr) -> bool {
+        matches!(e, RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::BigInt(_))
+    }
+    fn text(fields: &[(String, RExpr)]) -> Option<String> {
+        if fields.is_empty() || !fields.iter().all(|(_, e)| constant(e)) {
+            return None;
+        }
+        let parts: Vec<String> = fields.iter().map(|(k, x)| format!("{}: {}", literal_key(k), js_assign(x))).collect();
+        Some(format!("{{{}}}", parts.join(", ")))
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut note = |t: String, counts: &mut HashMap<String, usize>| {
+        if !counts.contains_key(&t) {
+            order.push(t.clone());
+        }
+        *counts.entry(t).or_insert(0) += 1;
+    };
+    fn walk(e: &RExpr, f: &mut dyn FnMut(String)) {
+        if let RExpr::ObjectLit(fs) = e {
+            if let Some(t) = text(fs) {
+                f(t);
+            }
+        }
+        for_each_child(e, &mut |c| walk(c, f));
+    }
+    for prog in progs {
+        for b in &prog.blocks {
+            for op in &b.ops {
+                if let Op::NewObject { fields, .. } = op {
+                    if let Some(t) = text(fields) {
+                        note(t, &mut counts);
+                    }
+                }
+                for e in partial::inline::op_exprs(op) {
+                    walk(e, &mut |t| note(t, &mut counts));
+                }
+            }
         }
     }
+    let mut out = HashMap::new();
+    for t in order {
+        let n = counts[&t];
+        let k = out.len();
+        // (Written `n` times, or once in `function __oK(){return T}` and
+        // `n` calls.)
+        let call = format!("__o{k}()").len();
+        let def = format!("function __o{k}(){{return {t}}}").len();
+        if n >= 2 && n * t.len() > def + n * call {
+            out.insert(t, k);
+        }
+    }
+    out
 }
 
 /// An object literal's key for the own property `k`: `__proto__` written
@@ -1632,8 +1740,9 @@ fn js(e: &RExpr, min: u8) -> String {
 fn literal_key(k: &str) -> String {
     if k == "__proto__" {
         format!("[{}]", js_string(k))
-    } else if is_identifier_name(k) {
-        // (An IdentifierName, reserved words too, is a property name as is.)
+    } else if is_identifier_name(k) || partial::js::canonical_index(k) {
+        // (An IdentifierName, reserved words too, is a property name as is;
+        // an array index as its number.)
         k.to_string()
     } else {
         js_string(k)

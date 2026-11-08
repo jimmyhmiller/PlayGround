@@ -965,3 +965,47 @@ fn fold_expr(e: &mut RExpr, objs: &HashSet<usize>) -> bool {
     }
     changed
 }
+
+/// Trailing holes of an array literal the next operation gives a length
+/// at least as long (`a = [1, , 3, , ,]; a.length = 100`) are not written:
+/// the length makes them.
+pub fn trim_holes_before_length(prog: &mut Program<Op, Cond>) {
+    let mut preds = vec![0usize; prog.blocks.len()];
+    for b in &prog.blocks {
+        for t in crate::coalesce::succs(&b.term) {
+            preds[t] += 1;
+        }
+    }
+    preds[prog.entry.0] += 1;
+    // The operation after op `i` of block `bi` (in the next block when `i`
+    // ends a block that jumps to one only it enters).
+    let next_len = |prog: &Program<Op, Cond>, bi: usize, i: usize| -> Option<(usize, usize)> {
+        let op = if i + 1 < prog.blocks[bi].ops.len() {
+            &prog.blocks[bi].ops[i + 1]
+        } else {
+            match &prog.blocks[bi].term {
+                Terminator::Br(t) if preds[t.0] == 1 => prog.blocks[t.0].ops.first()?,
+                _ => return None,
+            }
+        };
+        match op {
+            Op::SetProp { obj: RExpr::Var(v), key, val: RExpr::Num(n) } if key == "length" => n.as_index().map(|l| (*v, l)),
+            _ => None,
+        }
+    };
+    for bi in 0..prog.blocks.len() {
+        for i in 0..prog.blocks[bi].ops.len() {
+            let Some((v, l)) = next_len(prog, bi, i) else { continue };
+            let elems = match &mut prog.blocks[bi].ops[i] {
+                Op::NewArray { dst, elems } if *dst == v => elems,
+                Op::Eval { dst, expr: RExpr::ArrayLit(elems) } | Op::Assign { var: dst, expr: RExpr::ArrayLit(elems) } if *dst == v => elems,
+                _ => continue,
+            };
+            if l >= elems.len() {
+                while matches!(elems.last(), Some(RExpr::Hole)) {
+                    elems.pop();
+                }
+            }
+        }
+    }
+}
