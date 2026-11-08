@@ -36,6 +36,10 @@ use std::collections::HashMap;
 use crate::engine::{Client, Step};
 use crate::facts::Info;
 use crate::residual::{BlockId, Program, Terminator};
+use std::cell::RefCell;
+
+/// React as a model the specializer relies on (`Js::set_react`, `--react`).
+mod react;
 
 // ---------------------------------------------------------------------------
 // Operators
@@ -1623,6 +1627,10 @@ pub struct State {
     /// loop head (see `Js::counter_only_loop`). NOT part of the state's
     /// identity.
     branched_since_head: bool,
+    /// Whether this path has taken a dynamic branch at all, since its
+    /// specialization (the program's, a residual function body's) began: a
+    /// join of paths has. NOT part of the state's identity.
+    path_branched: bool,
     /// What this path knows about residual variables' values (see `facts`):
     /// learned from the branches it took and the expressions it assigned.
     facts: crate::facts::Facts,
@@ -3326,6 +3334,16 @@ pub struct Js {
     /// captures materialized now, and the objects (residual var, address)
     /// whose contents wait until none is. See `mat_obj`.
     mat_closure_depth: std::cell::Cell<usize>,
+    /// React's model (`react`), when asked for.
+    react: Option<react::React>,
+    /// A component tree root's model body being made (its residual
+    /// function): see `react::react_root_fn`.
+    react_building: std::cell::Cell<Option<usize>>,
+    /// The roots' model bodies, by function and capture forms.
+    react_root_memo: RefCell<HashMap<(usize, Vec<CapForm>), usize>>,
+    /// The strictness of the residual function being made (its residual
+    /// writes are its: see `do_call`'s known callees).
+    residual_strict: std::cell::Cell<bool>,
     /// A probe (`call_unfolds`) is making the call it probes: that call is
     /// made inline.
     probing_known_call: std::cell::Cell<bool>,
@@ -3515,6 +3533,12 @@ impl Js {
     pub fn set_prepack_intrinsics(&mut self) {
         self.intrinsics = PREPACK_INTRINSICS.to_vec();
     }
+
+    /// Rely on React's contract (see `react`); the program must hold the
+    /// model's functions (`react_model.js`).
+    pub fn set_react(&mut self) {
+        self.react = Some(react::React::new(&self.names));
+    }
 }
 
 /// Prepack's intrinsic functions (see `Js::intrinsics`). (Not `__isAbstract`
@@ -3560,14 +3584,24 @@ enum Shape {
     /// A static primitive (a binding never reassigned), not passed.
     Static(Abs),
     /// A function, passed in, whose code (`fid`) and captures are known:
-    /// calls of it run that code (`facts::KnownFn`). Its captures' runtime
-    /// values are passed in too (after the closure's own captures, in the
-    /// order `Js::import_paths` gives).
-    Fn { fid: usize, caps: Vec<CapForm> },
+    /// calls of it run that code (`facts::KnownFn`; `as_made` its). Its
+    /// captures' runtime values are passed in too (after the closure's own
+    /// captures, in the order `Js::import_paths` gives).
+    Fn { fid: usize, caps: Vec<CapForm>, as_made: bool },
+    /// A module handle (see `HeapObj::Builtin`'s `Module`), passed in: the
+    /// module `require(name)` gave.
+    Module(String),
 }
 
 impl CapForm {
     const PASSED: CapForm = CapForm::Value(Shape::Runtime);
+}
+
+/// A value a residual function's body is given for one of a closure's
+/// captures (see `Js::taken_values`).
+struct Taken {
+    cell: bool,
+    value: crate::facts::KnownVal,
 }
 
 /// Where a value a closure passes its residual function lies, from the
@@ -4061,6 +4095,10 @@ impl Js {
             pending_proto: std::cell::Cell::new(None),
             proto_taken: std::cell::Cell::new(false),
             mat_closure_depth: std::cell::Cell::new(0),
+            react: None,
+            react_building: std::cell::Cell::new(None),
+            react_root_memo: RefCell::new(HashMap::new()),
+            residual_strict: std::cell::Cell::new(false),
             probing_known_call: std::cell::Cell::new(false),
             mat_deferred: std::cell::RefCell::new(Vec::new()),
             mat_in_progress: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -4267,7 +4305,8 @@ impl Js {
         let plain = self.no_unbox_fids.borrow().contains(&fid) || env_flag!("PE_NO_UNBOX_CELLS");
         // (What the residual function may take: its band of capture
         // variables, less the last, `arguments`.)
-        let mut budget = if plain || self.arguments_slot[fid].is_some() { 0 } else { 62usize.saturating_sub(captured.len()) };
+        // (A root's model body has its root in the last: see `react`.)
+        let mut budget = if plain || self.arguments_slot[fid].is_some() { 0 } else { 61usize.saturating_sub(captured.len()) };
         let reaches_made = |v: &Abs| match v {
             Abs::Ref(r) => {
                 let mut reach = std::collections::HashSet::new();
@@ -4312,8 +4351,14 @@ impl Js {
     fn shape_of(&self, v: &Abs, heap: &Heap, budget: &mut usize, path: &mut Vec<usize>) -> Shape {
         match v {
             Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => Shape::Static(v.clone()),
+            Abs::Ref(a) if matches!(heap.get(a), Some(HeapObj::Builtin { kind, .. }) if kind == react::MODULE) => {
+                let Some(HeapObj::Builtin { data, .. }) = heap.get(a) else { unreachable!() };
+                let Abs::Str(name) = &data[0] else { unreachable!("a module handle is named") };
+                Shape::Module(name.clone())
+            }
             Abs::Ref(a) if !path.contains(a) => {
                 let Some(HeapObj::Closure { fid, captured, .. }) = heap.get(a) else { return Shape::Runtime };
+                let as_made = self.fn_as_made(*a, heap);
                 // (Its captures' values are passed: room for them.)
                 let need = captured.iter().filter(|c| !matches!(c, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null)).count();
                 if *budget < need {
@@ -4334,10 +4379,18 @@ impl Js {
                     })
                     .collect();
                 path.pop();
-                Shape::Fn { fid, caps }
+                Shape::Fn { fid, caps, as_made }
             }
             _ => Shape::Runtime,
         }
+    }
+
+    /// The function object at `addr` holds only what it was made with: no
+    /// property but its own `prototype`, as made (only its `constructor`).
+    fn fn_as_made(&self, addr: usize, heap: &Heap) -> bool {
+        let Some(HeapObj::Closure { props, ident: None, .. }) = heap.get(&addr) else { return false };
+        let own = self.own_prototype(addr, heap, WRITABLE);
+        props.iter().all(|p| p.key == "prototype" && own.is_some_and(|o| matches!(heap.get(&o), Some(HeapObj::Object { props, .. }) if props.len() == 1)))
     }
 
     /// The values a closure passes its residual function after its own
@@ -4438,21 +4491,47 @@ impl Js {
     fn make_residual_fn(&self, fid: usize, rfid: usize, forms: &[CapForm]) -> usize {
         let ncap = self.ncaptured[fid];
         let nparams = self.nparams[fid];
-        let imports = Js::import_paths(forms);
-        let ntake = ncap + imports.len();
-        assert!(ntake < 63, "a residual function taking 63 or more captured values is not supported");
-        // Reserve the slot so a (mutually) recursive closure can reference itself.
+        let ntake = ncap + Js::import_paths(forms).len();
+        self.push_residual_fn(fid, Some(fid), rfid, forms, ntake, nparams);
+        let (facts, caps) = self.taken_values(rfid, forms, ncap);
+        let mut start = self.body_start(fid, rfid, facts, nparams);
+        for (i, c) in caps.into_iter().enumerate() {
+            let v = self.taken_abs(&mut start, c);
+            // (A capture that is a variable's cell: see
+            // `FuncDef::cell_captures`.)
+            if matches!(forms.get(i), None | Some(CapForm::Value(Shape::Runtime))) && self.fn_cell_captures[fid].get(i).copied().unwrap_or(false) {
+                self.cell_vars.borrow_mut().insert(Js::residual_cap_var(rfid, i));
+            }
+            start.frames[0].locals[i] = v;
+        }
+        for j in 0..nparams {
+            start.frames[0].locals[ncap + j] = Abs::Dyn(RExpr::Var(Js::residual_param_var(rfid, j)));
+        }
+        let body = self.specialize_body(rfid, start, self.fn_strict[fid]);
+        self.drop_unread_captures(fid, rfid, ntake, nparams, &body);
+        self.residual_fns.borrow_mut()[rfid].body = body;
+        rfid
+    }
+
+    /// Reserve residual function `rfid`: `fid`'s name, length, kind and
+    /// strictness, its body made of `source`'s code (`None`: no one source
+    /// function's), taking `ntake` captured values (`forms`) and `nparams`
+    /// parameters. (Reserved first, so a (mutually) recursive closure can
+    /// reference it.)
+    fn push_residual_fn(&self, fid: usize, source: Option<usize>, rfid: usize, forms: &[CapForm], ntake: usize, nparams: usize) {
+        let ncap = self.ncaptured[fid];
+        assert!(ntake < 62, "a residual function taking 62 or more captured values is not supported");
         let mut param_vars: Vec<usize> = (0..ntake).map(|i| residual_cap_var_id(rfid, i)).collect();
         param_vars.extend((0..nparams).map(|j| residual_param_var_id(rfid, j)));
         self.residual_fns.borrow_mut().push(ResidualFn {
-            fid: Some(fid),
+            fid: source,
             ncaptured: ntake,
             nparams,
             param_vars,
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
             cap_keep: None,
             unboxed: forms.iter().map(|f| matches!(f, CapForm::FinalCell(_))).collect(),
-            imports: imports.len(),
+            imports: ntake - ncap,
             js_name: self.names[fid].clone(),
             js_length: self.lengths[fid],
             kind: self.fn_kinds[fid],
@@ -4460,52 +4539,23 @@ impl Js {
             generator: self.fn_kinds[fid] == FnKind::Generator,
             is_async: self.is_async[fid],
             strict: self.fn_strict[fid],
-            args_var: self.args_var(fid, rfid),
+            args_var: source.and_then(|f| self.args_var(f, rfid)),
             fresh_values: false,
             as_class: false,
             as_function: false,
         });
+    }
 
-        // The variable each imported value arrives in.
+    /// What residual function `rfid`'s body knows of the values a closure
+    /// passes it as `forms` says (see `Shape`): facts of the variables the
+    /// functions among them arrive in, and the first `ncap` (the closure's
+    /// own captures) as `Taken` values.
+    fn taken_values(&self, rfid: usize, forms: &[CapForm], ncap: usize) -> (crate::facts::Facts, Vec<Taken>) {
+        let imports = Js::import_paths(forms);
         let import_var: HashMap<ImportPath, usize> =
             imports.iter().enumerate().map(|(k, p)| (p.clone(), Js::residual_cap_var(rfid, ncap + k))).collect();
-        // What the body knows of the functions it is given: facts of the
-        // variables they arrive in.
         let mut facts = crate::facts::Facts::new();
-        fn known(
-            shape: &Shape,
-            at: &ImportPath,
-            import_var: &HashMap<ImportPath, usize>,
-            facts: &mut crate::facts::Facts,
-            var: usize,
-        ) {
-            let Shape::Fn { fid, caps } = shape else { return };
-            let mut kcaps = Vec::with_capacity(caps.len());
-            for (j, f) in caps.iter().enumerate() {
-                let (sh, cell) = match f {
-                    CapForm::Value(sh) => (sh, false),
-                    CapForm::FinalCell(sh) => (sh, true),
-                };
-                let mut p = at.clone();
-                p.steps.push((j, cell));
-                let e = match sh {
-                    Shape::Static(v) => v.to_rexpr(),
-                    _ => {
-                        let w = import_var[&p];
-                        known(sh, &p, import_var, facts, w);
-                        RExpr::Var(w)
-                    }
-                };
-                kcaps.push(if cell { crate::facts::KnownCap::FinalCell(e) } else { crate::facts::KnownCap::Value(e) });
-            }
-            let kf = crate::facts::KnownFn { fid: *fid, caps: kcaps };
-            facts.insert(var, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
-        }
-
-        let mut locals = vec![Abs::Undef; self.nslots[fid]];
-        // (A final cell passed as its value is a cell of the body's own, made
-        // before it runs: see `CapForm::FinalCell`.)
-        let mut cells: Vec<(usize, Abs)> = Vec::new();
+        let mut caps = Vec::with_capacity(ncap);
         for i in 0..ncap {
             let var = Js::residual_cap_var(rfid, i);
             let form = forms.get(i).cloned().unwrap_or(CapForm::PASSED);
@@ -4513,25 +4563,67 @@ impl Js {
                 CapForm::Value(sh) => (sh, false),
                 CapForm::FinalCell(sh) => (sh, true),
             };
-            known(sh, &ImportPath { top: i, top_cell: cell, steps: Vec::new() }, &import_var, &mut facts, var);
-            let v = match sh {
-                Shape::Static(v) => v.clone(),
-                _ => Abs::Dyn(RExpr::Var(var)),
+            self.known_fn_facts(sh, &ImportPath { top: i, top_cell: cell, steps: Vec::new() }, &import_var, &mut facts, var);
+            caps.push(Taken { cell, value: Js::known_val(sh, var) });
+        }
+        (facts, caps)
+    }
+
+    /// What the body knows of a value of shape `sh` arriving in `var`.
+    fn known_val(sh: &Shape, var: usize) -> crate::facts::KnownVal {
+        match sh {
+            Shape::Static(v) => crate::facts::KnownVal::Expr(v.to_rexpr()),
+            Shape::Module(name) => crate::facts::KnownVal::Module(name.clone(), RExpr::Var(var)),
+            Shape::Runtime | Shape::Fn { .. } => crate::facts::KnownVal::Expr(RExpr::Var(var)),
+        }
+    }
+
+    /// Facts of `var` (and the variables of what it captured, at `at`) when
+    /// `shape` is a function of known code.
+    fn known_fn_facts(&self, shape: &Shape, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, facts: &mut crate::facts::Facts, var: usize) {
+        let Shape::Fn { fid, caps, as_made } = shape else { return };
+        let mut kcaps = Vec::with_capacity(caps.len());
+        for (j, f) in caps.iter().enumerate() {
+            let (sh, cell) = match f {
+                CapForm::Value(sh) => (sh, false),
+                CapForm::FinalCell(sh) => (sh, true),
             };
-            if cell {
-                cells.push((i, v));
-                continue;
-            }
-            // (A capture that is a variable's cell: see
-            // `FuncDef::cell_captures`.)
-            if matches!(sh, Shape::Runtime) && self.fn_cell_captures[fid].get(i).copied().unwrap_or(false) {
-                self.cell_vars.borrow_mut().insert(var);
-            }
-            locals[i] = v;
+            let mut p = at.clone();
+            p.steps.push((j, cell));
+            let w = match sh {
+                Shape::Static(_) => 0,
+                _ => import_var[&p],
+            };
+            self.known_fn_facts(sh, &p, import_var, facts, w);
+            kcaps.push(crate::facts::KnownCap { cell, value: Js::known_val(sh, w) });
         }
-        for j in 0..nparams {
-            locals[ncap + j] = Abs::Dyn(RExpr::Var(Js::residual_param_var(rfid, j)));
+        let kf = crate::facts::KnownFn { fid: *fid, caps: kcaps, as_made: *as_made };
+        facts.insert(var, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
+    }
+
+    /// A value a body knows (`Taken`) as an abstract value of `s` (a final
+    /// cell or module handle made in its heap).
+    fn taken_abs(&self, s: &mut State, t: Taken) -> Abs {
+        let v = match t.value {
+            crate::facts::KnownVal::Expr(e) => Abs::from_const_rexpr(&e).unwrap_or(Abs::Dyn(e)),
+            crate::facts::KnownVal::Module(name, e) => {
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind: react::MODULE.into(), data: vec![Abs::Str(name), Abs::Dyn(e)].into() }))
+            }
+        };
+        if !t.cell {
+            return v;
         }
+        Abs::Ref(s.alloc(HeapObj::Object {
+            props: vec![Prop { key: "value".to_string(), val: PVal::Data(v), attrs: DEFAULT_ATTRS }],
+            proto: Abs::Undef,
+            class: ObjClass::FinalCell,
+        }))
+    }
+
+    /// The state a residual function's body starts in: an activation of
+    /// `fid` (its locals undefined but `arguments`), `facts` known.
+    fn body_start(&self, fid: usize, rfid: usize, facts: crate::facts::Facts, nparams: usize) -> State {
+        let mut locals = vec![Abs::Undef; self.nslots[fid]];
         // A residualized function runs as a real JS function, so its `arguments`
         // is the native one. (Codegen emits a function reading `arguments` so
         // that its captures are not parameters: the native object holds exactly
@@ -4542,7 +4634,7 @@ impl Js {
                 locals[aslot] = Abs::Dyn(RExpr::Var(v));
             }
         }
-        let start = State {
+        let mut start = State {
             frames: vec![Frame {
                 pc: self.entries[fid],
                 func: fid,
@@ -4572,20 +4664,18 @@ impl Js {
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
             branched_since_head: false,
+            path_branched: false,
             facts: if self.facts_off { crate::facts::Facts::new() } else { facts },
         };
-        let mut start = start;
         // The body runs at runtime, at any point: what the top-level
         // functions' objects hold then is not known here.
         self.alloc_fn_objects(&mut start, false);
-        for (i, v) in cells {
-            let cell = start.alloc(HeapObj::Object {
-                props: vec![Prop { key: "value".to_string(), val: PVal::Data(v), attrs: DEFAULT_ATTRS }],
-                proto: Abs::Undef,
-                class: ObjClass::FinalCell,
-            });
-            start.frames[0].locals[i] = Abs::Ref(cell);
-        }
+        start
+    }
+
+    /// Specialize residual function `rfid`'s body from `start`, `strict` its
+    /// strictness.
+    fn specialize_body(&self, rfid: usize, start: State, strict: bool) -> Program<Op, Cond> {
         // The body is an independent program: specialize it in a clean context.
         // `residual_fn_for` can be reached *while* the caller is mid-probe or
         // mid-residual-try (e.g. `f.call(x)` inside a `try`), and the inherited
@@ -4598,19 +4688,26 @@ impl Js {
         let saved_halt = std::mem::take(&mut *self.halt_at.borrow_mut());
         let saved_try_stack = std::mem::take(&mut *self.residual_try_stack.borrow_mut());
         let saved_resid = self.in_residual_body.replace(true);
+        let saved_strict = self.residual_strict.replace(strict);
         self.building_fns.borrow_mut().insert(rfid);
         let body = self.specialize_nested(start);
         self.building_fns.borrow_mut().remove(&rfid);
+        self.residual_strict.set(saved_strict);
         self.in_residual_body.set(saved_resid);
         self.probing.set(saved_probing);
         self.try_taint.set(saved_taint);
         self.eager_stores.set(saved_eager);
         *self.halt_at.borrow_mut() = saved_halt;
         *self.residual_try_stack.borrow_mut() = saved_try_stack;
-        // The values its body never reads are not passed to it (unless a
-        // closure of it was made while it was being built, with them all).
+        body
+    }
+
+    /// The values residual function `rfid`'s `body` never reads are not
+    /// passed to it (unless a closure of it was made while it was being
+    /// built, with them all).
+    fn drop_unread_captures(&self, fid: usize, rfid: usize, ntake: usize, nparams: usize, body: &Program<Op, Cond>) {
         if ntake > 0 && self.args_var(fid, rfid).is_none() && !self.referenced_building.borrow().contains(&rfid) && !env_flag!("PE_KEEP_CAPTURES") {
-            let used = crate::inline::used_vars(&body);
+            let used = crate::inline::used_vars(body);
             let keep: Vec<bool> = (0..ntake).map(|i| used.contains(&Js::residual_cap_var(rfid, i))).collect();
             if keep.iter().any(|k| !k) {
                 let mut rfs = self.residual_fns.borrow_mut();
@@ -4624,8 +4721,40 @@ impl Js {
                 rf.cap_keep = Some(keep);
             }
         }
+    }
+
+    /// Make residual function `rfid` for a closure of `fid` (captures as
+    /// `forms`) whose body is `model`'s code instead (a host model's: see
+    /// `react`), with the closure's function a runtime function of known
+    /// code in `me` (`facts::KnownFn`): what `model` calls it through.
+    /// `false` (the function unusable) when the body needs `me` itself,
+    /// which no variable of the residual function holds, or branches at
+    /// runtime.
+    fn make_model_body_fn(&self, fid: usize, rfid: usize, forms: &[CapForm], model: usize, me: usize) -> bool {
+        let ncap = self.ncaptured[fid];
+        let nparams = self.nparams[model];
+        let ntake = ncap + Js::import_paths(forms).len();
+        self.push_residual_fn(fid, None, rfid, forms, ntake, nparams);
+        // The closure's function: its code, its captures what it is given.
+        let (mut facts, caps) = self.taken_values(rfid, forms, ncap);
+        let kcaps: Vec<crate::facts::KnownCap> = caps.into_iter().map(|t| crate::facts::KnownCap { cell: t.cell, value: t.value }).collect();
+        let kf = crate::facts::KnownFn { fid, caps: kcaps, as_made: false };
+        facts.insert(me, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
+        let mut start = self.body_start(model, rfid, facts, nparams);
+        for j in 0..nparams {
+            start.frames[0].locals[self.ncaptured[model] + j] = Abs::Dyn(RExpr::Var(Js::residual_param_var(rfid, j)));
+        }
+        let body = self.specialize_body(rfid, start, self.fn_strict[fid]);
+        // (Nor when it branches at runtime: see `react`'s `inlinable`, a
+        // model body renders in place only on a path that never branched.)
+        if crate::inline::used_vars(&body).contains(&me) || body.blocks.iter().any(|b| matches!(b.term, Terminator::Cond { .. })) {
+            // (The function stays, a program nothing refers to.)
+            self.residual_fns.borrow_mut()[rfid].body = body;
+            return false;
+        }
+        self.drop_unread_captures(model, rfid, ntake, nparams, &body);
         self.residual_fns.borrow_mut()[rfid].body = body;
-        rfid
+        true
     }
 
     /// The captures to pass to a closure of residual function `rfid` (see
@@ -4704,6 +4833,7 @@ impl Js {
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
             branched_since_head: false,
+            path_branched: false,
             facts: crate::facts::Facts::new(),
         };
         self.alloc_fn_objects(&mut start, false);
@@ -4991,6 +5121,7 @@ impl Js {
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
             branched_since_head: false,
+            path_branched: false,
             facts: crate::facts::Facts::new(),
         };
         self.alloc_fn_objects(&mut s, true);
@@ -5156,6 +5287,11 @@ impl Js {
         self.residual_fns.borrow_mut().clear();
         self.fn_memo.borrow_mut().clear();
         self.fn_variant_memo.borrow_mut().clear();
+        self.react_root_memo.borrow_mut().clear();
+        if let Some(r) = &self.react {
+            r.reset();
+        }
+        self.residual_strict.set(self.fn_strict[self.main]);
         self.simple_vars.borrow_mut().clear();
         self.resume_memo.borrow_mut().clear();
         self.assumed_pristine.borrow_mut().clear();
@@ -6060,6 +6196,11 @@ fn object_key(heap: &Heap, base: &Abs, key: Abs) -> Abs {
         Abs::Undef => Abs::Str("undefined".into()),
         k => k,
     }
+}
+
+/// A module handle or a value a host model made (see `react`).
+fn is_model_value(kind: &str) -> bool {
+    matches!(kind, react::MODULE | react::ELEMENT | react::CREATE_ELEMENT)
 }
 
 /// Is `v` `%ThrowTypeError%`?
@@ -7320,6 +7461,23 @@ impl Js {
                         }
                     }
                 }
+                // A module handle's member; a modeled element's type, key, ref
+                // or props (see `react`).
+                if let Abs::Ref(addr) = &o {
+                    let addr = *addr;
+                    match &s.heap[&addr] {
+                        HeapObj::Builtin { kind, .. } if kind == react::MODULE => {
+                            let v = self.module_member(s, addr, k);
+                            return self.push(s, v);
+                        }
+                        HeapObj::Builtin { kind, .. } if kind == react::ELEMENT => {
+                            if let Some(v) = Js::element_member(&s.heap, addr, k) {
+                                return self.push(s, v);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 // A property the abstract heap can't serve (an array method like
                 // `.slice`, or anything on a function value such as `.prototype`)
                 // makes the value escape to a residual variable; the access then
@@ -7477,6 +7635,9 @@ impl Js {
                             }
                             true
                         }
+                        // (Any other member of a model's value: read at
+                        // runtime from it.)
+                        HeapObj::Builtin { kind, .. } if kind == react::ELEMENT || kind == react::CREATE_ELEMENT => true,
                         HeapObj::Builtin { kind, data } => {
                             let bound = HeapObj::Builtin {
                                 kind: format!("{kind}.{k}"),
@@ -8556,7 +8717,7 @@ impl Js {
                     if let Abs::Ref(a) = &operands[0] {
                         let t = match &s.heap[a] {
                             HeapObj::Closure { .. } => "function",
-                            HeapObj::Builtin { kind, .. } if kind.contains(".prototype.") || kind.starts_with("Array.") => "function",
+                            HeapObj::Builtin { kind, .. } if kind.contains(".prototype.") || kind.starts_with("Array.") || kind == react::CREATE_ELEMENT => "function",
                             HeapObj::Builtin { .. } => "object",
                             _ => "object",
                         };
@@ -8718,11 +8879,13 @@ impl Js {
                         tstate.top_mut().dyn_ctl = true;
                         tstate.top_mut().branched = true;
                         tstate.branched_since_head = true;
+                        tstate.path_branched = true;
                         let mut fstate = s.clone();
                         fstate.top_mut().pc = pc + 1; // truthy branch
                         fstate.top_mut().dyn_ctl = true;
                         fstate.top_mut().branched = true;
                         fstate.branched_since_head = true;
+                        fstate.path_branched = true;
                         // Only schedule a join merge when arms assign primitive
                         // slots differently. With nothing to merge (e.g. an empty
                         // else, or arms that only push to an already-escaped
@@ -9287,6 +9450,7 @@ impl Js {
             mf.branched = sf.branched;
         }
         m.branched_since_head = s.branched_since_head;
+        m.path_branched = true;
         // (Every value that differs is unset until its choice is made: the
         // truthy arm's fresh objects are not in the merged heap.)
         for slot in 0..fa.locals.len() {
@@ -10578,6 +10742,9 @@ impl Js {
                             self.simple_vars.borrow_mut().insert(*e);
                         }
                     }
+                }
+                if name == "__optimizeReactComponentTree" {
+                    self.react_mark_root(s, &args);
                 }
                 let v = match name {
                     "__optimize" | "__makeSimple" | "__makePartial" => args.into_iter().next().unwrap_or(Abs::Undef),
@@ -12185,17 +12352,9 @@ impl Js {
         let Abs::Dyn(RExpr::Var(v)) = &callee else { return callee };
         let Some(kf) = s.facts.get(v).and_then(|i| i.callee.clone()) else { return callee };
         let v = *v;
-        let abs = |e: &RExpr| Abs::from_const_rexpr(e).unwrap_or_else(|| Abs::Dyn(e.clone()));
         let mut captured = Vec::with_capacity(kf.caps.len());
         for c in &kf.caps {
-            captured.push(match c {
-                crate::facts::KnownCap::Value(e) => abs(e),
-                crate::facts::KnownCap::FinalCell(e) => Abs::Ref(s.alloc(HeapObj::Object {
-                    props: vec![Prop { key: "value".to_string(), val: PVal::Data(abs(e)), attrs: DEFAULT_ATTRS }],
-                    proto: Abs::Undef,
-                    class: ObjClass::FinalCell,
-                })),
-            });
+            captured.push(self.taken_abs(s, Taken { cell: c.cell, value: c.value.clone() }));
         }
         Abs::Ref(s.alloc(HeapObj::Closure {
             fid: kf.fid,
@@ -12225,6 +12384,10 @@ impl Js {
         // A Prepack intrinsic the environment defines.
         if let Some(name) = self.env_intrinsic(&callee) {
             return self.call_intrinsic(s, name, args, pc, out, ret);
+        }
+        // A call a host model makes (see `react`).
+        if let Some(step) = self.react_call(s, &callee, &args, pc, out, ret) {
+            return step;
         }
         // A runtime function whose code is known: that code runs.
         let callee = self.known_callee(s, callee);
@@ -12666,7 +12829,8 @@ impl Js {
         // constant when its arguments are static.
         if let Abs::Ref(addr) = &callee {
             if let HeapObj::Builtin { kind, data } = &s.heap[addr].clone() {
-              if intrinsic_method_expr(kind).is_none() {
+              // (A model's value it did not make the call of is a runtime call.)
+              if intrinsic_method_expr(kind).is_none() && !is_model_value(kind) {
                 let (kind, data) = (kind.clone(), data.clone());
                 // A bound array mutator (`Array.pop` / `Array.shift`) on a static
                 // array: mutate the abstract array and return the removed element,
@@ -12895,7 +13059,7 @@ impl Js {
                 HeapObj::Closure { ident: Some(v), fid, .. } => {
                     let (v, fid) = (*v, *fid);
                     let inline = self.probing_known_call.get()
-                        || (self.fn_strict[fid] == self.fn_strict[s.frames[0].func]
+                        || (self.fn_strict[fid] == self.residual_strict.get()
                             && (self.straight_probe.get() || self.call_unfolds(s.clone(), callee.clone(), &args, &this, pc)));
                     if inline {
                         callee
@@ -13001,9 +13165,14 @@ impl Js {
                 } else {
                     Js::opaque_call_var(pc)
                 };
+                // (What a host model says the result is: `require("react")`.)
+                let result = match &expr {
+                    RExpr::Call(c, a) => self.react_runtime_result(c, a, dst, s),
+                    _ => None,
+                };
                 self.emit_temp(s, dst, expr, pc, out);
                 s.top_mut().pc += 1;
-                self.finish_call(s, Abs::Dyn(RExpr::Var(dst)), this, ret, pc, out);
+                self.finish_call(s, result.unwrap_or(Abs::Dyn(RExpr::Var(dst))), this, ret, pc, out);
                 return Step::Continue;
             }
         };
@@ -15012,6 +15181,10 @@ impl Js {
                 if let Some(&var) = seen.get(addr) {
                     return RExpr::Var(var);
                 }
+                // (A handle of a runtime value: that value.)
+                if let Some(e) = Js::handle_expr(heap, *addr) {
+                    return e;
+                }
                 let dst = Js::escape_var(*addr);
                 seen.insert(*addr, dst);
                 self.mat_inline_obj(dst, *addr, heap, out, seen);
@@ -15144,7 +15317,7 @@ impl Js {
             o @ HeapObj::Closure { fid, captured, once, .. } => {
                 let (o, fid, captured, once) = (o.clone(), *fid, captured.clone(), *once);
                 let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                let rfid = self.residual_fn_for_closure(fid, &forms);
+                let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
                 let passed = self.passed_for(rfid, &captured, &forms, heap);
                 let keep = self.caps_kept(rfid, passed.len());
                 let captured: Vec<Abs> = passed.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
@@ -15163,6 +15336,17 @@ impl Js {
                 out.push(Op::Assign { var: dst, expr: value });
                 let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
                 self.emit_props(dst, addr, &o, &kids, heap, out);
+            }
+            // A module handle, or a value a host model made (see `react`).
+            HeapObj::Builtin { kind, data } if is_model_value(kind) => {
+                let (kind, data) = (kind.clone(), data.clone());
+                let mut pre = Vec::new();
+                let expr = {
+                    let mut mat = |v: &Abs| self.mat_inline(v, heap, out, seen);
+                    self.react_value_expr(&kind, addr, &data, heap, &mut pre, &mut mat)
+                };
+                out.extend(pre);
+                out.push(Op::Eval { dst, expr });
             }
             HeapObj::Builtin { kind, data } if is_iterator_kind(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
@@ -15290,6 +15474,10 @@ impl Js {
             Abs::Ref(addr) => {
                 if let Some(&var) = seen.get(addr) {
                     return RExpr::Var(var);
+                }
+                // (A handle of a runtime value: that value.)
+                if let Some(e) = Js::handle_expr(heap, *addr) {
+                    return e;
                 }
                 let dst = Js::escape_var(*addr);
                 seen.insert(*addr, dst);
@@ -15668,7 +15856,7 @@ impl Js {
                 }
                 // (Only the captures its residual function reads.)
                 let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                let rfid = self.residual_fn_for_closure(fid, &forms);
+                let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
                 let passed = self.passed_for(rfid, &captured, &forms, heap);
                 let keep = self.caps_kept(rfid, passed.len());
                 let captured: Vec<Abs> = passed.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
@@ -15785,6 +15973,18 @@ impl Js {
             }
             // A modeled built-in escaping into runtime code is reconstructed as
             // its runtime form (`new TextDecoder()`, a bound method, ...).
+            // (Made with the shells: its parts' shells exist, and a value
+            // made with it holds them by reference.)
+            HeapObj::Builtin { kind, data } if is_model_value(kind) => {
+                let (kind, data) = (kind.clone(), data.clone());
+                let mut pre = Vec::new();
+                let expr = {
+                    let mut mat = |v: &Abs| self.mat_value(v, heap, shells, fills, seen);
+                    self.react_value_expr(&kind, addr, &data, heap, &mut pre, &mut mat)
+                };
+                shells.extend(pre);
+                shells.push(Op::Eval { dst, expr });
+            }
             HeapObj::Builtin { kind, data } if is_iterator_kind(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let data_r: Vec<RExpr> = data.iter().map(|d| self.mat_value(d, heap, shells, fills, seen)).collect();
@@ -15960,8 +16160,11 @@ impl Js {
         }
         let heap = s.heap.clone();
         let root = self.materialize_value(&Abs::Ref(addr), &heap, out);
+        // (A runtime function of known code and a module handle are their
+        // runtime values already, materialized as them: what is known of them,
+        // and of what they hold, stays.)
         let mut reach = std::collections::HashSet::new();
-        Js::reachable(&s.heap, addr, &mut reach);
+        Js::reachable_but_handles(&s.heap, addr, &mut reach);
         for f in &mut s.frames {
             for v in f.values_mut() {
                 invalidate_abs(v, &reach);
@@ -16017,6 +16220,40 @@ impl Js {
         s.escaped.extend(reach.iter().copied());
         escaped.extend(reach);
         root
+    }
+
+    /// The runtime value a handle at `addr` is (a runtime function of known
+    /// code, a module handle), if it is one.
+    fn handle_expr(heap: &Heap, addr: usize) -> Option<RExpr> {
+        match heap.get(&addr)? {
+            HeapObj::Closure { ident: Some(v), .. } => Some(RExpr::Var(*v)),
+            HeapObj::Builtin { kind, data } if kind == react::MODULE => Some(react::module_value(data)),
+            _ => None,
+        }
+    }
+
+    /// `reachable`, but not through (nor including) a runtime value's handle:
+    /// a runtime function of known code (`HeapObj::Closure::ident`) or a
+    /// module handle.
+    ///
+    /// Nor the parts a model's value owns (see `react::owned_parts`): made
+    /// with it and never changed, they are what its runtime value is made of
+    /// (what they hold is reached).
+    fn reachable_but_handles(heap: &Heap, addr: usize, out: &mut std::collections::HashSet<usize>) {
+        let handle = matches!(heap.get(&addr), Some(HeapObj::Closure { ident: Some(_), .. }))
+            || matches!(heap.get(&addr), Some(HeapObj::Builtin { kind, .. }) if kind == react::MODULE);
+        if handle || !out.insert(addr) {
+            return;
+        }
+        let owned = react::owned_parts(heap, addr);
+        let mut stack = heap[&addr].child_refs();
+        while let Some(c) = stack.pop() {
+            if owned.contains(&c) {
+                stack.extend(heap[&c].child_refs());
+            } else {
+                Js::reachable_but_handles(heap, c, out);
+            }
+        }
     }
 
     /// Heap addresses transitively reachable from `addr` (terminates on shared
@@ -17102,6 +17339,7 @@ impl Js {
             globals: s.globals.clone(),
             escaped: s.escaped.clone(),
             branched_since_head: s.branched_since_head,
+            path_branched: s.path_branched,
             facts: s.facts.clone(),
         }
     }
@@ -17962,6 +18200,7 @@ fn canonicalize_state(s: &State) -> State {
         },
         escaped: im::OrdSet::new(),
         branched_since_head: false,
+        path_branched: false,
         facts: s.facts.clone(),
     }
 }

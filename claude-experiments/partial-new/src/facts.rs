@@ -58,20 +58,33 @@ impl Bound {
 /// The function a runtime value is: its code (`fid`) and what its closure
 /// captured, each a runtime expression. A function's code and captures never
 /// change, so a call of the value can run that code (see `Js::known_callee`).
+/// `as_made`: when this was learned, the function object held only what it
+/// was made with (its own fresh `prototype`, nothing else); that may have
+/// changed since, and only a host model's contract (`--react`) relies on it.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct KnownFn {
     pub fid: usize,
     pub caps: Vec<KnownCap>,
+    pub as_made: bool,
 }
 
-/// One capture of a `KnownFn`.
+/// One capture of a `KnownFn`: the value captured, or (`cell`) the value a
+/// variable's final cell (`ObjClass::FinalCell`) holds for good, the cell
+/// itself no runtime object the value names.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub enum KnownCap {
-    /// The value captured.
-    Value(RExpr),
-    /// A variable's final cell (`ObjClass::FinalCell`), holding this value
-    /// for good; the cell itself is no runtime object the value names.
-    FinalCell(RExpr),
+pub struct KnownCap {
+    pub cell: bool,
+    pub value: KnownVal,
+}
+
+/// A value a `KnownCap` holds.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum KnownVal {
+    /// This runtime expression (a static primitive, or a variable).
+    Expr(RExpr),
+    /// The module `require(name)` gave (the environment's contract: see
+    /// `Js`'s `Module` handles), this runtime value.
+    Module(String, RExpr),
 }
 
 /// What is known about one runtime value.

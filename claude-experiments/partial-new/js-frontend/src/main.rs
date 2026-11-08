@@ -22,6 +22,8 @@ fn main() -> ExitCode {
     // `--closed-script`: no other script reads this one's top-level
     // let/const/class bindings.
     let closed_script = raw.iter().any(|a| a == "--closed-script");
+    // `--react`: rely on React's contract (see the engine's `js/react.rs`).
+    let react = raw.iter().any(|a| a == "--react");
     // `--ts` (or a `.ts` file): TypeScript; `--no-trust-types`: its type
     // annotations are not taken as facts about values.
     let ts_flag = raw.iter().any(|a| a == "--ts");
@@ -35,13 +37,14 @@ fn main() -> ExitCode {
         }
         _ => "main".to_string(),
     };
-    let args: Vec<String> = raw.into_iter().filter(|a| a != "--js" && a != "--long-names" && a != "--prepack-intrinsics" && a != "--closed-script" && a != "--ts" && a != "--no-trust-types").collect();
+    let args: Vec<String> = raw.into_iter().filter(|a| a != "--js" && a != "--long-names" && a != "--prepack-intrinsics" && a != "--closed-script" && a != "--react" && a != "--ts" && a != "--no-trust-types").collect();
     if args.len() < 2 {
         eprintln!("usage: {} [--js] <file.js> [input ...]", args[0]);
         eprintln!("  --js          print the residual as JavaScript instead of the IR");
         eprintln!("  --long-names  keep the residual's v<id> variable names");
         eprintln!("  --prepack-intrinsics  the environment defines Prepack's intrinsics (__abstract, ...)");
         eprintln!("  --closed-script  no other script reads this one's top-level let/const/class");
+        eprintln!("  --react       rely on React's contract: fold component trees (__optimizeReactComponentTree)");
         eprintln!("  --ts          the file is TypeScript (also for a .ts file); its annotations are facts");
         eprintln!("  --no-trust-types  do not take TypeScript annotations as facts");
         return ExitCode::FAILURE;
@@ -57,7 +60,7 @@ fn main() -> ExitCode {
 
     let typescript = ts_flag || path.ends_with(".ts");
     if emit_js && (entry != "main" || typescript) {
-        let opts = js_frontend::LowerOpts { closed_script, typescript, trust_types };
+        let opts = js_frontend::LowerOpts { closed_script, typescript, trust_types, react };
         match js_frontend::to_js_with(&src, &entry, short_names, prepack_intrinsics, &opts) {
             Ok(js) => {
                 println!("--- residual as JavaScript ---");

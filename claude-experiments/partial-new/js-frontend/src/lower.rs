@@ -88,6 +88,9 @@ pub struct LowerOpts {
     /// Trust the TypeScript annotations: a parameter or variable annotated
     /// `number` holds a number (see `Stmt::AssumeType`).
     pub trust_types: bool,
+    /// Rely on React's contract: the program gets React's model
+    /// (`react_model.js`; see the engine's `js/react.rs`).
+    pub react: bool,
 }
 
 /// `compile_full`, with the lowering options.
@@ -132,6 +135,9 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
         c.script_input = true;
         c.script_entry = Some(entry.to_string());
         c.add_prelude()?;
+        if opts.react {
+            c.add_model(REACT_MODEL)?;
+        }
         c.lower_declared()?;
         return Ok(c.finish_with_sources());
     }
@@ -144,6 +150,9 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
         return Err("no `function main(input)` and no top-level code to specialize".into());
     }
     c.add_prelude()?;
+    if opts.react {
+        c.add_model(REACT_MODEL)?;
+    }
     c.lower_declared()?;
     Ok(c.finish_with_sources())
 }
@@ -189,6 +198,10 @@ fn reject_unsupported(module: &ast::Module) -> R<()> {
 
 /// The self-hosted built-ins (see `prelude.js`).
 const PRELUDE: &str = include_str!("prelude.js");
+
+/// React's rendering as code the specializer runs (`LowerOpts::react`; see
+/// `react_model.js`).
+const REACT_MODEL: &str = include_str!("react_model.js");
 
 /// Does this body begin with a `"use strict"` directive?
 fn has_use_strict(stmts: &[ast::Stmt]) -> bool {
@@ -671,7 +684,14 @@ impl Compiler {
 
     /// Add the prelude's functions as top-level functions (strict code).
     fn add_prelude(&mut self) -> R<()> {
-        let module = crate::parse(PRELUDE)?;
+        self.add_model(PRELUDE)
+    }
+
+    /// Add the function declarations of `src` (a model of the environment:
+    /// the prelude, React's) as top-level functions of strict code: the
+    /// program's names refer to them, the residual's globals they are not.
+    fn add_model(&mut self, src: &str) -> R<()> {
+        let module = crate::parse(src)?;
         for item in &module.body {
             if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) = item {
                 let name = f.ident.sym.to_string();

@@ -49,6 +49,9 @@ pub fn to_js_with(src: &str, entry: &str, short_names: bool, prepack_intrinsics:
     if prepack_intrinsics {
         vm.set_prepack_intrinsics();
     }
+    if opts.react {
+        vm.set_react();
+    }
     let mut prog = vm.specialize_program();
     if std::env::var_os("SPEC_STEPS").is_some() {
         eprintln!(

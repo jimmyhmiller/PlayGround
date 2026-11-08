@@ -1,0 +1,533 @@
+//! React, as a model the specializer may rely on (`--react`).
+//!
+//! Off unless asked for (`Js::set_react`): with it off, nothing here runs and
+//! `require("react")` is any runtime call. With it on, the specializer takes
+//! React's contract as given:
+//!
+//! - `require("react")` (or `"React"`) returns React's module;
+//! - `React.createElement(type, config, ...children)` makes an immutable
+//!   element (`{$$typeof, type, key, ref, props}`), its `props` the config's
+//!   own properties but `key`/`ref`, its children, and the type's
+//!   `defaultProps` where a prop is `undefined`;
+//! - rendering an element of a function component with neither key nor ref
+//!   renders what calling it with its props returns (React calls it with no
+//!   `this`), and nothing changes a component's function object, its props,
+//!   or an element after the module code has run.
+//!
+//! What it models:
+//!
+//! - React's module is a `Module` built-in (the engine's handle of a module
+//!   value: see `HeapObj::Builtin`), `createElement` read from it a value the
+//!   call of which makes an element when the call's inputs are known (a
+//!   string, `React.Fragment` or a function component known not to have
+//!   `defaultProps`, a config object the specializer models, a static key and
+//!   ref), and is the runtime call otherwise;
+//! - an element is a `ReactElement` built-in: its `type`, `key`, `ref` and
+//!   `props` are read from it, any other use makes it escape, as
+//!   `React.createElement(type, config, ...children)`, so the residual makes
+//!   elements as the original does (never an object literal posing as one);
+//! - a component tree root (`__optimizeReactComponentTree(Root)`) has a
+//!   residual function made of `react_model.js`'s `__pe_react_render`: the
+//!   root's code runs on the props React passes, and the elements it returns
+//!   are rendered as far as the specializer can (`__pe_react_reconcile`).
+//!   The model's decisions (`__pe_react_is_element`, ...) are made here and
+//!   are always static: a value not known to be what the decision asks is
+//!   left as it is, for React to render at runtime.
+//!
+//! Nothing of React lives in the engine but the calls of this module, each
+//! guarded by `Js::react` being on.
+
+use super::*;
+
+/// The kinds of the built-in values this module makes.
+pub(super) const MODULE: &str = "Module";
+pub(super) const ELEMENT: &str = "ReactElement";
+pub(super) const CREATE_ELEMENT: &str = "ReactCreateElement";
+
+/// The model functions of `react_model.js`, by name.
+const RENDER: &str = "__pe_react_render";
+const RENDER1: &str = "__pe_react_render1";
+const ROOT: &str = "__pe_react_root";
+const IS_ARRAY: &str = "__pe_react_is_array";
+const IS_STATIC: &str = "__pe_react_is_static";
+const INLINABLE: &str = "__pe_react_inlinable";
+const HAS_CHILDREN: &str = "__pe_react_has_children";
+const WITH_CHILDREN: &str = "__pe_react_with_children";
+const RENDERABLE: &str = "__pe_react_renderable";
+
+/// The module names `require` gives React's module for.
+const NAMES: &[&str] = &["react", "React"];
+
+/// An element's data (`HeapObj::Builtin { kind: ELEMENT, data }`).
+const E_MODULE: usize = 0;
+const E_TYPE: usize = 1;
+const E_KEY: usize = 2;
+const E_REF: usize = 3;
+const E_PROPS: usize = 4;
+/// `true`: its children were `createElement`'s arguments after the config
+/// (rebuilt so), else none or the config's `children`.
+const E_SPREAD: usize = 5;
+
+pub(super) struct React {
+    /// The functions `__optimizeReactComponentTree` named, by source fid.
+    roots: RefCell<std::collections::HashSet<usize>>,
+    /// Roots whose model body needed the root function itself as a value
+    /// (which the residual function cannot name): made as any closure.
+    refused: RefCell<std::collections::HashSet<usize>>,
+    /// The model's functions, by name.
+    model: HashMap<&'static str, usize>,
+    /// Component renders the model bodies made so far have inlined.
+    inlined: std::cell::Cell<usize>,
+}
+
+/// The variable a root's model body has the root function's runtime value
+/// in (see `Js::react_root_fn`); its use refuses the model body.
+fn root_self_var(rfid: usize) -> usize {
+    residual_cap_var_id(rfid, 62)
+}
+
+impl React {
+    pub(super) fn new(names: &[String]) -> React {
+        let mut model = HashMap::new();
+        for n in [RENDER, RENDER1, ROOT, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE] {
+            let fid = names.iter().position(|m| m == n).unwrap_or_else(|| panic!("--react: the model function `{n}` (react_model.js) is not in the program"));
+            model.insert(n, fid);
+        }
+        React { roots: RefCell::new(Default::default()), refused: RefCell::new(Default::default()), model, inlined: std::cell::Cell::new(0) }
+    }
+
+    fn model_fn(&self, fid: usize) -> Option<&'static str> {
+        self.model.iter().find(|(_, f)| **f == fid).map(|(n, _)| *n)
+    }
+
+    /// Forget what one specialization pass learned (see
+    /// `Js::reset_for_respecialization`); refusals persist.
+    pub(super) fn reset(&self) {
+        self.roots.borrow_mut().clear();
+    }
+}
+
+/// The runtime value of a module handle.
+pub(super) fn module_value(data: &BData) -> RExpr {
+    match &data[1] {
+        Abs::Dyn(e) => e.clone(),
+        v => unreachable!("a module handle holds its runtime value: {v:?}"),
+    }
+}
+
+/// The objects the value at `addr` owns, if it is an element: its props
+/// object and the array of children `createElement` was given. React makes
+/// them with the element and nothing changes them (its contract); the
+/// element escaping makes what they hold escape, not them (see
+/// `Js::reachable_but_handles`).
+pub(super) fn owned_parts(heap: &Heap, addr: usize) -> Vec<usize> {
+    let Some(HeapObj::Builtin { kind, data }) = heap.get(&addr) else { return Vec::new() };
+    if kind != ELEMENT {
+        return Vec::new();
+    }
+    let Abs::Ref(p) = &data[E_PROPS] else { return Vec::new() };
+    let mut owned = vec![*p];
+    if data[E_SPREAD] == Abs::Bool(true) {
+        if let Some(PVal::Data(Abs::Ref(c))) = heap.get(p).and_then(|o| o.own("children")).map(|pr| pr.val.clone()) {
+            owned.push(c);
+        }
+    }
+    owned
+}
+
+/// The React module handle a value is, if it is one.
+fn react_module(heap: &Heap, v: &Abs) -> Option<usize> {
+    let Abs::Ref(a) = v else { return None };
+    match heap.get(a) {
+        Some(HeapObj::Builtin { kind, data }) if kind == MODULE && NAMES.iter().any(|n| data[0] == Abs::Str((*n).into())) => Some(*a),
+        _ => None,
+    }
+}
+
+impl Js {
+    /// After the runtime call `callee(args)` assigned `dst`: what the result
+    /// is (`require("react")`: React's module).
+    pub(super) fn react_runtime_result(&self, callee: &RExpr, args: &[RExpr], dst: usize, s: &mut State) -> Option<Abs> {
+        self.react.as_ref()?;
+        let (RExpr::Global(g), [RExpr::Str(name)]) = (callee, args) else { return None };
+        if g != "require" || !NAMES.contains(&name.as_str()) {
+            return None;
+        }
+        let m = s.alloc(HeapObj::Builtin { kind: MODULE.into(), data: vec![Abs::Str(name.clone()), Abs::Dyn(RExpr::Var(dst))].into() });
+        Some(Abs::Ref(m))
+    }
+
+    /// `module.k` for a module handle: React's `createElement` as the value
+    /// whose call makes elements; anything else read at runtime.
+    pub(super) fn module_member(&self, s: &mut State, addr: usize, k: &str) -> Abs {
+        let HeapObj::Builtin { data, .. } = &s.heap[&addr] else { unreachable!("a module handle") };
+        let base = module_value(data);
+        if self.react.is_some() && react_module(&s.heap, &Abs::Ref(addr)).is_some() && k == "createElement" {
+            let c = s.alloc(HeapObj::Builtin { kind: CREATE_ELEMENT.into(), data: vec![Abs::Ref(addr)].into() });
+            return Abs::Ref(c);
+        }
+        Abs::Dyn(RExpr::Get(Box::new(base), k.to_string()))
+    }
+
+    /// `element.k` for an element: its type, key, ref or props; `None` for
+    /// any other property (read at runtime from the element made).
+    pub(super) fn element_member(heap: &Heap, addr: usize, k: &str) -> Option<Abs> {
+        let HeapObj::Builtin { data, .. } = &heap[&addr] else { unreachable!("an element") };
+        match k {
+            "type" => Some(data[E_TYPE].clone()),
+            "key" => Some(data[E_KEY].clone()),
+            "ref" => Some(data[E_REF].clone()),
+            "props" => Some(data[E_PROPS].clone()),
+            _ => None,
+        }
+    }
+
+    /// The expression that makes, at runtime, the built-in value this module
+    /// models (`data` of kind `kind`, at `addr`), its parts materialized by
+    /// `mat`, after the ops it pushes on `pre`.
+    pub(super) fn react_value_expr(
+        &self,
+        kind: &str,
+        addr: usize,
+        data: &BData,
+        heap: &Heap,
+        pre: &mut Vec<Op>,
+        mat: &mut dyn FnMut(&Abs) -> RExpr,
+    ) -> RExpr {
+        match kind {
+            MODULE => module_value(data),
+            CREATE_ELEMENT => {
+                let m = mat(&data[0]);
+                RExpr::Get(Box::new(m), "createElement".into())
+            }
+            ELEMENT => {
+                // `React.createElement(type, config, ...children)`: the
+                // config its props but `children`, with its key and ref.
+                let module = mat(&data[E_MODULE]);
+                let ty = mat(&data[E_TYPE]);
+                let create = |module: RExpr, args: Vec<RExpr>| RExpr::Call(Box::new(RExpr::Get(Box::new(module), "createElement".into())), args);
+                // Its props a runtime object (it escaped on its own): that
+                // object as the config (its own properties are what React
+                // copies), with the key and ref.
+                if let Abs::Dyn(p) = &data[E_PROPS] {
+                    if data[E_KEY] == Abs::Null && data[E_REF] == Abs::Null {
+                        return create(module, vec![ty, p.clone()]);
+                    }
+                    assert!(self.pristine("Object"), "--react: an element with a key or ref whose props escaped, in a program that replaces Object.assign, is not supported");
+                    let mut kr = Vec::new();
+                    if data[E_KEY] != Abs::Null {
+                        kr.push(("key".to_string(), mat(&data[E_KEY])));
+                    }
+                    if data[E_REF] != Abs::Null {
+                        kr.push(("ref".to_string(), mat(&data[E_REF])));
+                    }
+                    let (empty, keyref) = (self.aux_var(53, addr, 1), self.aux_var(53, addr, 2));
+                    pre.push(Op::NewObject { dst: empty, fields: vec![] });
+                    pre.push(Op::NewObject { dst: keyref, fields: kr });
+                    let assign = RExpr::Get(Box::new(RExpr::Global("Object".into())), "assign".into());
+                    let config = RExpr::Call(Box::new(assign), vec![RExpr::Var(empty), p.clone(), RExpr::Var(keyref)]);
+                    return create(module, vec![ty, config]);
+                }
+                let Abs::Ref(p) = &data[E_PROPS] else { unreachable!("an element's props are an object it made or a runtime one") };
+                let Some(HeapObj::Object { props, .. }) = heap.get(p) else { unreachable!("an element's props are an object it made") };
+                let mut fields: Vec<(String, RExpr)> = Vec::new();
+                if data[E_KEY] != Abs::Null {
+                    fields.push(("key".into(), mat(&data[E_KEY])));
+                }
+                if data[E_REF] != Abs::Null {
+                    fields.push(("ref".into(), mat(&data[E_REF])));
+                }
+                let mut children: Vec<RExpr> = Vec::new();
+                for pr in props.iter() {
+                    let PVal::Data(v) = &pr.val else { unreachable!("an element's props are data properties") };
+                    if pr.key == "children" {
+                        match (v, &data[E_SPREAD]) {
+                            (Abs::Ref(c), Abs::Bool(true)) => {
+                                let Some(HeapObj::Array(arr)) = heap.get(c) else { unreachable!("spread children are an array") };
+                                for e in arr.elems.iter() {
+                                    children.push(mat(e));
+                                }
+                            }
+                            _ => children.push(mat(v)),
+                        }
+                    } else {
+                        fields.push((pr.key.clone(), mat(v)));
+                    }
+                }
+                let config = if fields.is_empty() {
+                    RExpr::Null
+                } else {
+                    let c = self.aux_var(53, addr, 0);
+                    pre.push(Op::NewObject { dst: c, fields });
+                    RExpr::Var(c)
+                };
+                let mut args = vec![ty, config];
+                args.extend(children);
+                create(module, args)
+            }
+            k => unreachable!("not a React model value: {k}"),
+        }
+    }
+
+    /// A call this module makes (`createElement`, a model decision); `None`
+    /// for any other call.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn react_call(&self, s: &mut State, callee: &Abs, args: &[Abs], pc: usize, out: &mut Vec<Op>, ret: RetMode) -> Option<Step<Js>> {
+        let react = self.react.as_ref()?;
+        let Abs::Ref(a) = callee else { return None };
+        let v = match &s.heap[a] {
+            HeapObj::Builtin { kind, data } if kind == CREATE_ELEMENT => {
+                let module = data[0].clone();
+                self.create_element(s, module, args)?
+            }
+            HeapObj::Closure { fid, .. } => match react.model_fn(*fid)? {
+                IS_ARRAY => Abs::Bool(matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Array(_))))),
+                // (An element or array of the specializer's: one to render.)
+                IS_STATIC => Abs::Bool(
+                    Js::is_element(&s.heap, args.first()) || matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Array(_)))),
+                ),
+                INLINABLE => Abs::Bool(self.inlinable(s, args.first())),
+                RENDERABLE => {
+                    let r = Js::renderable(&s.heap, args.first().unwrap_or(&Abs::Undef), 0);
+                    if r {
+                        react.inlined.set(react.inlined.get() + 1);
+                    }
+                    Abs::Bool(r)
+                }
+                HAS_CHILDREN => Abs::Bool(match args.first() {
+                    Some(e) if Js::is_element(&s.heap, Some(e)) => {
+                        let Abs::Ref(e) = e else { unreachable!() };
+                        let HeapObj::Builtin { data, .. } = &s.heap[e] else { unreachable!() };
+                        matches!(&data[E_PROPS], Abs::Ref(p) if s.heap[p].own("children").is_some())
+                    }
+                    _ => false,
+                }),
+                WITH_CHILDREN => {
+                    let (Some(Abs::Ref(e)), Some(c)) = (args.first(), args.get(1)) else { unreachable!("__pe_react_with_children(element, children)") };
+                    let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!("__pe_react_with_children of an element") };
+                    let Abs::Ref(p) = &data[E_PROPS] else { unreachable!() };
+                    let mut props = s.heap[p].clone();
+                    if let HeapObj::Object { props, .. } = &mut props {
+                        for pr in props.iter_mut() {
+                            if pr.key == "children" {
+                                pr.val = PVal::Data(c.clone());
+                            }
+                        }
+                    }
+                    let np = s.alloc(props);
+                    let mut nd = data.to_vec();
+                    nd[E_PROPS] = Abs::Ref(np);
+                    // (Children a model array: rebuilt as arguments when
+                    // they were.)
+                    if !matches!(c, Abs::Ref(x) if matches!(s.heap.get(x), Some(HeapObj::Array(_)))) {
+                        nd[E_SPREAD] = Abs::Bool(false);
+                    }
+                    Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+                }
+                ROOT => return Some(self.call_root(s, args, pc, out, ret)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        s.top_mut().pc += 1;
+        self.finish_call(s, v, Abs::Undef, ret, pc, out);
+        Some(Step::Continue)
+    }
+
+    /// A value a function component may return, known to be one React
+    /// renders as is: an element, a string or number, a boolean or `null`
+    /// (nothing), or an array of such. Not `undefined` (React throws), nor an
+    /// object with a `render` method (a factory component's instance), nor a
+    /// runtime value.
+    fn renderable(heap: &Heap, v: &Abs, depth: usize) -> bool {
+        match v {
+            Abs::Str(_) | Abs::Num(_) | Abs::Bool(_) | Abs::Null => true,
+            Abs::Ref(a) => match heap.get(a) {
+                Some(HeapObj::Builtin { kind, .. }) => kind == ELEMENT,
+                Some(HeapObj::Array(arr)) => depth < 64 && arr.holes.is_empty() && arr.props.is_empty() && arr.elems.iter().all(|e| *e == Abs::Undef || Js::renderable(heap, e, depth + 1)),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_element(heap: &Heap, v: Option<&Abs>) -> bool {
+        matches!(v, Some(Abs::Ref(e)) if matches!(heap.get(e), Some(HeapObj::Builtin { kind, .. }) if kind == ELEMENT))
+    }
+
+    /// The function component an element's type is, when its code is known
+    /// and React's contract lets its rendering be its call: a plain function
+    /// (not a class, generator or async function, not reading `arguments`,
+    /// of one parameter at most: React's legacy context is not modeled)
+    /// whose object holds only what it was made with, and the element has no
+    /// key and no ref.
+    fn inlinable(&self, s: &State, e: Option<&Abs>) -> bool {
+        // (Not on a path a dynamic branch chose: renders taking other paths
+        // would have other components where this one renders, which its
+        // rendering in place would hide from React's reconciliation.)
+        if s.path_branched {
+            return false;
+        }
+        let Some(Abs::Ref(e)) = e else { return false };
+        let Some(HeapObj::Builtin { kind, data }) = s.heap.get(e) else { return false };
+        if kind != ELEMENT || data[E_KEY] != Abs::Null || data[E_REF] != Abs::Null {
+            return false;
+        }
+        let Some(fid) = self.plain_function(s, &data[E_TYPE]) else { return false };
+        matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Arrow)
+            && !self.is_async[fid]
+            && self.arguments_slot[fid].is_none()
+            && self.nparams[fid] <= 1
+    }
+
+    /// The source function `t` is, when its code is known and its object
+    /// holds only what it was made with (no `defaultProps`, no class
+    /// prototype): a modeled closure, or a runtime function of known code
+    /// (`facts::KnownFn::as_made`).
+    fn plain_function(&self, s: &State, t: &Abs) -> Option<usize> {
+        match t {
+            Abs::Ref(a) => match s.heap.get(a)? {
+                HeapObj::Closure { fid, props, known: true, ident: None, .. } => {
+                    let own_proto = self.own_prototype(*a, &s.heap, WRITABLE);
+                    let plain = props.iter().all(|p| p.key == "prototype" && own_proto.is_some_and(|p| matches!(&s.heap[&p], HeapObj::Object { props, .. } if props.len() == 1)));
+                    plain.then_some(*fid)
+                }
+                _ => None,
+            },
+            Abs::Dyn(RExpr::Var(v)) => {
+                let kf = s.facts.get(v)?.callee.clone()?;
+                kf.as_made.then_some(kf.fid)
+            }
+            _ => None,
+        }
+    }
+
+    /// `React.createElement(type, config, ...children)` as an element, when
+    /// what it does is known (see the module comment); `None` otherwise.
+    fn create_element(&self, s: &mut State, module: Abs, args: &[Abs]) -> Option<Abs> {
+        let ty = args.first().cloned().unwrap_or(Abs::Undef);
+        // A type known to have no `defaultProps`: a host component's name,
+        // `React.Fragment`, or a function component as made.
+        let Abs::Ref(m) = &module else { return None };
+        let fragment = match (&ty, &s.heap[m]) {
+            (Abs::Dyn(RExpr::Get(b, k)), HeapObj::Builtin { data, .. }) => **b == module_value(data) && matches!(k.as_str(), "Fragment" | "StrictMode"),
+            _ => false,
+        };
+        if !(matches!(ty, Abs::Str(_)) || fragment || self.plain_function(s, &ty).is_some()) {
+            return None;
+        }
+        let mut key = Abs::Null;
+        let mut r = Abs::Null;
+        let mut props: Vec<Prop> = Vec::new();
+        match args.get(1).cloned().unwrap_or(Abs::Undef) {
+            Abs::Null | Abs::Undef => {}
+            Abs::Ref(c) => {
+                let HeapObj::Object { props: cp, proto, class: ObjClass::Ordinary } = s.heap.get(&c)? else { return None };
+                if *proto != INTRINSIC_PROTO {
+                    return None;
+                }
+                for p in cp.iter() {
+                    let PVal::Data(v) = &p.val else { return None };
+                    if p.attrs & ENUMERABLE == 0 {
+                        continue;
+                    }
+                    match p.key.as_str() {
+                        // (`'' + key`: a static key only.)
+                        "key" => match v {
+                            Abs::Undef => {}
+                            Abs::Str(_) => key = v.clone(),
+                            Abs::Num(n) => key = Abs::Str(n.to_js_string()),
+                            _ => return None,
+                        },
+                        "ref" => {
+                            if *v != Abs::Undef {
+                                r = v.clone();
+                            }
+                        }
+                        "__self" | "__source" => {}
+                        _ => props.push(Prop::data(p.key.clone(), v.clone())),
+                    }
+                }
+            }
+            _ => return None,
+        }
+        let children = &args[args.len().min(2)..];
+        let spread = children.len() > 1;
+        match children.len() {
+            0 => {}
+            1 => {
+                props.retain(|p| p.key != "children");
+                props.push(Prop::data("children".into(), children[0].clone()));
+            }
+            _ => {
+                let arr = s.alloc(HeapObj::Array(ArrayObj { elems: children.iter().cloned().collect(), props: Vec::new(), holes: Default::default() }));
+                props.retain(|p| p.key != "children");
+                props.push(Prop::data("children".into(), Abs::Ref(arr)));
+            }
+        }
+        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
+        let data = vec![module, ty, key, r, Abs::Ref(p), Abs::Bool(spread)];
+        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })))
+    }
+
+    /// `__pe_react_root(props, context)` in a root's model body: the root
+    /// function called with them, its code run here whatever it does (see
+    /// `Js::react_root_fn`).
+    fn call_root(&self, s: &mut State, args: &[Abs], pc: usize, out: &mut Vec<Op>, ret: RetMode) -> Step<Js> {
+        let rfid = self.react_building.get().expect("__pe_react_root runs only in a root's model body");
+        let me = Abs::Dyn(RExpr::Var(root_self_var(rfid)));
+        let callee = self.known_callee(s, me);
+        s.top_mut().ostack.push(callee);
+        s.top_mut().ostack.extend(args.iter().cloned());
+        let saved = self.probing_known_call.replace(true);
+        let step = self.do_call(s, args.len(), pc, out, Abs::Undef, ret, Abs::Undef);
+        self.probing_known_call.set(saved);
+        step
+    }
+
+    /// `__optimizeReactComponentTree(root)`: `root` is a component tree's
+    /// root.
+    pub(super) fn react_mark_root(&self, s: &State, args: &[Abs]) {
+        let Some(react) = &self.react else { return };
+        if let Some(Abs::Ref(a)) = args.first() {
+            if let Some(HeapObj::Closure { fid, ident: None, .. }) = s.heap.get(a) {
+                react.roots.borrow_mut().insert(*fid);
+            }
+        }
+    }
+
+    /// The residual function of a root's closure (`fid`, captures as
+    /// `forms`): `__pe_react_render`'s code, the root's code run on the
+    /// props React passes (see the module comment); `None` for a function
+    /// that is no root, or whose model body needed the root function as a
+    /// value.
+    pub(super) fn react_root_fn(&self, fid: usize, forms: &[CapForm]) -> Option<usize> {
+        let react = self.react.as_ref()?;
+        if !react.roots.borrow().contains(&fid) || react.refused.borrow().contains(&fid) || self.react_building.get().is_some() {
+            return None;
+        }
+        // (Not a function whose code the model body cannot run as the root:
+        // see `inlinable`.)
+        if !matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Arrow) || self.is_async[fid] || self.arguments_slot[fid].is_some() {
+            return None;
+        }
+        let key = (fid, forms.to_vec());
+        if let Some(&r) = self.react_root_memo.borrow().get(&key) {
+            return Some(r);
+        }
+        let rfid = self.residual_fns.borrow().len();
+        self.react_building.set(Some(rfid));
+        let render = if self.nparams[fid] <= 1 { react.model[RENDER1] } else { react.model[RENDER] };
+        let before = react.inlined.get();
+        let made = self.make_model_body_fn(fid, rfid, forms, render, root_self_var(rfid));
+        self.react_building.set(None);
+        // (A body that rendered no component in place is no better than the
+        // root's own: the root is then made as any closure.)
+        if !made || react.inlined.get() == before {
+            react.refused.borrow_mut().insert(fid);
+            return None;
+        }
+        self.react_root_memo.borrow_mut().insert(key, rfid);
+        Some(rfid)
+    }
+}
