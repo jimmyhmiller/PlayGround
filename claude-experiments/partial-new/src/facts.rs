@@ -420,6 +420,25 @@ pub fn info_of(e: &RExpr, lookup: Lookup, typed_fns: &[&str]) -> Info {
             }
             Info::top()
         }
+        // A string's length: at least its known part's.
+        RExpr::Get(o, k) if k == "length" && info_of(o, lookup, typed_fns).types == T_STR => {
+            fn min_len(e: &RExpr, lookup: Lookup, typed_fns: &[&str]) -> f64 {
+                match e {
+                    RExpr::Str(s) => s.encode_utf16().count() as f64,
+                    RExpr::Bin(Bop::Add, a, b) if info_of(e, lookup, typed_fns).types == T_STR => {
+                        let part = |x: &RExpr| match info_of(x, lookup, typed_fns).types {
+                            T_STR => min_len(x, lookup, typed_fns),
+                            // (A number, boolean, null or undefined prints as at least one character.)
+                            t if t & !(T_NUM | T_BOOL | T_NULL | T_UNDEF) == 0 => 1.0,
+                            _ => 0.0,
+                        };
+                        part(a) + part(b)
+                    }
+                    _ => 0.0,
+                }
+            }
+            Info { lo: Bound::incl(min_len(o, lookup, typed_fns)), nan: false, ..Info::of_types(T_NUM) }
+        }
         RExpr::New(..) | RExpr::ArrayLit(_) | RExpr::ObjectLit(_) | RExpr::RegexLit(..) => {
             Info { truthy: Some(true), ..Info::of_types(T_OBJ) }
         }

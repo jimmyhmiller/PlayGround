@@ -3493,7 +3493,12 @@ impl Js {
         crate::inline::hoist_common_prefix(main);
         crate::inline::inline_temps(main, &keep);
         crate::inline::fold_global_base(main, &keep);
-        if crate::inline::fold_literals(main, &keep) {
+        // (Until nothing more folds: a value folded to a literal may then be
+        // propagated.)
+        for _ in 0..4 {
+            if !crate::inline::fold_literals(main, &keep) {
+                break;
+            }
             crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
             crate::inline::inline_temps(main, &keep);
         }
@@ -3511,7 +3516,10 @@ impl Js {
             crate::inline::hoist_common_prefix(&mut rf.body);
             crate::inline::inline_temps(&mut rf.body, &keep);
             crate::inline::fold_global_base(&mut rf.body, &keep);
-            if crate::inline::fold_literals(&mut rf.body, &keep) {
+            for _ in 0..4 {
+                if !crate::inline::fold_literals(&mut rf.body, &keep) {
+                    break;
+                }
                 crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
                 crate::inline::inline_temps(&mut rf.body, &keep);
             }
@@ -3807,6 +3815,21 @@ impl Js {
             if self.intrinsics.contains(&g.as_str()) {
                 return false;
             }
+        }
+        // (A standard built-in cannot throw on reading only while the program
+        // changes nothing of it, a getter put in its place included: an
+        // assumption, recorded, for every one the expression reads.)
+        let mut replaced = false;
+        visit_rexpr(e, &mut |x| {
+            if let RExpr::Global(g) = x {
+                let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
+                if crate::pristine::BUILTIN_GLOBALS.contains(&head.as_str()) && !self.pristine(&head) {
+                    replaced = true;
+                }
+            }
+        });
+        if replaced {
+            return true;
         }
         if let RExpr::Get(c, k) = e {
             if let (RExpr::Global(g), "prototype") = (&**c, k.as_str()) {
@@ -4797,7 +4820,7 @@ fn is_typed_view(heap: &Heap, addr: usize) -> bool {
 /// `typeof` of the standard built-in global `g`.
 fn builtin_typeof(g: &str) -> Option<&'static str> {
     match g {
-        "JSON" | "Math" | "Intl" | "Atomics" | "Reflect" => Some("object"),
+        "JSON" | "Math" | "Intl" | "Atomics" | "Reflect" | "console" => Some("object"),
         "Infinity" | "NaN" => Some("number"),
         "undefined" => Some("undefined"),
         g if crate::pristine::BUILTIN_GLOBALS.contains(&g) => Some("function"),
@@ -9994,6 +10017,29 @@ impl Js {
                         self.pending_fixed.borrow_mut().insert(*v, fixed);
                     }
                     args[0] = Abs::Dyn(r);
+                }
+            }
+        }
+        // `console.log(...)` (an unmodified console) of values that print
+        // without running code (primitives): it only writes output, so
+        // nothing of the program's state is touched.
+        if let Abs::Dyn(RExpr::Get(ob, m)) = &callee {
+            if matches!(&**ob, RExpr::Global(g) if g == "console")
+                && matches!(m.as_str(), "log" | "info" | "warn" | "error" | "debug")
+                && self.pristine("console")
+                && !self.facts_off
+            {
+                let printable = |v: &Abs| match v {
+                    Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => true,
+                    Abs::Dyn(_) => self.info_abs(s, v).is_some_and(|i| i.types & (crate::facts::T_OBJ | crate::facts::T_FUNC) == 0),
+                    Abs::Ref(_) => false,
+                };
+                if args.iter().all(printable) {
+                    let rargs: Vec<RExpr> = args.iter().map(|a| a.to_rexpr()).collect();
+                    out.push(Op::Effect(RExpr::Call(Box::new(callee.to_rexpr()), rargs)));
+                    s.top_mut().pc += 1;
+                    self.finish_call(s, Abs::Undef, Abs::Undef, ret, pc, out);
+                    return Step::Continue;
                 }
             }
         }
@@ -15262,6 +15308,30 @@ fn same_but_facts(a: &State, b: &State) -> bool {
     let mut a2 = a.clone();
     a2.facts = b.facts.clone();
     a2 == *b || canonicalize_state(&a2) == canonicalize_state(b)
+}
+
+/// Call `f` on `e` and every expression inside it.
+fn visit_rexpr(e: &RExpr, f: &mut dyn FnMut(&RExpr)) {
+    f(e);
+    match e {
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
+            visit_rexpr(a, f);
+            visit_rexpr(b, f);
+        }
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) | RExpr::OwnMember { obj: o, .. } => visit_rexpr(o, f),
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter().for_each(|x| visit_rexpr(x, f)),
+        RExpr::Call(c, xs) | RExpr::New(c, xs) => {
+            visit_rexpr(c, f);
+            xs.iter().for_each(|x| visit_rexpr(x, f));
+        }
+        RExpr::BoundMethod { func, recv } => {
+            visit_rexpr(func, f);
+            visit_rexpr(recv, f);
+        }
+        RExpr::ObjectLit(fs) => fs.iter().for_each(|(_, x)| visit_rexpr(x, f)),
+        RExpr::ClassSrc { parent: Some(p), .. } => visit_rexpr(p, f),
+        _ => {}
+    }
 }
 
 /// The variables `op` assigns, including inside a residual `try`'s parts.

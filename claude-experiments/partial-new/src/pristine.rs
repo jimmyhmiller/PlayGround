@@ -36,6 +36,7 @@ pub const BUILTIN_GLOBALS: &[&str] = &[
     "Float64Array", "Uint8ClampedArray", "BigUint64Array", "BigInt64Array", "DataView", "Map", "BigInt", "Set",
     "WeakMap", "WeakSet", "WeakRef", "Proxy", "Reflect", "decodeURI", "decodeURIComponent", "encodeURI",
     "encodeURIComponent", "escape", "unescape", "eval", "isFinite", "isNaN", "TextDecoder", "TextEncoder",
+    "console",
 ];
 
 /// Names of the global object itself.
