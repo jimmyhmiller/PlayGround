@@ -260,7 +260,14 @@ pub fn program_to_js(
         // (Not one passed only some of its captures: its source takes them all.)
         // (A capture passed as its final cell's value is, in the source, a
         // variable read as is: nothing writes it again.)
-        let from_source = if rf.used_as_value && rf.ncaptured > 0 && !flat_refs.contains(&rfid) && rf.cap_keep.is_none() {
+        // (Nor one passed values besides its captures: see
+        // `ResidualFn::imports`; unless it reads none of them.)
+        let own = rf.unboxed.len();
+        let as_source_takes = match &rf.cap_keep {
+            None => rf.imports == 0,
+            Some(keep) => own > 0 && keep.len() == own + rf.imports && keep[..own].iter().all(|k| *k) && keep[own..].iter().all(|k| !*k),
+        };
+        let from_source = if rf.used_as_value && rf.ncaptured > 0 && !flat_refs.contains(&rfid) && as_source_takes {
             src.and_then(|src| {
                 if !rf.unboxed.iter().any(|u| *u) {
                     return crate::source_mode::factory(rfid, &rf.js_name, src);

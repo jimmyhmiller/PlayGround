@@ -55,6 +55,25 @@ impl Bound {
     }
 }
 
+/// The function a runtime value is: its code (`fid`) and what its closure
+/// captured, each a runtime expression. A function's code and captures never
+/// change, so a call of the value can run that code (see `Js::known_callee`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub struct KnownFn {
+    pub fid: usize,
+    pub caps: Vec<KnownCap>,
+}
+
+/// One capture of a `KnownFn`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum KnownCap {
+    /// The value captured.
+    Value(RExpr),
+    /// A variable's final cell (`ObjClass::FinalCell`), holding this value
+    /// for good; the cell itself is no runtime object the value names.
+    FinalCell(RExpr),
+}
+
 /// What is known about one runtime value.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Info {
@@ -80,11 +99,13 @@ pub struct Info {
     /// until something may change them: the value of `v.k` (code that may
     /// write it drops it; see `Js::freeze_readers`).
     pub props: Vec<(String, Info)>,
+    /// The function the value is, when known.
+    pub callee: Option<std::rc::Rc<KnownFn>>,
 }
 
 impl Info {
     pub fn top() -> Info {
-        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None, fixed: Vec::new(), props: Vec::new() }
+        Info { types: T_ALL, lo: None, hi: None, nan: true, truthy: None, eq: None, ne: Vec::new(), cases: None, fixed: Vec::new(), props: Vec::new(), callee: None }
     }
 
     fn of_types(types: u16) -> Info {
@@ -165,6 +186,7 @@ impl Info {
                 .iter()
                 .filter_map(|(k, i)| o.props.iter().find(|(k2, _)| k2 == k).map(|(_, j)| (k.clone(), i.join(j))))
                 .collect(),
+            callee: if self.callee == o.callee { self.callee.clone() } else { None },
         }
     }
 
