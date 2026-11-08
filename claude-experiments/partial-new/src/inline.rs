@@ -34,6 +34,13 @@ pub fn inline_temps(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
     inline_program(prog, keep, &defs, &mut uses);
 }
 
+/// The variables `prog` reads (anywhere, nested programs included).
+pub fn used_vars(prog: &Program<Op, Cond>) -> HashSet<usize> {
+    let (mut defs, mut uses) = (HashMap::new(), HashMap::new());
+    count_program(prog, &mut defs, &mut uses);
+    uses.into_keys().collect()
+}
+
 fn count_program(prog: &Program<Op, Cond>, defs: &mut HashMap<usize, usize>, uses: &mut HashMap<usize, usize>) {
     for b in &prog.blocks {
         for op in &b.ops {

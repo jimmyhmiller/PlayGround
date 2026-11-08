@@ -339,6 +339,9 @@ pub struct FuncDef {
     /// source when the class is as its definition left it (see
     /// `Instr::MarkClass`).
     pub class_source: bool,
+    /// Per capture: it is a variable's `{value}` cell (made by the
+    /// lowering; reading its `value` runs nothing and cannot throw).
+    pub cell_captures: Vec<bool>,
     pub kind: FnKind,
     /// An async function (or async arrow or method): calls of it are never
     /// inlined, its body is a residual `async` function.
@@ -2911,6 +2914,15 @@ pub struct Js {
     /// Residual temps known to hold objects (results of `new`,
     /// `Object.create`): a coercion of one can run user code (`valueOf`).
     object_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Residual variables holding a variable's `{value}` cell (a residual
+    /// function's capture of one): reading their `value` runs nothing.
+    cell_vars: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Residual functions whose bodies are being built, and those a closure
+    /// was made of meanwhile (they take all their captures).
+    building_fns: std::cell::RefCell<std::collections::HashSet<usize>>,
+    referenced_building: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Per function: `FuncDef::cell_captures`.
+    fn_cell_captures: Vec<Vec<bool>>,
     /// Escape variables that may hold a primitive: a choice with a
     /// primitive side materialized (any other escape variable holds an
     /// object).
@@ -3140,6 +3152,10 @@ pub struct ResidualFn {
     /// The residual variables bound to its parameters, in order: the
     /// `ncaptured` captures, then the `nparams` parameters.
     pub param_vars: Vec<usize>,
+    /// Which of the source function's captures it takes, when its body
+    /// reads only some (`ncaptured` counts those): a closure made of it
+    /// passes only these. `None`: all.
+    pub cap_keep: Option<Vec<bool>>,
     pub body: Program<Op, Cond>,
     /// The function's JS `name` (what `f.name` reads in the original).
     pub js_name: String,
@@ -3587,6 +3603,10 @@ impl Js {
             entry_name: program.iter().find_map(|f| f.script_entry.clone()).unwrap_or_else(|| "main".to_string()),
             object_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             maybe_primitive_escapes: std::cell::RefCell::new(std::collections::HashSet::new()),
+            cell_vars: std::cell::RefCell::new(std::collections::HashSet::new()),
+            building_fns: std::cell::RefCell::new(std::collections::HashSet::new()),
+            referenced_building: std::cell::RefCell::new(std::collections::HashSet::new()),
+            fn_cell_captures: program.iter().map(|f| f.cell_captures.clone()).collect(),
             symbol_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_class_source: program.iter().map(|f| f.class_source).collect(),
             pending_proto: std::cell::Cell::new(None),
@@ -3820,6 +3840,7 @@ impl Js {
             nparams: self.nparams[fid],
             param_vars,
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
+            cap_keep: None,
             js_name: self.names[fid].clone(),
             js_length: self.lengths[fid],
             kind: self.fn_kinds[fid],
@@ -3839,7 +3860,14 @@ impl Js {
         for i in 0..ncap {
             locals[i] = match statics.get(i) {
                 Some(Some(v)) => v.clone(),
-                _ => Abs::Dyn(RExpr::Var(Js::residual_cap_var(rfid, i))),
+                _ => {
+                    // (A capture that is a variable's cell: see
+                    // `FuncDef::cell_captures`.)
+                    if self.fn_cell_captures[fid].get(i).copied().unwrap_or(false) {
+                        self.cell_vars.borrow_mut().insert(Js::residual_cap_var(rfid, i));
+                    }
+                    Abs::Dyn(RExpr::Var(Js::residual_cap_var(rfid, i)))
+                }
             };
         }
         for j in 0..nparams {
@@ -3903,15 +3931,46 @@ impl Js {
         let saved_halt = std::mem::take(&mut *self.halt_at.borrow_mut());
         let saved_try_stack = std::mem::take(&mut *self.residual_try_stack.borrow_mut());
         let saved_resid = self.in_residual_body.replace(true);
+        self.building_fns.borrow_mut().insert(rfid);
         let body = crate::engine::specialize(self, start);
+        self.building_fns.borrow_mut().remove(&rfid);
         self.in_residual_body.set(saved_resid);
         self.probing.set(saved_probing);
         self.try_taint.set(saved_taint);
         self.eager_stores.set(saved_eager);
         *self.halt_at.borrow_mut() = saved_halt;
         *self.residual_try_stack.borrow_mut() = saved_try_stack;
+        // The captures its body never reads are not passed to it (unless a
+        // closure of it was made while it was being built, with them all).
+        if ncap > 0 && self.args_var(fid, rfid).is_none() && !self.referenced_building.borrow().contains(&rfid) && std::env::var_os("PE_KEEP_CAPTURES").is_none() {
+            let used = crate::inline::used_vars(&body);
+            let keep: Vec<bool> = (0..ncap).map(|i| used.contains(&Js::residual_cap_var(rfid, i))).collect();
+            if keep.iter().any(|k| !k) {
+                let mut rfs = self.residual_fns.borrow_mut();
+                let rf = &mut rfs[rfid];
+                rf.ncaptured = keep.iter().filter(|k| **k).count();
+                rf.param_vars = (0..ncap)
+                    .filter(|i| keep[*i])
+                    .map(|i| residual_cap_var_id(rfid, i))
+                    .chain((0..nparams).map(|j| residual_param_var_id(rfid, j)))
+                    .collect();
+                rf.cap_keep = Some(keep);
+            }
+        }
         self.residual_fns.borrow_mut()[rfid].body = body;
         rfid
+    }
+
+    /// The captures to pass to a closure of residual function `rfid` (see
+    /// `ResidualFn::cap_keep`), of `captured`: whether each is passed.
+    fn caps_kept(&self, rfid: usize, n: usize) -> Vec<bool> {
+        if self.building_fns.borrow().contains(&rfid) {
+            self.referenced_building.borrow_mut().insert(rfid);
+        }
+        match &self.residual_fns.borrow()[rfid].cap_keep {
+            Some(keep) => keep.clone(),
+            None => vec![true; n],
+        }
     }
 
     /// A residual generator function that continues an activation of `fid`
@@ -3937,6 +3996,7 @@ impl Js {
             nparams: nslots + nostack,
             param_vars: param_vars.clone(),
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
+            cap_keep: None,
             js_name: self.names[fid].clone(),
             js_length: 0,
             kind: FnKind::Generator,
@@ -4065,6 +4125,12 @@ impl Js {
         if let RExpr::Get(c, k) = e {
             if let (RExpr::Global(g), "prototype") = (&**c, k.as_str()) {
                 if builtin_prototype_typeof(g).is_some() && self.pristine(g) {
+                    return false;
+                }
+            }
+            // (A variable's cell: its `value` is a data property.)
+            if let (RExpr::Var(v), "value") = (&**c, k.as_str()) {
+                if self.cell_vars.borrow().contains(v) {
                     return false;
                 }
             }
@@ -7529,12 +7595,15 @@ impl Js {
                     // function (constructors use `this`, so they must not inline).
                     Abs::Ref(addr) => match &s.heap[&addr] {
                         HeapObj::Closure { fid, captured, .. } => {
-                            let caps: Vec<RExpr> = captured
-                                .clone()
-                                .iter()
-                                .map(|c| self.materialize_value(c, &s.heap.clone(), out))
-                                .collect();
+                            let captured = captured.clone();
                             let rfid = self.residual_fn_for(*fid);
+                            let keep = self.caps_kept(rfid, captured.len());
+                            let caps: Vec<RExpr> = captured
+                                .iter()
+                                .zip(&keep)
+                                .filter(|(_, k)| **k)
+                                .map(|(c, _)| self.materialize_value(c, &s.heap.clone(), out))
+                                .collect();
                             RExpr::FnRef { rfid, caps }
                         }
                         _ => panic!("`new` of a non-function object"),
@@ -12169,9 +12238,11 @@ impl Js {
             // capture. (This is the self-modifying-bytecode bug in simple.js: a
             // loader closure decrypts the captured byte array, but the reader
             // re-materialized the undecrypted literal.)
-            let caps: Vec<RExpr> =
-                captured.iter().map(|c| self.operand_rexpr(s, c, &mut escaped, out)).collect();
+            // (Only the captures it reads: one it does not cannot change.)
             let rfid = self.residual_fn_for(fid);
+            let keep = self.caps_kept(rfid, captured.len());
+            let caps: Vec<RExpr> =
+                captured.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| self.operand_rexpr(s, c, &mut escaped, out)).collect();
             let this_r = match &this {
                 _ if self.fn_kinds[fid] == FnKind::Arrow => None,
                 Abs::Undef => None,
@@ -14124,8 +14195,11 @@ impl Js {
             HeapObj::Generator { frame: Some(f), state: GEN_START, .. } => {
                 let f = (**f).clone();
                 let rfid = self.residual_fn_for(f.func);
-                let n = self.ncaptured[f.func] + self.nparams[f.func];
-                let mut args: Vec<RExpr> = f.locals[..n].iter().map(|v| self.mat_inline(v, heap, out, seen)).collect();
+                let ncap = self.ncaptured[f.func];
+                let keep = self.caps_kept(rfid, ncap);
+                let n = ncap + self.nparams[f.func];
+                let mut args: Vec<RExpr> =
+                    f.locals[..n].iter().enumerate().filter(|(i, _)| *i >= ncap || keep[*i]).map(|(_, v)| self.mat_inline(v, heap, out, seen)).collect();
                 // (A generator capturing and reading `arguments` takes the
                 // activation's arguments object after its captures.)
                 if self.args_var(f.func, rfid).is_some() {
@@ -14208,9 +14282,11 @@ impl Js {
             }
             o @ HeapObj::Closure { fid, captured, once, .. } => {
                 let (o, fid, captured, once) = (o.clone(), *fid, captured.clone(), *once);
-                let caps: Vec<RExpr> =
-                    captured.iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
                 let rfid = self.residual_fn_for_closure(fid, &captured, once);
+                let keep = self.caps_kept(rfid, captured.len());
+                let caps: Vec<RExpr> =
+                    captured.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| self.mat_inline(c, heap, out, seen)).collect();
+                let captured: Vec<Abs> = captured.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c.clone()).collect();
                 self.residual_fns.borrow_mut()[rfid].used_as_value = true;
                 self.materialized_fids.borrow_mut().insert(fid);
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
@@ -14542,8 +14618,15 @@ impl Js {
             HeapObj::Generator { frame: Some(f), state: GEN_START, .. } => {
                 let f = (**f).clone();
                 let rfid = self.residual_fn_for(f.func);
-                let n = self.ncaptured[f.func] + self.nparams[f.func];
-                let mut args: Vec<RExpr> = f.locals[..n].iter().map(|v| self.mat_value(v, heap, shells, fills, seen)).collect();
+                let ncap = self.ncaptured[f.func];
+                let keep = self.caps_kept(rfid, ncap);
+                let n = ncap + self.nparams[f.func];
+                let mut args: Vec<RExpr> = f.locals[..n]
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i >= ncap || keep[*i])
+                    .map(|(_, v)| self.mat_value(v, heap, shells, fills, seen))
+                    .collect();
                 // (A generator capturing and reading `arguments` takes the
                 // activation's arguments object after its captures.)
                 if self.args_var(f.func, rfid).is_some() {
@@ -14650,6 +14733,10 @@ impl Js {
                 if self.fn_class_source[fid] && self.class_from_source(dst, addr, &o, fid, heap, shells, seen) {
                     return;
                 }
+                // (Only the captures its residual function reads.)
+                let rfid = self.residual_fn_for_closure(fid, &captured, once);
+                let keep = self.caps_kept(rfid, captured.len());
+                let captured: Vec<Abs> = captured.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c.clone()).collect();
                 // An ordinary function's own prototype is taken from it (see
                 // below): reserved before its captures, which may reach it,
                 // are materialized (unless an object they reach inherits from
@@ -14672,11 +14759,7 @@ impl Js {
                 if let Some(p) = reserved {
                     seen.insert(p, Js::escape_var(p));
                 }
-                let caps: Vec<RExpr> = captured
-                    .iter()
-                    .map(|c| self.mat_value(c, heap, shells, fills, seen))
-                    .collect();
-                let rfid = self.residual_fn_for_closure(fid, &captured, once);
+                let caps: Vec<RExpr> = captured.iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
                 self.residual_fns.borrow_mut()[rfid].used_as_value = true;
                 self.materialized_fids.borrow_mut().insert(fid);
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
@@ -17249,6 +17332,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17312,6 +17396,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17356,6 +17441,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17425,6 +17511,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17476,6 +17563,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17525,6 +17613,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17571,6 +17660,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17588,6 +17678,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17616,6 +17707,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17663,6 +17755,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17717,6 +17810,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17734,6 +17828,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17767,6 +17862,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17910,6 +18006,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,
@@ -17990,6 +18087,7 @@ mod tests {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: vec![],
             kind: FnKind::Normal,
             is_async: false,
             strict: false,

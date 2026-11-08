@@ -717,6 +717,7 @@ impl Compiler {
                 script_globals: if self.decls[i].module_body.is_some() { std::mem::take(&mut self.script_decls) } else { vec![] },
                 script_entry: if self.decls[i].module_body.is_some() { self.script_entry.clone() } else { None },
                 class_source: false,
+                cell_captures: vec![],
                 kind: if self.decls[i].function.as_ref().is_some_and(|f| f.is_generator) {
                     FnKind::Generator
                 } else {
@@ -2672,6 +2673,7 @@ impl Compiler {
             script_globals: vec![],
             script_entry: None,
             class_source: false,
+            cell_captures: captures.iter().zip(&capture_mapped).map(|((_, boxed), m)| *boxed && m.is_none()).collect(),
             kind,
             is_async: opts.is_async,
             strict: ctx.strict,

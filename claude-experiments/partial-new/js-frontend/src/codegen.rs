@@ -257,7 +257,8 @@ pub fn program_to_js(
         // its source: see `FnSource::rerun`.)
         let forced = src.is_some_and(|src| src.rerun);
         // A closure used only as a value can be its original source instead.
-        let from_source = if rf.used_as_value && rf.ncaptured > 0 && !flat_refs.contains(&rfid) {
+        // (Not one passed only some of its captures: its source takes them all.)
+        let from_source = if rf.used_as_value && rf.ncaptured > 0 && !flat_refs.contains(&rfid) && rf.cap_keep.is_none() {
             src.and_then(|src| crate::source_mode::factory(rfid, &rf.js_name, src))
         } else {
             None
