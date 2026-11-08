@@ -737,20 +737,41 @@ fn string_pool(progs: &[&Program<Op, Cond>]) -> Vec<String> {
     for p in progs {
         for_each_program_expr(p, &mut |e| collect(e, &mut values));
     }
-    let mut candidates: Vec<String> = values.iter().filter(|v| v.chars().count() >= MIN_POOLED).cloned().collect();
+    // (Only a value as long as a candidate can hold it: the long values,
+    // each counted once with how often it occurs.)
+    let mut long: HashMap<&str, usize> = HashMap::new();
+    for v in &values {
+        if v.chars().count() >= MIN_POOLED {
+            *long.entry(v.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut candidates: Vec<&str> = long.keys().copied().collect();
     candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    candidates.dedup();
     let mut pool: Vec<String> = Vec::new();
     for c in candidates {
-        if pool.iter().any(|p| p.contains(c.as_str()) || c.contains(p.as_str())) {
+        if pool.iter().any(|p| p.contains(c) || c.contains(p.as_str())) {
             continue;
         }
-        let occurrences: usize = values.iter().map(|v| v.matches(c.as_str()).count()).sum();
+        let finder = memchr::memmem::Finder::new(c.as_bytes());
+        // (Occurrences as `str::matches` counts them: not overlapping.)
+        let occurrences: usize = long.iter().map(|(v, n)| n * non_overlapping(&finder, v.as_bytes(), c.len())).sum();
         if occurrences >= 2 {
-            pool.push(c);
+            pool.push(c.to_string());
         }
     }
     pool
+}
+
+/// How many times `finder`'s needle (`len` bytes) occurs in `hay`, none
+/// overlapping another (as `str::matches` counts them).
+fn non_overlapping(finder: &memchr::memmem::Finder, hay: &[u8], len: usize) -> usize {
+    let mut n = 0;
+    let mut at = 0;
+    while let Some(i) = finder.find(&hay[at..]) {
+        n += 1;
+        at += i + len;
+    }
+    n
 }
 
 /// A string value as source: a literal, or `"u".repeat(n)` for a long one

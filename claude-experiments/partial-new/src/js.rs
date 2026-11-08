@@ -1531,6 +1531,11 @@ struct Frame {
     /// In a running generator activation, its generator object (where a
     /// `yield` suspends it and a `return` completes it); otherwise `undefined`.
     generator: std::rc::Rc<Abs>,
+    /// The pc its dead locals were last cleared at (`Js::clear_dead`), or
+    /// `usize::MAX`. An activation at that pc has run nothing since: its
+    /// pc moves on as it runs, and comes back to one only by a jump, which
+    /// clears it. Not part of the frame's identity.
+    cleared_at: usize,
 }
 
 /// `undefined`, shared (a frame's `new.target` and generator mostly are).
@@ -5185,6 +5190,7 @@ impl Js {
                 // The runtime `new.target` meta-property.
                 new_target: std::rc::Rc::new(Abs::Dyn(RExpr::Global("new.target".to_string()))),
                 generator: rc_undef(),
+                cleared_at: usize::MAX,
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -5380,6 +5386,7 @@ impl Js {
                 ret: RetMode::Value,
                 new_target: rc_undef(),
                 generator: rc_undef(),
+                cleared_at: usize::MAX,
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -5695,6 +5702,7 @@ impl Js {
                 ret: RetMode::Value,
                 new_target: rc_undef(),
                 generator: rc_undef(),
+                cleared_at: usize::MAX,
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -14040,6 +14048,7 @@ impl Js {
                 ret: RetMode::Value,
                 new_target: rc_undef(),
                 generator: rc_undef(),
+                cleared_at: usize::MAX,
             };
             let g = s.alloc(HeapObj::Generator { frame: Some(Box::new(frame)), state: GEN_START, func: fid });
             self.creation_pc.borrow_mut().insert(g, pc);
@@ -14059,6 +14068,7 @@ impl Js {
             ret,
             new_target: std::rc::Rc::new(new_target),
             generator: rc_undef(),
+            cleared_at: usize::MAX,
         });
         Step::Continue
     }
@@ -17833,7 +17843,7 @@ impl Js {
         {
             s.top_mut().pc = target;
             prune_joins(s);
-            self.clear_dead(s);
+            self.clear_dead_moved(s);
             self.passed_leader.set(Some(target));
             return Step::Continue;
         }
@@ -18521,12 +18531,27 @@ impl Js {
     /// `undefined`. Sound because a dead slot is overwritten before any read.
     fn clear_dead(&self, s: &mut State) {
         for f in s.frames.iter_mut() {
-            for slot in 0..f.locals.len() {
-                if !self.is_live(f.func, f.pc, slot) {
-                    f.locals[slot] = Abs::Undef;
-                }
+            self.clear_dead_frame(f);
+        }
+    }
+
+    /// `clear_dead` of the activations that ran since they were cleared
+    /// (`Frame::cleared_at`): the same state.
+    fn clear_dead_moved(&self, s: &mut State) {
+        for f in s.frames.iter_mut() {
+            if f.cleared_at != f.pc {
+                self.clear_dead_frame(f);
             }
         }
+    }
+
+    fn clear_dead_frame(&self, f: &mut Frame) {
+        for slot in 0..f.locals.len() {
+            if !self.is_live(f.func, f.pc, slot) {
+                f.locals[slot] = Abs::Undef;
+            }
+        }
+        f.cleared_at = f.pc;
     }
 
     fn stable_id(&self, func: usize, slot: usize) -> usize {
@@ -19208,6 +19233,7 @@ fn canonicalize_state(s: &State) -> State {
             ret: f.ret,
             new_target: if remap(&f.new_target) == *f.new_target { f.new_target.clone() } else { std::rc::Rc::new(remap(&f.new_target)) },
             generator: if remap(&f.generator) == *f.generator { f.generator.clone() } else { std::rc::Rc::new(remap(&f.generator)) },
+            cleared_at: f.cleared_at,
         })
         .collect();
     State {

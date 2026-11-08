@@ -2134,13 +2134,22 @@ impl Js {
     /// residual function, and each component it rendered in place once: its
     /// residual function knowing nothing of its captures (a simple class's
     /// methods'), its making and its static properties.
+    ///
+    /// (Only as far as it takes to tell which is larger: the code replaced
+    /// is summed until it is at least the model body's, the rest then left
+    /// unmeasured; `plain` is then that partial sum.)
     fn react_root_sizes(&self, fid: usize, forms: &[CapForm], rfid: usize) -> (usize, usize) {
         let react = self.react.as_ref().expect("--react");
         let hoisted: usize = react.hoists.borrow().get(&rfid).map_or(0, |hs| hs.iter().map(HoistElem::bytes).sum());
         let model = self.output_bytes(rfid) + hoisted;
         let mut plain = self.residual_bytes(fid, forms);
-        let rendered: Vec<(usize, usize)> = react.rendered.borrow().iter().map(|(f, b)| (*f, *b)).collect();
+        let mut rendered: Vec<(usize, usize)> = react.rendered.borrow().iter().map(|(f, b)| (*f, *b)).collect();
+        // (In a fixed order: which are measured must not vary.)
+        rendered.sort_unstable();
         for (f, statics) in rendered {
+            if plain >= model {
+                break;
+            }
             // (A class's methods; and its constructor, when it uses `this`:
             // one a first render mounts.)
             let fns: Vec<usize> = if matches!(self.fn_kinds[f], FnKind::ClassCtor { .. }) {
