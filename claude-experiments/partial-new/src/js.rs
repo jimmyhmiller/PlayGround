@@ -1250,6 +1250,85 @@ impl State {
         self.prune_facts();
     }
 
+    /// Drop the entries of modeled `WeakMap`s and `WeakSet`s whose key no
+    /// one can reach any more (not the state, not runtime code, which holds
+    /// what escaped): no code can ever look them up. A key held only as a
+    /// weak key is not reached through it; an entry's value is reached only
+    /// once its key is.
+    fn prune_weak_entries(&mut self) {
+        let weak = |o: &HeapObj| matches!(o, HeapObj::Builtin { kind, .. } if kind == "WeakMap" || kind == "WeakSet");
+        if !self.heap.iter().any(|(_, o)| weak(o)) {
+            return;
+        }
+        let mut live: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut work: Vec<usize> = Vec::new();
+        let roots = self
+            .frames
+            .iter()
+            .flat_map(|f| f.values())
+            .chain(self.fns.values())
+            .chain(self.globals.values().map(|(v, _)| v));
+        for v in roots {
+            if let Abs::Ref(a) = v {
+                work.push(*a);
+            }
+        }
+        work.extend(self.escaped.iter().copied());
+        loop {
+            while let Some(a) = work.pop() {
+                if !live.insert(a) {
+                    continue;
+                }
+                let Some(o) = self.heap.get(&a) else { continue };
+                if weak(o) {
+                    continue;
+                }
+                work.extend(o.child_refs());
+            }
+            // (An entry of a live weak collection whose key is live: its
+            // value is live too.)
+            let mut more = false;
+            for (a, o) in self.heap.iter() {
+                if !live.contains(a) || !weak(o) {
+                    continue;
+                }
+                let HeapObj::Builtin { kind, data } = o else { continue };
+                let stride = collection_stride(kind);
+                for c in data.chunks(stride) {
+                    if c[stride - 1] != Abs::Bool(true) {
+                        continue;
+                    }
+                    let key_live = match &c[0] {
+                        Abs::Ref(k) => live.contains(k),
+                        _ => true,
+                    };
+                    if key_live && stride == 3 {
+                        if let Abs::Ref(v) = &c[1] {
+                            if !live.contains(v) {
+                                work.push(*v);
+                                more = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        let addrs: Vec<usize> = self.heap.iter().filter(|(_, o)| weak(o)).map(|(a, _)| *a).collect();
+        for a in addrs {
+            if let Some(HeapObj::Builtin { kind, data }) = self.heap.get_mut(&a) {
+                let stride = collection_stride(kind);
+                for i in (0..data.len()).step_by(stride) {
+                    if matches!(&data[i], Abs::Ref(k) if !live.contains(k)) {
+                        data[i + stride - 1] = Abs::Bool(false);
+                    }
+                }
+            }
+        }
+    }
+
     /// Keep only the facts about variables some value of the state still
     /// names (the others can never be consulted, and would only tell
     /// otherwise equal states apart).
@@ -13383,6 +13462,18 @@ impl Js {
         out: &mut Vec<Op>,
     ) -> RExpr {
         self.forbid_residual_in_try(s, "an object escaping into unmodeled code");
+        // (Weak entries whose keys nothing live reaches: a local no longer
+        // live is no root.)
+        if s.heap.iter().any(|(_, o)| matches!(o, HeapObj::Builtin { kind, .. } if kind == "WeakMap" || kind == "WeakSet")) {
+            let mut probe = s.clone();
+            self.clear_dead(&mut probe);
+            probe.prune_weak_entries();
+            for (a, o) in probe.heap.iter() {
+                if matches!(o, HeapObj::Builtin { kind, .. } if kind == "WeakMap" || kind == "WeakSet") {
+                    s.heap.insert(*a, o.clone());
+                }
+            }
+        }
         if escaped.contains(&addr) || s.escaped.contains(&addr) {
             return RExpr::Var(Js::escape_var(addr));
         }
