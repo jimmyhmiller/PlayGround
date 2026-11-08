@@ -3600,6 +3600,8 @@ impl Compiler {
                 ctx.pop();
             }
             ast::Stmt::Empty(_) => {}
+            // (With no debugger attached, `debugger;` does nothing.)
+            ast::Stmt::Debugger(_) => {}
 
             ast::Stmt::Throw(t) => {
                 let e = self.lower_expr(&t.arg, ctx)?;
