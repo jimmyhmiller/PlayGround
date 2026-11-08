@@ -3508,6 +3508,9 @@ pub struct Js {
     /// `heap_field_changes`). Interned so every iteration's state names the field
     /// the same way and the loop memo-ties.
     heap_field_ids: std::cell::RefCell<HashMap<(usize, usize), usize>>,
+    /// The leader a jump went on to in its block (`jump_to`), for the step
+    /// that starts there.
+    passed_leader: std::cell::Cell<Option<usize>>,
     /// Residual functions' parameter variables (see `residual_var`).
     residual_var_ids: std::cell::RefCell<HashMap<(u8, usize, usize), usize>>,
     /// Residual temps named by a (tag, a, b) key, e.g. a property descriptor
@@ -4240,6 +4243,7 @@ impl Js {
             heap_field_ids: std::cell::RefCell::new(HashMap::new()),
             aux_ids: std::cell::RefCell::new(HashMap::new()),
             residual_var_ids: std::cell::RefCell::new(HashMap::new()),
+            passed_leader: std::cell::Cell::new(None),
             clobber_ids: std::cell::RefCell::new(HashMap::new()),
             block_hist: std::cell::RefCell::new(HashMap::new()),
             branched_contexts: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -5470,11 +5474,14 @@ impl Js {
         // objects without getters into a fresh object (sources null or
         // undefined are skipped): nothing runs.
         if g == "Object" && m == "assign" && self.pristine("Object") {
-            let fresh = matches!(args.first(), Some(RExpr::ObjectLit(fs)) if fs.iter().all(|(_, x)| matches!(x, RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null)));
+            let literal = |x: &RExpr| matches!(x, RExpr::ObjectLit(fs) if fs.iter().all(|(_, x)| matches!(x, RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null)));
+            let fresh = args.first().is_some_and(literal);
+            // (A source: a simple object, a literal one of primitives, or
+            // nothing.)
             let simple = |x: &RExpr| match x {
                 RExpr::Var(v) => self.simple_vars.borrow().contains(v),
                 RExpr::Undef | RExpr::Null => true,
-                _ => false,
+                x => literal(x),
             };
             return fresh && args[1..].iter().all(simple);
         }
@@ -7355,7 +7362,7 @@ impl Js {
         // of an `if` reaching the target of a `continue` in it): a block
         // boundary there, where the paths merge.
         if !at_entry && s.pending_joins.last().is_some_and(|j| j.end == pc && j.depth == s.frames.len()) {
-            return self.jump_to(pc, s, out);
+            return self.jump_to(pc.wrapping_sub(1), pc, s, out);
         }
         // The foldability probe only needs to learn *whether* the region taints;
         // once it has, stop immediately instead of specializing the rest.
@@ -7389,8 +7396,11 @@ impl Js {
                 );
             }
         }
-        if !at_entry && self.leaders[pc] {
-            return self.jump_to(pc, s, out);
+        // (A leader this block reached by a jump that went on in it: see
+        // `jump_to`.)
+        let passed = self.passed_leader.replace(None) == Some(pc);
+        if !at_entry && self.leaders[pc] && !passed {
+            return self.jump_to(pc.wrapping_sub(1), pc, s, out);
         }
 
         match &self.code[pc] {
@@ -9251,7 +9261,7 @@ impl Js {
                 }
                 self.push(s, Abs::Dyn(RExpr::Opaque(op.clone(), args)))
             }
-            Instr::Jmp(t) => self.jump_to(*t, s, out),
+            Instr::Jmp(t) => self.jump_to(pc, *t, s, out),
             Instr::JmpIfFalsy(t) => {
                 // A choice: its condition, when the sides' truthiness is
                 // known (the same, or one each way).
@@ -17610,7 +17620,29 @@ impl Js {
         }
     }
 
-    fn jump_to(&self, target: usize, s: &State, out: &mut Vec<Op>) -> Step<Js> {
+    /// The jump (from `from`'s instruction, or falling through from the one
+    /// before) to `target`.
+    fn jump_to(&self, from: usize, target: usize, s: &mut State, out: &mut Vec<Op>) -> Step<Js> {
+        // A forward jump, to no loop head and no join pending, in an
+        // activation that has taken no dynamic branch (nor has a handler):
+        // no other path reaches the target in this state (one that forked in
+        // a caller rejoined at a block boundary there before this activation
+        // began) and no loop runs through it, so a block there would tie
+        // nothing. The path goes on in this block. (A residual block per
+        // static `if` made a large root body, every step canonicalizing its
+        // whole state, quadratic.)
+        if target > from
+            && !self.loop_head[target]
+            && !s.top().branched
+            && s.handlers.is_empty()
+            && !s.pending_joins.iter().any(|j| j.end == target)
+        {
+            s.top_mut().pc = target;
+            prune_joins(s);
+            self.clear_dead(s);
+            self.passed_leader.set(Some(target));
+            return Step::Continue;
+        }
         let mut ns = s.clone();
         ns.top_mut().pc = target;
         prune_joins(&mut ns);

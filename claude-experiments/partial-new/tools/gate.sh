@@ -8,7 +8,7 @@ cargo test --release -p partial 2>&1 | grep -E "test result: .* [1-9][0-9]* pass
 cargo test --release -p js-frontend 2>&1 | grep -E "test result: .* [1-9][0-9]* passed|FAILED|panicked" | head -3
 out=$(node docs/p2real/derive.js docs/p2real/int.js -o "${TMPDIR:-/tmp}/gate_dc.js" 2>&1)
 echo "P2: $out"
-echo "$out" | grep -q "derived a 20-block compiler" || { echo "P2 block count changed"; exit 1; }
+echo "$out" | grep -q "derived a 15-block compiler" || { echo "P2 block count changed"; exit 1; }
 # The derived compiler must compile programs that compute what the interpreter does.
 for case in '[["addin",0]]|5|5' '[["addlit",1],["mullit",3]]|5|3' '[["subin",0],["mullit",2]]|5|-10' '[]|5|0' '[["addin",0],["addlit",1],["mullit",3],["subin",0]]|5|13' '[["addin",0],["addlit",1],["mullit",3],["subin",0]]|-3|-3'; do
   IFS='|' read -r prog x want <<< "$case"

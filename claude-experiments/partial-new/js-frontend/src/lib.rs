@@ -44,7 +44,17 @@ pub fn to_js_env(src: &str, entry: &str, short_names: bool, prepack_intrinsics: 
 
 /// `to_js_env`, with all the lowering options (TypeScript input among them).
 pub fn to_js_with(src: &str, entry: &str, short_names: bool, prepack_intrinsics: bool, opts: &LowerOpts) -> Result<String, String> {
+    // (`PE_TIMINGS`: each phase's time, on stderr.)
+    let timings = std::env::var_os("PE_TIMINGS").is_some();
+    let t = std::time::Instant::now();
+    let phase = |name: &str, since: std::time::Instant| {
+        if timings {
+            eprintln!("[time] {name}: {:.3} ms", since.elapsed().as_secs_f64() * 1e3);
+        }
+        std::time::Instant::now()
+    };
     let (funcs, sources) = lower::compile_full_opts(src, entry, opts)?;
+    let t = phase("lower", t);
     let mut vm = Js::new(&funcs);
     if prepack_intrinsics {
         vm.set_prepack_intrinsics();
@@ -52,7 +62,9 @@ pub fn to_js_with(src: &str, entry: &str, short_names: bool, prepack_intrinsics:
     if opts.react {
         vm.set_react();
     }
+    let t = phase("engine setup", t);
     let mut prog = vm.specialize_program();
+    let t = phase("specialize", t);
     if std::env::var_os("SPEC_STEPS").is_some() {
         eprintln!(
             "spec_steps={} spec_blocks={} spec_weight={}",
@@ -63,7 +75,10 @@ pub fn to_js_with(src: &str, entry: &str, short_names: bool, prepack_intrinsics:
     }
     partial::residual::simplify(&mut prog);
     vm.coalesce(&mut prog);
-    Ok(codegen::program_to_js(&vm, &prog, vm.input_var(), short_names, &sources))
+    let t = phase("cleanup", t);
+    let js = codegen::program_to_js(&vm, &prog, vm.input_var(), short_names, &sources);
+    phase("codegen", t);
+    Ok(js)
 }
 
 /// Parse + lower + specialize a JS source file. Returns the built `Js` client
