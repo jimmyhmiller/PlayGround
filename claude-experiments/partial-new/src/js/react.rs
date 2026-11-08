@@ -168,6 +168,11 @@ pub(super) struct React {
     hoists: RefCell<HashMap<usize, Vec<HoistElem>>>,
     /// How many values the root function being made takes before them.
     building_ntake: std::cell::Cell<usize>,
+    /// Roots that are simple classes (constructors' fids): rendered as
+    /// function components, their residual functions (`function_rfids`)
+    /// plain functions standing for them (see `react_class_root_fn`).
+    class_roots: RefCell<std::collections::HashSet<usize>>,
+    function_rfids: RefCell<std::collections::HashSet<usize>>,
     /// The contexts `React.createContext` made this pass (ids).
     contexts: std::cell::Cell<usize>,
     /// The contexts whose Consumers a root's body renders as elements,
@@ -252,6 +257,8 @@ impl React {
             class_renders: RefCell::new(HashMap::new()),
             escaped_fns: RefCell::new(HashMap::new()),
             building_ntake: std::cell::Cell::new(0),
+            class_roots: RefCell::new(Default::default()),
+            function_rfids: RefCell::new(Default::default()),
             contexts: std::cell::Cell::new(0),
             never_consumed: RefCell::new(Default::default()),
         }
@@ -880,12 +887,13 @@ impl Js {
         if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)) || data[E_REF] != Abs::Null {
             return false;
         }
-        let Some(fid) = self.plain_function(s, &data[E_TYPE]).map(|(f, _)| f).or_else(|| self.simple_class(s, &data[E_TYPE]).map(|c| c.fid)) else {
+        let class = self.simple_class(s, &data[E_TYPE]).map(|c| c.fid);
+        let Some(fid) = class.or_else(|| self.plain_function(s, &data[E_TYPE]).map(|(f, _)| f)) else {
             return false;
         };
-        // (A simple class renders its render on an instance: see
-        // `render_now`.)
-        if matches!(self.fn_kinds[fid], FnKind::ClassCtor { .. }) {
+        // (A simple class, an ES5 one too, renders its render on an
+        // instance: see `render_now`.)
+        if class.is_some() {
             let root = react_root(self);
             return !self.react.as_ref().is_some_and(|r| r.never.borrow().contains(&(root, fid)))
                 && (data[E_PROPS_KNOWN] == Abs::Bool(true) || matches!(data[E_DEFAULTS], Abs::Ref(_)));
@@ -1198,6 +1206,33 @@ impl Js {
     fn call_root(&self, s: &mut State, args: &[Abs], this: Abs, pc: usize, out: &mut Vec<Op>, ret: RetMode) -> Step<Js> {
         let rfid = self.react_building.get().expect("__pe_react_root runs only in a root's model body");
         let me = Abs::Dyn(RExpr::Var(self.root_self_var(rfid)));
+        // (A simple class: its `render` on an instance of the props and
+        // context React passes, and its methods, which its body knows.)
+        let react = self.react.as_ref().expect("--react");
+        if react.class_roots.borrow().contains(&react_root(self)) {
+            let c = self.simple_class(s, &me).expect("a simple class root is one in its body: its methods are known there");
+            let props = args.first().cloned().unwrap_or(Abs::Undef);
+            let context = args.get(1).cloned().unwrap_or(Abs::Undef);
+            let mut iprops = vec![Prop::data("props".into(), props), Prop::data("context".into(), context)];
+            let mut render = None;
+            for (n, m) in &c.methods {
+                if n == "render" {
+                    render = Some(m.clone());
+                }
+                iprops.push(Prop::data(n.clone(), m.clone()));
+            }
+            let instance = Abs::Ref(s.alloc(HeapObj::Object { props: iprops, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }));
+            let render = render.expect("a simple class has a render");
+            let callee = match render {
+                Abs::Dyn(_) => self.known_callee(s, render),
+                r => r,
+            };
+            s.top_mut().ostack.push(callee);
+            let saved = self.probing_known_call.replace(true);
+            let step = self.do_call(s, 0, pc, out, instance, ret, Abs::Undef);
+            self.probing_known_call.set(saved);
+            return step;
+        }
         let callee = self.known_callee(s, me);
         s.top_mut().ostack.push(callee);
         s.top_mut().ostack.extend(args.iter().cloned());
@@ -1398,6 +1433,14 @@ impl Js {
             }
             return;
         };
+        // (A simple class: rendered as a function component, its `render`
+        // run on an instance of the props and context React passes and its
+        // methods, as React renders it: see `react_class_root_fn`.)
+        if let Some(c) = self.simple_class(s, &Abs::Ref(*a)) {
+            react.roots.borrow_mut().insert(c.fid);
+            react.class_roots.borrow_mut().insert(c.fid);
+            return;
+        }
         let Some(HeapObj::Closure { fid, ident: None, props, .. }) = s.heap.get(a) else {
             if env_flag!("REACT_DEBUG") {
                 eprintln!("[REACT] root not a known closure: {:?}", s.heap.get(a).map(|o| format!("{o:?}").chars().take(120).collect::<String>()));
@@ -1469,6 +1512,40 @@ impl Js {
         }
     }
 
+    /// The residual function of the closure at `addr` (of `fid`) when it is
+    /// a simple class root rendered as a function component: its forms
+    /// (with what is known of the class itself, its methods: see
+    /// `Js::cap_forms_with`) and that function.
+    pub(super) fn react_class_root_fn(&self, fid: usize, addr: usize, captured: &[Abs], once: bool, heap: &Heap) -> Option<(Vec<CapForm>, usize)> {
+        let react = self.react.as_ref()?;
+        if !react.class_roots.borrow().contains(&fid) {
+            return None;
+        }
+        let forms = self.cap_forms_with(fid, addr, captured, once, heap, true);
+        if forms.len() != captured.len() + 1 {
+            return None;
+        }
+        let rfid = self.react_root_fn(fid, &forms)?;
+        Some((forms, rfid))
+    }
+
+    /// The heap seen materializing the closure at `addr` whose residual
+    /// function is `rfid`: when that is a class root's function component,
+    /// one where the closure is a plain function (no `prototype` of its
+    /// own, `Function.prototype` its parent: React then renders it as a
+    /// function, not a class), its static properties kept.
+    pub(super) fn react_function_view(&self, rfid: usize, addr: usize, heap: &Heap) -> Option<Heap> {
+        let react = self.react.as_ref()?;
+        if !react.function_rfids.borrow().contains(&rfid) {
+            return None;
+        }
+        let mut view = heap.clone();
+        let Some(HeapObj::Closure { fid, captured, props, known, once, ident, .. }) = heap.get(&addr).cloned() else { return None };
+        let props = props.into_iter().filter(|p| p.key != "prototype").collect();
+        view.insert(addr, HeapObj::Closure { fid, captured, props, proto: INTRINSIC_PROTO, known, once, ident });
+        Some(view)
+    }
+
     /// After a class (the constructor at `addr`) was made from its source
     /// as `dst`: when its `render` is a root's, the residual's `render` is its
     /// model body, defined in place of the source's (as a class method:
@@ -1516,8 +1593,15 @@ impl Js {
         }
         // (Not a function whose code the model body cannot run as the root:
         // see `inlinable`.)
-        let kinds_ok = if method { matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Method) } else { matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Arrow) };
-        if !kinds_ok || self.is_async[fid] || self.arguments_slot[fid].is_some() || (method && !self.pristine("Object")) {
+        // (A simple class root's constructor does not run, only its `render`
+        // does: see `react_class_root_fn`.)
+        let class_root = react.class_roots.borrow().contains(&fid) && forms.len() == self.ncaptured[fid] + 1;
+        let kinds_ok = if method {
+            matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Method)
+        } else {
+            class_root || matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Arrow)
+        };
+        if !kinds_ok || (!class_root && (self.is_async[fid] || self.arguments_slot[fid].is_some())) || (method && !self.pristine("Object")) {
             if env_flag!("REACT_DEBUG") {
                 eprintln!("[REACT] root {}: not a function the model runs", self.names[fid]);
             }
@@ -1529,6 +1613,8 @@ impl Js {
         }
         let render = if method {
             react.model[RENDER_METHOD]
+        } else if class_root {
+            react.model[RENDER]
         } else if self.nparams[fid] <= 1 {
             react.model[RENDER1]
         } else {
@@ -1567,7 +1653,9 @@ impl Js {
             // what it renders more than once: see `react_root_sizes`.)
             let refusal = if !made {
                 Some("its model body was not made".to_string())
-            } else if react.inlined.get() == before {
+            } else if react.inlined.get() == before && !class_root {
+                // (A class root's function component is smaller than its
+                // class even so: the size rule decides.)
                 Some("nothing rendered in place".to_string())
             } else {
                 let (model, plain) = self.react_root_sizes(fid, forms, rfid);
@@ -1581,6 +1669,11 @@ impl Js {
                 return None;
             }
             self.react_root_memo.borrow_mut().insert(key, rfid);
+            // (A class's: a function component standing for it.)
+            if class_root {
+                self.residual_fns.borrow_mut()[rfid].kind = FnKind::Normal;
+                react.function_rfids.borrow_mut().insert(rfid);
+            }
             return Some(rfid);
         }
     }

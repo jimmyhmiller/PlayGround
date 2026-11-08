@@ -603,11 +603,7 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
     }
     STRICT.with(|c| c.set(rf.strict));
     let cap_list: Vec<String> = caps.iter().map(|v| var_js(*v)).collect();
-    let param_list: Vec<String> = params
-        .iter()
-        .enumerate()
-        .map(|(i, v)| if i >= rf.js_length { format!("{} = void 0", var_js(*v)) } else { var_js(*v) })
-        .collect();
+    let param_list = param_list(rf, &params);
     let mut body = String::new();
     if !decls.is_empty() {
         let names: Vec<String> = decls.iter().map(|v| var_js(*v)).collect();
@@ -650,6 +646,18 @@ fn nested_factory(rfid: usize, rf: &ResidualFn, short_names: bool) -> String {
     out
 }
 
+/// A residual function's parameters as written: those past its `length`
+/// defaulted (`= void 0`: they do not count), but trailing ones its body
+/// never reads, left out.
+fn param_list(rf: &ResidualFn, params: &[usize]) -> Vec<String> {
+    let used = partial::inline::used_vars(&rf.body);
+    let mut n = params.len();
+    while n > rf.js_length && !used.contains(&params[n - 1]) {
+        n -= 1;
+    }
+    params[..n].iter().enumerate().map(|(i, v)| if i >= rf.js_length { format!("{} = void 0", var_js(*v)) } else { var_js(*v) }).collect()
+}
+
 /// The function expression a fresh capture-free closure of `rf` is, when it
 /// can be a plain expression (a nested form without a factory's own strict
 /// directive or `name` definition); else `None` (it keeps its factory).
@@ -688,11 +696,7 @@ fn inline_fn_expr(rf: &ResidualFn, short_names: bool) -> Option<String> {
         SHORT.with(|n| *n.borrow_mut() = Some(ShortNames::for_function(&params, &rf.body, &reserved)));
     }
     STRICT.with(|c| c.set(rf.strict));
-    let param_list: Vec<String> = params
-        .iter()
-        .enumerate()
-        .map(|(i, v)| if i >= rf.js_length { format!("{} = void 0", var_js(*v)) } else { var_js(*v) })
-        .collect();
+    let param_list = param_list(rf, &params);
     let mut body = String::new();
     if rf.strict {
         let _ = writeln!(body, "  \"use strict\";");

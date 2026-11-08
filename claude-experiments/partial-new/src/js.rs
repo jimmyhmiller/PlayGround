@@ -4470,13 +4470,24 @@ impl Js {
     /// neither the closure nor one being made (it is then made first, as a
     /// capture by value: see `mat_contents`).
     fn cap_forms(&self, fid: usize, addr: usize, captured: &[Abs], once: bool, heap: &Heap) -> Vec<CapForm> {
+        self.cap_forms_with(fid, addr, captured, once, heap, false)
+    }
+
+    /// `cap_forms`, then (`with_self`) what the residual function knows of
+    /// the closure itself (its code, methods, ...: `Shape::Fn`), as a form
+    /// after its captures': the closure is no value it takes, but what that
+    /// knows of it is (see `passed_values`).
+    fn cap_forms_with(&self, fid: usize, addr: usize, captured: &[Abs], once: bool, heap: &Heap, with_self: bool) -> Vec<CapForm> {
         if !once {
             return vec![CapForm::PASSED; captured.len()];
         }
         let plain = self.no_unbox_fids.borrow().contains(&fid) || env_flag!("PE_NO_UNBOX_CELLS");
         // (What the residual function may take besides its captures: see
         // `MAX_TAKEN`.)
-        let mut budget = if plain || self.arguments_slot[fid].is_some() { 0 } else { MAX_TAKEN.saturating_sub(captured.len()) };
+        // (Nor, for a function reading `arguments`, any: unless its residual
+        // function is a model body knowing the closure itself, which does
+        // not run its code.)
+        let mut budget = if plain || (self.arguments_slot[fid].is_some() && !with_self) { 0 } else { MAX_TAKEN.saturating_sub(captured.len()) };
         let reaches_made = |v: &Abs| match v {
             Abs::Ref(r) => {
                 let mut reach = std::collections::HashSet::new();
@@ -4513,6 +4524,9 @@ impl Js {
                 (false, _) => CapForm::Value(self.shape_of(c, heap, &mut budget, &mut Vec::new(), &mut taker)),
             };
             forms.push(form);
+        }
+        if with_self {
+            forms.push(CapForm::Value(self.shape_of(&Abs::Ref(addr), heap, &mut budget, &mut Vec::new(), &mut taker)));
         }
         forms
     }
@@ -4758,7 +4772,7 @@ impl Js {
     /// What a closure with `captured` passes residual function `rfid` made
     /// with `forms`: each capture (the value of the final cell it is, when
     /// passed so), then the values `import_paths` locates.
-    fn passed_values(&self, captured: &[Abs], forms: &[CapForm], heap: &Heap) -> Vec<Abs> {
+    fn passed_values(&self, captured: &[Abs], me: Option<&Abs>, forms: &[CapForm], heap: &Heap) -> Vec<Abs> {
         let cell_value = |c: &Abs| Js::final_cell_value(heap, c).unwrap_or_else(|| unreachable!("a capture passed as its cell's value is a final cell: {c:?}"));
         let mut out: Vec<Abs> = captured
             .iter()
@@ -4769,7 +4783,10 @@ impl Js {
             })
             .collect();
         for p in Js::import_paths(forms) {
-            let mut v = if p.top_cell { cell_value(&captured[p.top]) } else { captured[p.top].clone() };
+            // (What is known of the closure itself, after its captures: see
+            // `cap_forms_with`.)
+            let top = if p.top == captured.len() { me.expect("a form of the closure itself, with the closure").clone() } else { captured[p.top].clone() };
+            let mut v = if p.top_cell { cell_value(&top) } else { top };
             for step in &p.steps {
                 let Abs::Ref(a) = &v else { unreachable!("a function a shape knows is a heap closure: {v:?}") };
                 let Some(HeapObj::Closure { captured, props, .. }) = heap.get(a) else { unreachable!("a function a shape knows is a heap closure") };
@@ -4796,7 +4813,7 @@ impl Js {
     /// What a closure with `captured` passes residual function `rfid`: its
     /// captures as they are when `rfid` is the function's generic one, else
     /// as `forms` (which `rfid` was made with) says (`passed_values`).
-    fn passed_for(&self, rfid: usize, captured: &[Abs], forms: &[CapForm], heap: &Heap) -> Vec<Abs> {
+    fn passed_for(&self, rfid: usize, captured: &[Abs], me: Option<&Abs>, forms: &[CapForm], heap: &Heap) -> Vec<Abs> {
         let (unboxed, imports) = {
             let rfs = self.residual_fns.borrow();
             (rfs[rfid].unboxed.iter().any(|u| *u), rfs[rfid].imports)
@@ -4804,7 +4821,7 @@ impl Js {
         if !unboxed && imports == 0 {
             return captured.to_vec();
         }
-        self.passed_values(captured, forms, heap)
+        self.passed_values(captured, me, forms, heap)
     }
 
     /// Make residual function `rfid` for source `fid`, the captures as
@@ -4852,7 +4869,7 @@ impl Js {
             param_vars,
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
             cap_keep: None,
-            unboxed: forms.iter().map(|f| matches!(f, CapForm::FinalCell(_))).collect(),
+            unboxed: forms.iter().take(ncap).map(|f| matches!(f, CapForm::FinalCell(_))).collect(),
             imports: ntake - ncap,
             hoisted: 0,
             js_name: self.names[fid].clone(),
@@ -5077,9 +5094,19 @@ impl Js {
         self.push_residual_fn(fid, None, rfid, forms, ntake, nparams);
         // The closure's function: its code, its captures what it is given.
         let (mut facts, caps) = self.taken_values(rfid, forms, ncap);
-        let kcaps: Vec<crate::facts::KnownCap> = caps.into_iter().map(|t| crate::facts::KnownCap { cell: t.cell, value: t.value }).collect();
-        let kf = crate::facts::KnownFn { fid, caps: kcaps, object: crate::facts::FnObject { proto_as_made: false, props: vec![("?".into(), None)], parent: None, es5_class: false }, methods: Vec::new() };
-        facts.insert(me, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
+        match forms.get(ncap) {
+            // (What is known of it itself: see `cap_forms_with`.)
+            Some(CapForm::Value(sh)) => {
+                let import_var: HashMap<ImportPath, usize> =
+                    Js::import_paths(forms).iter().enumerate().map(|(k, p)| (p.clone(), self.residual_cap_var(rfid, ncap + k))).collect();
+                self.known_fn_facts(sh, &ImportPath { top: ncap, top_cell: false, steps: Vec::new() }, &import_var, &mut facts, me, rfid);
+            }
+            _ => {
+                let kcaps: Vec<crate::facts::KnownCap> = caps.into_iter().map(|t| crate::facts::KnownCap { cell: t.cell, value: t.value }).collect();
+                let kf = crate::facts::KnownFn { fid, caps: kcaps, object: crate::facts::FnObject { proto_as_made: false, props: vec![("?".into(), None)], parent: None, es5_class: false }, methods: Vec::new() };
+                facts.insert(me, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
+            }
+        }
         // (What the model's contract says of its parameters.)
         for (j, info) in param_facts {
             facts.insert(self.residual_param_var(rfid, *j), info.clone());
@@ -15797,11 +15824,22 @@ impl Js {
             HeapObj::Closure { ident: Some(v), .. } => {
                 out.push(Op::Assign { var: dst, expr: RExpr::Var(*v) });
             }
-            o @ HeapObj::Closure { fid, captured, once, .. } => {
-                let (o, fid, captured, once) = (o.clone(), *fid, captured.clone(), *once);
-                let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
-                let passed = self.passed_for(rfid, &captured, &forms, heap);
+            HeapObj::Closure { fid, captured, once, .. } => {
+                let (fid, captured, once) = (*fid, captured.clone(), *once);
+                let (forms, rfid, me) = match self.react_class_root_fn(fid, addr, &captured, once, heap) {
+                    Some((forms, rfid)) => (forms, rfid, Some(Abs::Ref(addr))),
+                    None => {
+                        let forms = self.cap_forms(fid, addr, &captured, once, heap);
+                        let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
+                        (forms, rfid, None)
+                    }
+                };
+                let passed = self.passed_for(rfid, &captured, me.as_ref(), &forms, heap);
+                // (A class root rendered as a function: see
+                // `react_function_view`.)
+                let view = self.react_function_view(rfid, addr, heap);
+                let heap = view.as_ref().unwrap_or(heap);
+                let o = heap[&addr].clone();
                 let keep = self.caps_kept(rfid, passed.len());
                 let all_passed = passed.clone();
                 let captured: Vec<Abs> = passed.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
@@ -16439,16 +16477,30 @@ impl Js {
             }
             o @ HeapObj::Closure { fid, captured, once, .. } => {
                 let (o, fid, captured, once) = (o.clone(), *fid, captured.clone(), *once);
+                // (A class root rendered as a function component: see
+                // `react_class_root_fn`.)
+                let class_fn = self.react_class_root_fn(fid, addr, &captured, once, heap);
                 // A class as its definition left it: made from its source.
-                if self.fn_class_source[fid].is_some() && self.class_from_source(dst, addr, &o, fid, heap, shells, fills, seen) {
+                if class_fn.is_none() && self.fn_class_source[fid].is_some() && self.class_from_source(dst, addr, &o, fid, heap, shells, fills, seen) {
                     // (A component tree root's `render`: see `react`.)
                     self.react_class_made(dst, addr, heap, shells, fills, seen);
                     return;
                 }
                 // (Only the captures its residual function reads.)
-                let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
-                let passed = self.passed_for(rfid, &captured, &forms, heap);
+                let (forms, rfid, me) = match class_fn {
+                    Some((forms, rfid)) => (forms, rfid, Some(Abs::Ref(addr))),
+                    None => {
+                        let forms = self.cap_forms(fid, addr, &captured, once, heap);
+                        let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
+                        (forms, rfid, None)
+                    }
+                };
+                let passed = self.passed_for(rfid, &captured, me.as_ref(), &forms, heap);
+                // (A class root rendered as a function: a plain function, see
+                // `react_function_view`.)
+                let view = self.react_function_view(rfid, addr, heap);
+                let heap = view.as_ref().unwrap_or(heap);
+                let o = heap[&addr].clone();
                 let keep = self.caps_kept(rfid, passed.len());
                 let all_passed = passed.clone();
                 let captured: Vec<Abs> = passed.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
