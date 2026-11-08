@@ -795,12 +795,13 @@ enum HeapObj {
     /// once completed) and state (`GEN_START`, `GEN_SUSPENDED`, `GEN_RUNNING`,
     /// `GEN_DONE`). Its prototype is `%GeneratorPrototype%`.
     Generator { frame: Option<Box<Frame>>, state: u8, func: usize },
-    /// One of two objects, chosen at runtime by `cond` (an if-converted
+    /// One of two values, chosen at runtime by `cond` (an if-converted
     /// join of paths holding different objects: see `merge_arms`): `a`
-    /// when `cond` is truthy, else `b`. Both are objects (an `Object`, an
-    /// `Array` or another `Choice`), so a reference to it is an object. A
-    /// property read or write goes to both sides; anything else makes it
-    /// escape as `cond ? a : b`.
+    /// when `cond` is truthy, else `b`. A side is an object (an `Object`,
+    /// an `Array` or another `Choice`) or a static primitive, at least one
+    /// an object. Only the steps that know choices meet one (see
+    /// `Js::guard_choices`); anything else makes it escape as
+    /// `cond ? a : b`.
     Choice { cond: Abs, a: Abs, b: Abs },
 }
 
@@ -823,6 +824,16 @@ fn assume_cond(e: &RExpr, c: &RExpr, truthy: bool) -> RExpr {
         RExpr::Opaque(op, xs) => RExpr::Opaque(op.clone(), xs.iter().map(|x| assume_cond(x, c, truthy)).collect()),
         RExpr::Bin(op, a, b) => RExpr::Bin(*op, Box::new(assume_cond(a, c, truthy)), Box::new(assume_cond(b, c, truthy))),
         _ => e.clone(),
+    }
+}
+
+/// Whether every value the object at `addr` may be is an object (it is
+/// one, or a choice whose sides all are).
+fn choice_objects_only(heap: &Heap, addr: usize) -> bool {
+    match heap.get(&addr) {
+        Some(HeapObj::Choice { a, b, .. }) => [a, b].iter().all(|v| matches!(v, Abs::Ref(x) if choice_objects_only(heap, *x))),
+        Some(_) => true,
+        None => false,
     }
 }
 
@@ -2850,6 +2861,10 @@ pub struct Js {
     /// Residual temps known to hold objects (results of `new`,
     /// `Object.create`): a coercion of one can run user code (`valueOf`).
     object_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// Escape variables that may hold a primitive: a choice with a
+    /// primitive side materialized (any other escape variable holds an
+    /// object).
+    maybe_primitive_escapes: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Temps that only ever hold a fresh symbol (`Symbol()` results).
     symbol_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Per function: a class constructor whose class may be emitted from
@@ -3517,6 +3532,7 @@ impl Js {
             script_decls: program.iter().flat_map(|f| f.script_globals.iter().cloned()).collect(),
             entry_name: program.iter().find_map(|f| f.script_entry.clone()).unwrap_or_else(|| "main".to_string()),
             object_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
+            maybe_primitive_escapes: std::cell::RefCell::new(std::collections::HashSet::new()),
             symbol_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_class_source: program.iter().map(|f| f.class_source).collect(),
             pending_proto: std::cell::Cell::new(None),
@@ -6160,6 +6176,12 @@ impl Js {
                 self.push(s, v)
             }
             Instr::Bin(op) => {
+                // `===` / `!==` of a choice and a static value: of each side.
+                if matches!(op, Bop::Eq | Bop::Ne) {
+                    if let Some(r) = self.compare_choice(s, *op == Bop::Ne, true, out) {
+                        return self.push(s, r);
+                    }
+                }
                 let b = s.top_mut().ostack.pop().unwrap();
                 let a = s.top_mut().ostack.pop().unwrap();
                 // First try to fold with full JS coercion over static operands
@@ -7315,7 +7337,13 @@ impl Js {
                     }
                 }
             }
-            Instr::Call(nargs) => self.do_call(s, *nargs, pc, out, Abs::Undef, RetMode::Value, Abs::Undef),
+            Instr::Call(nargs) => {
+                // A standard global function of a choice (`Boolean(c ? o : null)`).
+                if let Some(step) = self.call_on_choice(s, *nargs, false, pc, out) {
+                    return step;
+                }
+                self.do_call(s, *nargs, pc, out, Abs::Undef, RetMode::Value, Abs::Undef)
+            }
             Instr::CallMethod(nargs) => {
                 // `Object.defineProperty` of a choice of objects.
                 if let (3, Some(c)) = (*nargs, Js::choice_at(s, 2)) {
@@ -7328,6 +7356,11 @@ impl Js {
                         }
                     }
                     self.escape_choice_at(s, 2, out);
+                }
+                // A standard global's static method of a choice
+                // (`Array.isArray(c ? [1] : null)`).
+                if let Some(step) = self.call_on_choice(s, *nargs, true, pc, out) {
+                    return step;
                 }
                 // An intrinsic array method of a choice of arrays.
                 if let Some(c) = Js::choice_at(s, nargs + 1) {
@@ -7406,6 +7439,40 @@ impl Js {
                 Step::Continue
             }
             Instr::OpaqueOp { op, arity } => {
+                // A choice as the condition of `?:`.
+                if *arity == 3 && op == "?:" {
+                    self.choice_as_condition(s, 2, out);
+                    // A runtime condition choosing an object: a choice (see
+                    // `HeapObj::Choice`), when reading the condition again
+                    // does nothing.
+                    let len = s.top().ostack.len();
+                    let (c, t, f) = (s.top().ostack[len - 3].clone(), s.top().ostack[len - 2].clone(), s.top().ostack[len - 1].clone());
+                    let quiet = matches!(&c, Abs::Dyn(e) if !self.throws(e) && !self.converts_unknown_in(s, e));
+                    if quiet && !self.choices_off && self.truthy_in(s, &c).is_none() && self.choosable_pair(s, &t, &f) {
+                        s.top_mut().ostack.truncate(len - 3);
+                        let ch = s.alloc(HeapObj::Choice { cond: c, a: t, b: f });
+                        return self.push(s, Abs::Ref(ch));
+                    }
+                }
+                // `==` / `!=` of a choice and a static value: of each side.
+                if *arity == 2 && (op == "==" || op == "!=") {
+                    if let Some(r) = self.compare_choice(s, op == "!=", false, out) {
+                        return self.push(s, r);
+                    }
+                }
+                // `!` and `typeof` of a choice: of each side.
+                if let (1, Some(ch)) = (*arity, Js::choice_at(s, 0)) {
+                    let r = match op.as_str() {
+                        "!" => self.choice_map(s, ch, &|st, v| self.side_truthy(st, v).map(|t| Abs::Bool(!t))),
+                        "typeof" => self.choice_map(s, ch, &|st, v| self.side_typeof(st, v).map(|t| Abs::Str(t.into()))),
+                        _ => None,
+                    };
+                    if let Some(r) = r {
+                        s.top_mut().ostack.pop();
+                        return self.push(s, r);
+                    }
+                    self.escape_choice_at(s, 0, out);
+                }
                 let base = s.top().ostack.len() - *arity;
                 let operands: Vec<Abs> = s.top_mut().ostack.split_off(base);
                 // ToNumeric of a modeled object: its ToPrimitive, as `x - 0`
@@ -7604,6 +7671,9 @@ impl Js {
             }
             Instr::Jmp(t) => self.jump_to(*t, s, out),
             Instr::JmpIfFalsy(t) => {
+                // A choice: its condition, when the sides' truthiness is
+                // known (the same, or one each way).
+                self.choice_as_condition(s, 0, out);
                 let c = s.top_mut().ostack.pop().unwrap();
                 let c = match &c {
                     Abs::Dyn(e) if !self.facts_off => self.condition_through_cases(&s.facts, e).map(Abs::Dyn).unwrap_or(c),
@@ -8022,7 +8092,10 @@ impl Js {
                 let lookup = |x: usize| {
                     s.facts.get(&x).cloned().or_else(|| {
                         // (An escaped object's variable.)
-                        (x >= 100_000 && s.escaped.contains(&(x - 100_000)) && Js::escape_var(x - 100_000) == x)
+                        (x >= 100_000
+                            && s.escaped.contains(&(x - 100_000))
+                            && Js::escape_var(x - 100_000) == x
+                            && !self.maybe_primitive_escapes.borrow().contains(&x))
                             .then(|| Info { types: crate::facts::T_OBJ | crate::facts::T_FUNC, truthy: Some(true), ..Info::top() })
                     })
                 };
@@ -8291,14 +8364,14 @@ impl Js {
         let mut choices: Vec<(usize, RExpr, RExpr, bool)> = Vec::new();
         // (A slot holding an object on both paths holds a choice of the
         // two: see `HeapObj::Choice`. The objects either path made stay.)
-        let mut object_choices: Vec<(usize, usize, usize)> = Vec::new();
-        let choosable = |st: &State, v: &Abs| match v {
-            Abs::Ref(x) => match st.heap.get(x) {
-                Some(HeapObj::Object { class: ObjClass::Ordinary, .. } | HeapObj::Array(_) | HeapObj::Choice { .. }) => Some(*x),
-                _ => None,
-            },
-            _ => None,
+        let mut object_choices: Vec<(usize, Abs, Abs)> = Vec::new();
+        let object = |st: &State, v: &Abs| match v {
+            Abs::Ref(x) => matches!(st.heap.get(x), Some(HeapObj::Object { class: ObjClass::Ordinary, .. } | HeapObj::Array(_) | HeapObj::Choice { .. })),
+            _ => false,
         };
+        let static_prim = |v: &Abs| matches!(v, Abs::Null | Abs::Undef | Abs::Bool(_) | Abs::Num(_) | Abs::Str(_));
+        // (A side an object, the other one too or a static primitive.)
+        let choosable = |va: &Abs, vb: &Abs| (object(a, va) && (object(b, vb) || static_prim(vb))) || (static_prim(va) && object(b, vb));
         for slot in 0..fa.locals.len() {
             let (va, vb) = (&fa.locals[slot], &fb.locals[slot]);
             if va == vb || !is_live(slot) {
@@ -8309,11 +8382,9 @@ impl Js {
             if self.drives_dispatch[fa.func].get(slot).copied().unwrap_or(false) && (!va.is_dynamic() || !vb.is_dynamic()) {
                 return Err("a static dispatch value stays split");
             }
-            if let (Some(x), Some(y)) = (choosable(a, va), choosable(b, vb)) {
-                if !self.choices_off {
-                    object_choices.push((slot, x, y));
-                    continue;
-                }
+            if choosable(va, vb) && !self.choices_off {
+                object_choices.push((slot, va.clone(), vb.clone()));
+                continue;
             }
             let (ea, oa) = self.ite_operand(&mut m, a, va, base, &ra, out).ok_or("a value is no operand")?;
             let (eb, ob) = self.ite_operand(&mut m, b, vb, base, &rb, out).ok_or("a value is no operand")?;
@@ -8323,8 +8394,10 @@ impl Js {
         // hold), from the path that made them.
         if !object_choices.is_empty() {
             let mut keep = std::collections::HashSet::new();
-            for &(_, x, y) in &object_choices {
+            for (_, x, y) in &object_choices {
                 for (st, root) in [(a, x), (b, y)] {
+                    let Abs::Ref(root) = root else { continue };
+                    let root = *root;
                     let mut reach = std::collections::HashSet::new();
                     Js::reachable(&st.heap, root, &mut reach);
                     for r in reach {
@@ -8381,7 +8454,7 @@ impl Js {
         };
         for (slot, x, y) in object_choices {
             let cond = Abs::from_const_rexpr(&c).unwrap_or_else(|| Abs::Dyn(c.clone()));
-            let ch = m.alloc(HeapObj::Choice { cond, a: Abs::Ref(x), b: Abs::Ref(y) });
+            let ch = m.alloc(HeapObj::Choice { cond, a: x, b: y });
             m.top_mut().locals[slot] = Abs::Ref(ch);
         }
         let atom = |e: &RExpr| matches!(e, RExpr::Var(_) | RExpr::Global(_)) || Info::of_const(e).is_some();
@@ -8498,19 +8571,36 @@ impl Js {
             let pos = i - base;
             let kept = match instr {
                 Instr::Store(_) => !eager,
-                Instr::Pop | Instr::Dup | Instr::Snapshot | Instr::Ret | Instr::JmpIfFalsy(_) | Instr::GetProp(_) => true,
+                Instr::Pop | Instr::Dup | Instr::Snapshot | Instr::JmpIfFalsy(_) | Instr::GetProp(_) => true,
+                // (A constructor's result counts only if it is an object.)
+                Instr::Ret => self.choice_objects_only(s, *a),
+                Instr::OpaqueOp { op, arity: 1 } => op == "!" || op == "typeof",
+                Instr::OpaqueOp { op, arity: 2 } => op == "==" || op == "!=",
+                Instr::OpaqueOp { op, arity: 3 } => op == "?:" && pos == 0,
+                Instr::Bin(Bop::Eq | Bop::Ne) => true,
                 Instr::GetIndex => pos == 0,
                 Instr::SetPropOp(_) => pos == 0,
-                Instr::CallMethod(n) => pos == 0 || (*n == 3 && pos == 2 && self.is_object_define_property(&s.top().ostack[base + 1])),
+                Instr::CallMethod(n) => {
+                    pos == 0
+                        || (*n == 3 && pos == 2 && self.is_object_define_property(&s.top().ostack[base + 1]))
+                        || (pos >= 2 && self.static_global_method(&s.top().ostack[base], &s.top().ostack[base + 1]).is_some())
+                }
+                Instr::Call(_) => pos >= 1 && matches!(&s.top().ostack[base], Abs::Dyn(RExpr::Global(g)) if self.pristine(g)),
                 _ => false,
             };
             if !kept {
                 esc.push(*a);
             }
         }
+        if std::env::var_os("CHOICE_DEBUG").is_some() && !esc.is_empty() {
+            eprintln!("[CHOICE] pc={pc} {instr:?}: escape {esc:?} stack={:?}", s.top().ostack);
+        }
         let mut escaped = std::collections::HashSet::new();
         for a in esc {
             self.escape(s, a, &mut escaped, out);
+        }
+        if std::env::var_os("CHOICE_DEBUG").is_some() {
+            eprintln!("[CHOICE]   after: stack={:?}", s.top().ostack);
         }
     }
 
@@ -8732,6 +8822,235 @@ impl Js {
             }
             set_data_prop(s.heap.get_mut(&leaf).unwrap(), k, new);
         }
+    }
+
+    /// Whether every value the choice at `addr` may be is an object.
+    fn choice_objects_only(&self, s: &State, addr: usize) -> bool {
+        choice_objects_only(&s.heap, addr)
+    }
+
+    /// `(global, method)` when `recv.f` is the static method `f` of an
+    /// unmodified standard global, called on that global.
+    fn static_global_method(&self, recv: &Abs, f: &Abs) -> Option<(String, String)> {
+        let Abs::Dyn(RExpr::Get(o, m)) = f else { return None };
+        let RExpr::Global(g) = &**o else { return None };
+        (matches!(recv, Abs::Dyn(RExpr::Global(r)) if r == g) && self.pristine(g)).then(|| (g.clone(), m.clone()))
+    }
+
+    /// `f(v)` for each value `v` the choice at `addr` may be, the results
+    /// chosen as the values are: when `f` decides each without changing
+    /// any object that exists (it may make new ones). `None` (the state as
+    /// it was) otherwise.
+    fn choice_map(&self, s: &mut State, addr: usize, f: &dyn Fn(&mut State, &Abs) -> Option<Abs>) -> Option<Abs> {
+        let (cond, a, b) = match s.heap.get(&addr)? {
+            HeapObj::Choice { cond, a, b } => (cond.clone(), a.clone(), b.clone()),
+            _ => return None,
+        };
+        let side = |st: &mut State, v: &Abs| -> Option<Abs> {
+            match v {
+                Abs::Ref(x) if matches!(st.heap.get(x), Some(HeapObj::Choice { .. })) => self.choice_map(st, *x, f),
+                Abs::Dyn(_) => None,
+                v => {
+                    let before = st.heap.clone();
+                    let r = f(st, v)?;
+                    before.iter().all(|(k, o)| st.heap.get(k) == Some(o)).then_some(r)
+                }
+            }
+        };
+        if let Some(t) = self.truthy_in(s, &cond) {
+            let mut st = s.clone();
+            let r = side(&mut st, if t { &a } else { &b })?;
+            *s = st;
+            return Some(r);
+        }
+        let mut st = s.clone();
+        let ra = side(&mut st, &a)?;
+        let rb = side(&mut st, &b)?;
+        let r = self.choice_join(&mut st, &cond, ra, rb)?;
+        *s = st;
+        Some(r)
+    }
+
+    /// Whether the value `v` (a side of a choice) is truthy.
+    fn side_truthy(&self, s: &State, v: &Abs) -> Option<bool> {
+        match v {
+            Abs::Ref(x) if matches!(s.heap.get(x), Some(HeapObj::Choice { .. })) => None,
+            Abs::Ref(_) => Some(true),
+            v => v.truthy(),
+        }
+    }
+
+    /// `typeof v` for a side of a choice.
+    fn side_typeof(&self, s: &State, v: &Abs) -> Option<&'static str> {
+        match v {
+            Abs::Ref(x) => match s.heap.get(x)? {
+                HeapObj::Object { .. } | HeapObj::Array(_) => Some("object"),
+                _ => None,
+            },
+            Abs::Null => Some("object"),
+            Abs::Undef => Some("undefined"),
+            Abs::Bool(_) => Some("boolean"),
+            Abs::Num(_) => Some("number"),
+            Abs::Str(_) => Some("string"),
+            Abs::Dyn(_) => None,
+        }
+    }
+
+    /// A call of a standard global function (`method` false: `[f, args]`
+    /// on the stack) or of a standard global's static method (`method`:
+    /// `[g, g.f, args]`) with a choice among its arguments: the call on
+    /// each value the choice may be, when the models decide each (see
+    /// `choice_map`). `None` with the choices escaped otherwise, or
+    /// with nothing done when the callee is no such function.
+    fn call_on_choice(&self, s: &mut State, nargs: usize, method: bool, pc: usize, out: &mut Vec<Op>) -> Option<Step<Js>> {
+        let len = s.top().ostack.len();
+        let args_at = len - nargs;
+        let positions: Vec<usize> = (0..nargs).filter(|&i| Js::choice_at(s, nargs - 1 - i).is_some()).collect();
+        if positions.is_empty() {
+            return None;
+        }
+        let callee = if method {
+            let (g, m) = self.static_global_method(&s.top().ostack[args_at - 2], &s.top().ostack[args_at - 1])?;
+            (g, Some(m))
+        } else {
+            match &s.top().ostack[args_at - 1] {
+                Abs::Dyn(RExpr::Global(g)) if self.pristine(g) => (g.clone(), None),
+                _ => return None,
+            }
+        };
+        if positions.len() == 1 {
+            let i = positions[0];
+            let Abs::Ref(ch) = s.top().ostack[args_at + i] else { unreachable!() };
+            let args: Vec<Abs> = s.top().ostack[args_at..].to_vec();
+            let eval = |st: &mut State, v: &Abs| -> Option<Abs> {
+                let mut a = args.clone();
+                a[i] = v.clone();
+                match &callee {
+                    (g, Some(m)) => self.try_builtin_static(g, m, &a).or_else(|| self.try_builtin_on_heap(st, g, m, &a, pc)),
+                    (g, None) => self.fold_global_call(st, g, &a),
+                }
+            };
+            if let Some(v) = self.choice_map(s, ch, &eval) {
+                s.top_mut().ostack.truncate(args_at - if method { 2 } else { 1 });
+                return Some(self.push(s, v));
+            }
+        }
+        for i in positions {
+            self.escape_choice_at(s, nargs - 1 - i, out);
+        }
+        None
+    }
+
+    /// Whether a choice of `t` and `f` can be made: one is an ordinary
+    /// object, an array or a choice, the other one too or a static
+    /// primitive.
+    fn choosable_pair(&self, s: &State, t: &Abs, f: &Abs) -> bool {
+        let object = |v: &Abs| match v {
+            Abs::Ref(x) => matches!(s.heap.get(x), Some(HeapObj::Object { class: ObjClass::Ordinary, .. } | HeapObj::Array(_) | HeapObj::Choice { .. })),
+            _ => false,
+        };
+        let prim = |v: &Abs| matches!(v, Abs::Null | Abs::Undef | Abs::Bool(_) | Abs::Num(_) | Abs::Str(_));
+        (object(t) && (object(f) || prim(f))) || (prim(t) && object(f))
+    }
+
+    /// A choice at stack position `i` (from the top) tested as a
+    /// condition: replaced by its condition when the sides' truthiness is
+    /// known (the same, or one each way), escaped otherwise.
+    fn choice_as_condition(&self, s: &mut State, i: usize, out: &mut Vec<Op>) {
+        let Some(ch) = Js::choice_at(s, i) else { return };
+        let truth = self.choice_map(s, ch, &|st, v| self.side_truthy(st, v).map(Abs::Bool)).map(|t| match t {
+            Abs::Dyn(RExpr::Opaque(op, xs)) if op == "?:" && xs[1] == RExpr::Bool(true) && xs[2] == RExpr::Bool(false) => Abs::Dyn(xs[0].clone()),
+            Abs::Dyn(RExpr::Opaque(op, xs)) if op == "?:" && xs[1] == RExpr::Bool(false) && xs[2] == RExpr::Bool(true) => {
+                Abs::Dyn(RExpr::Opaque("!".into(), vec![xs[0].clone()]))
+            }
+            t => t,
+        });
+        match truth {
+            Some(t) => {
+                let len = s.top().ostack.len();
+                s.top_mut().ostack[len - 1 - i] = t;
+            }
+            None => self.escape_choice_at(s, i, out),
+        }
+    }
+
+    /// The top two stack values compared (`strict`: `===`, else `==`;
+    /// negated for `!==`/`!=`) when one is a choice and the other a static
+    /// value, each side deciding it: popped, the result returned. With a
+    /// choice there otherwise, the choices escape and `None`.
+    fn compare_choice(&self, s: &mut State, negate: bool, strict: bool, out: &mut Vec<Op>) -> Option<Abs> {
+        let (c0, c1) = (Js::choice_at(s, 0), Js::choice_at(s, 1));
+        if c0.is_none() && c1.is_none() {
+            return None;
+        }
+        let len = s.top().ostack.len();
+        let r = match (c0, c1) {
+            (Some(ch), None) | (None, Some(ch)) => {
+                let other = s.top().ostack[if c0.is_some() { len - 2 } else { len - 1 }].clone();
+                if other.is_dynamic() {
+                    None
+                } else {
+                    self.choice_map(s, ch, &|_, v| {
+                        let eq = if strict { Some(static_strict_eq(v, &other)) } else { loose_eq_static(v, &other) };
+                        eq.map(|e| Abs::Bool(e != negate))
+                    })
+                }
+            }
+            _ => None,
+        };
+        match r {
+            Some(r) => {
+                s.top_mut().ostack.truncate(len - 2);
+                Some(r)
+            }
+            None => {
+                self.escape_choice_at(s, 0, out);
+                self.escape_choice_at(s, 1, out);
+                None
+            }
+        }
+    }
+
+    /// A copy of the modeled value `v` that `JSON.stringify` prints as it
+    /// prints `v`, made of what it prints: an ordinary object's own
+    /// enumerable data properties but those holding `undefined` or a
+    /// function, an array's elements (`null` for a hole, `undefined` or a
+    /// function); a runtime value as it is. `None` for anything printed by
+    /// running code or not at all (a `toJSON`, an accessor, a cycle, a
+    /// built-in value).
+    fn json_copy(&self, s: &mut State, v: &Abs, stack: &mut Vec<usize>) -> Option<Abs> {
+        let Abs::Ref(a) = v else { return Some(v.clone()) };
+        if stack.contains(a) {
+            return None;
+        }
+        let is_fn = |s: &State, v: &Abs| matches!(v, Abs::Ref(c) if matches!(s.heap.get(c), Some(HeapObj::Closure { .. })));
+        stack.push(*a);
+        let r = match s.heap.get(a)?.clone() {
+            HeapObj::Object { props, proto, class: ObjClass::Ordinary } if proto == INTRINSIC_PROTO && props.iter().all(|p| p.key != "toJSON") => {
+                let mut kept = Vec::new();
+                for p in own_keys_order(&props) {
+                    if p.attrs & ENUMERABLE == 0 {
+                        continue;
+                    }
+                    let PVal::Data(val) = &p.val else { return None };
+                    if *val == Abs::Undef || is_fn(s, val) {
+                        continue;
+                    }
+                    kept.push(Prop::data(p.key.clone(), self.json_copy(s, val, stack)?));
+                }
+                Some(Abs::Ref(s.alloc(HeapObj::object(kept))))
+            }
+            HeapObj::Array(arr) if arr.props.is_empty() => {
+                let mut elems = Vec::with_capacity(arr.len());
+                for (i, e) in arr.elems.iter().enumerate() {
+                    elems.push(if arr.holes.contains(&i) || *e == Abs::Undef || is_fn(s, e) { Abs::Null } else { self.json_copy(s, e, stack)? });
+                }
+                Some(Abs::Ref(s.alloc(HeapObj::Array(ArrayObj::from(elems)))))
+            }
+            _ => None,
+        };
+        stack.pop();
+        r
     }
 
     /// Whether `f` is the unmodified `Object.defineProperty`.
@@ -10664,6 +10983,51 @@ impl Js {
                         s.facts.insert(*v, info);
                         self.pending_fixed.borrow_mut().insert(*v, fixed);
                     }
+                    args[0] = Abs::Dyn(r);
+                }
+            }
+        }
+        // `Array.prototype.indexOf/lastIndexOf/includes.call(list, x, ...)`
+        // (unmodified) on a runtime `list`: `x` is only compared by
+        // identity with what `list` holds, never kept nor handed to code
+        // `list` runs. A modeled object there is passed as a copy made for
+        // the call (no runtime value holds it, so none is it) and stays
+        // modeled.
+        if let (Abs::Dyn(RExpr::Get(f, call)), Some(Abs::Dyn(_)), Some(Abs::Ref(x))) = (&callee, args.first(), args.get(1).cloned()) {
+            let search = match &**f {
+                RExpr::Get(p, m) if matches!(m.as_str(), "indexOf" | "lastIndexOf" | "includes") => {
+                    matches!(&**p, RExpr::Get(g, pr) if pr == "prototype" && matches!(&**g, RExpr::Global(a) if a == "Array"))
+                }
+                _ => false,
+            };
+            if call == "call"
+                && search
+                && self.pristine("Array")
+                && self.pristine("Function")
+                && matches!(s.heap.get(&x), Some(HeapObj::Object { .. } | HeapObj::Array(_)))
+            {
+                let heap = s.heap.clone();
+                let copy = self.materialize_value(&Abs::Ref(x), &heap, out);
+                args[1] = Abs::Dyn(copy);
+            }
+        }
+        // `JSON.stringify(o)` (unmodified) of a modeled object holding
+        // runtime values (which only the runtime prints): passed a copy of
+        // what it prints (no property it skips, `null` for an array
+        // element it prints as `null`); `o` itself stays modeled.
+        if let (Abs::Dyn(RExpr::Get(f, m)), [Abs::Ref(root)]) = (&callee, args.as_slice()) {
+            let root = *root;
+            if m == "stringify"
+                && matches!(&**f, RExpr::Global(g) if g == "JSON")
+                && self.pristine("JSON")
+                && self.pristine("Object")
+                && self.pristine("Array")
+                && self.json_stringify(s, &Abs::Ref(root), &mut String::new(), &mut vec![]).is_none()
+            {
+                let mut probe = s.clone();
+                if let Some(copy @ Abs::Ref(_)) = self.json_copy(&mut probe, &Abs::Ref(root), &mut vec![]) {
+                    let heap = probe.heap.clone();
+                    let r = self.materialize_value(&copy, &heap, out);
                     args[0] = Abs::Dyn(r);
                 }
             }
@@ -13266,6 +13630,9 @@ impl Js {
         match &heap[&addr] {
             // A choice of objects: both sides, chosen at runtime.
             HeapObj::Choice { cond, a, b } => {
+                if !choice_objects_only(heap, addr) {
+                    self.maybe_primitive_escapes.borrow_mut().insert(dst);
+                }
                 let (ea, eb) = (self.mat_inline(a, heap, out, seen), self.mat_inline(b, heap, out, seen));
                 out.push(Op::Assign { var: dst, expr: RExpr::Opaque("?:".into(), vec![cond.to_rexpr(), ea, eb]) });
             }
@@ -13671,6 +14038,9 @@ impl Js {
         match &heap[&addr] {
             // (A choice is no shell: it is its sides, which are.)
             HeapObj::Choice { cond, a, b } => {
+                if !choice_objects_only(heap, addr) {
+                    self.maybe_primitive_escapes.borrow_mut().insert(dst);
+                }
                 let (ea, eb) = (self.mat_value(a, heap, shells, fills, seen), self.mat_value(b, heap, shells, fills, seen));
                 shells.push(Op::Assign { var: dst, expr: RExpr::Opaque("?:".into(), vec![cond.to_rexpr(), ea, eb]) });
             }
@@ -14350,7 +14720,10 @@ impl Js {
     /// escape variable), or a temp holding a `new` or `Object.create` result?
     fn known_object(&self, e: &RExpr) -> bool {
         match e {
-            RExpr::Var(v) => (Js::escape_var(0)..Js::escape_var(400_000)).contains(v) || self.object_temps.borrow().contains(v),
+            RExpr::Var(v) => {
+                ((Js::escape_var(0)..Js::escape_var(400_000)).contains(v) && !self.maybe_primitive_escapes.borrow().contains(v))
+                    || self.object_temps.borrow().contains(v)
+            }
             e => makes_object(e),
         }
     }
