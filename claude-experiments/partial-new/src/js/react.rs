@@ -72,6 +72,10 @@ const E_SPREAD: usize = 5;
 /// `defaultProps`); `false`: the config's, React adding the type's
 /// `defaultProps` at runtime (its props are read from the element made).
 const E_PROPS_KNOWN: usize = 6;
+/// Its props a runtime config's (`E_PROPS` a runtime value) with the type's
+/// known `defaultProps` (an object of them): props made on their first read
+/// (see `element_props`); else `undefined`.
+const E_DEFAULTS: usize = 7;
 
 pub(super) struct React {
     /// The functions `__optimizeReactComponentTree` named, by source fid.
@@ -235,6 +239,58 @@ impl Js {
         }
     }
 
+    /// `element.props` of an element whose props are a runtime config's
+    /// with known defaults (`E_DEFAULTS`): made now as React makes them, a
+    /// copy of the config with each default where a prop is `undefined`, and
+    /// the element's props from here on.
+    pub(super) fn element_props(&self, s: &mut State, addr: usize, pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
+        let HeapObj::Builtin { data, .. } = &s.heap[&addr] else { return None };
+        let (Abs::Dyn(config), Abs::Ref(d)) = (&data[E_PROPS], &data[E_DEFAULTS]) else { return None };
+        let (config, d) = (config.clone(), *d);
+        let HeapObj::Object { props: defaults, .. } = s.heap[&d].clone() else { unreachable!("defaults are an object") };
+        let fresh = self.aux_var(56, pc, addr);
+        let t = self.aux_var(57, pc, addr);
+        out.push(Op::NewObject { dst: fresh, fields: vec![] });
+        let assign = RExpr::Get(Box::new(RExpr::Global("Object".into())), "assign".into());
+        let made = RExpr::Call(Box::new(assign), vec![RExpr::Var(fresh), config.clone()]);
+        // (What is known of them: the config's, a default where it reads
+        // `undefined`; known of the variable they are made in, see
+        // `track_defs`.)
+        if !self.facts_off {
+            let base = match &config {
+                RExpr::Var(c) => s.facts.get(c).map(|i| i.props.clone()).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let mut known = Vec::new();
+            for (k, i) in base {
+                let v = match defaults.iter().find(|p| p.key == k) {
+                    Some(Prop { val: PVal::Data(d), .. }) if i.eq == Some(RExpr::Undef) => Info::of_const(&d.to_rexpr()),
+                    Some(_) => continue,
+                    None => Some(i),
+                };
+                if let Some(v) = v {
+                    known.push((k, v));
+                }
+            }
+            if !known.is_empty() {
+                self.declared_types.borrow_mut().insert(t, (made.clone(), Info { types: crate::facts::T_OBJ, truthy: Some(true), props: known, ..Info::top() }));
+            }
+        }
+        self.emit_temp(s, t, made, pc, out);
+        for p in defaults.iter() {
+            let PVal::Data(v) = &p.val else { unreachable!("defaults are data") };
+            let cur = RExpr::Get(Box::new(RExpr::Var(t)), p.key.clone());
+            let undef = RExpr::Bin(Bop::Eq, Box::new(cur.clone()), Box::new(RExpr::Undef));
+            out.push(Op::SetProp { obj: RExpr::Var(t), key: p.key.clone(), val: RExpr::Opaque("?:".into(), vec![undef, v.to_rexpr(), cur]) });
+        }
+        if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&addr) {
+            data[E_PROPS] = Abs::Dyn(RExpr::Var(t));
+            data[E_PROPS_KNOWN] = Abs::Bool(true);
+            data[E_DEFAULTS] = Abs::Undef;
+        }
+        Some(Abs::Dyn(RExpr::Var(t)))
+    }
+
     /// The expression that makes, at runtime, the built-in value this module
     /// models (`data` of kind `kind`, at `addr`), its parts materialized by
     /// `mat`, after the ops it pushes on `pre`.
@@ -339,9 +395,18 @@ impl Js {
                 IS_STATIC => Abs::Bool(
                     Js::is_element(&s.heap, args.first()) || matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Array(_)))),
                 ),
-                INLINABLE => Abs::Bool(self.inlinable(s, args.first())),
+                INLINABLE => {
+                    let r = self.inlinable(s, args.first());
+                    if env_flag!("REACT_DEBUG") {
+                        eprintln!("[REACT] inlinable={r} type={:?}", args.first().and_then(|e| self.element_component(s, e)).map(|f| &self.names[f]));
+                    }
+                    Abs::Bool(r)
+                }
                 RENDERABLE => {
                     let r = Js::renderable(&s.heap, args.first().unwrap_or(&Abs::Undef));
+                    if env_flag!("REACT_DEBUG") {
+                        eprintln!("[REACT] renderable={r} of {:?}: {:?}", args.get(1).and_then(|e| self.element_component(s, e)).map(|f| &self.names[f]), args.first());
+                    }
                     if r {
                         react.inlined.set(react.inlined.get() + 1);
                     } else if let Some(f) = args.get(1).and_then(|e| self.element_component(s, e)) {
@@ -439,7 +504,7 @@ impl Js {
         if kind != ELEMENT {
             return None;
         }
-        self.plain_function(s, &data[E_TYPE])
+        self.plain_function(s, &data[E_TYPE]).map(|(f, _)| f)
     }
 
     /// An element (`data`) whose children React renders as they are: of a
@@ -470,7 +535,11 @@ impl Js {
         if kind != ELEMENT || data[E_KEY] != Abs::Null || data[E_REF] != Abs::Null {
             return false;
         }
-        let Some(fid) = self.plain_function(s, &data[E_TYPE]) else { return false };
+        let Some((fid, _)) = self.plain_function(s, &data[E_TYPE]) else { return false };
+        // (Its props as React makes them: see `create_element`.)
+        if data[E_PROPS_KNOWN] != Abs::Bool(true) && !matches!(data[E_DEFAULTS], Abs::Ref(_)) {
+            return false;
+        }
         // (A component is rendered in place everywhere in a root or nowhere:
         // where it renders, React then sees what stands for it in every
         // render, keyed for it, never its element on one path and what it
@@ -483,26 +552,38 @@ impl Js {
             && self.nparams[fid] <= 1
     }
 
-    /// The source function `t` is, when its code is known and its object
-    /// holds only what it was made with (no `defaultProps`, no class
-    /// prototype): a modeled closure, or a runtime function of known code
-    /// (`facts::KnownFn::as_made`).
-    fn plain_function(&self, s: &State, t: &Abs) -> Option<usize> {
-        match t {
+    /// The source function `t` is, when its code is known and React's
+    /// contract lets its rendering be its call: its object held, when known,
+    /// its own `prototype` as made (no class's) and besides only
+    /// `displayName`, `propTypes` (development checks) and `defaultProps` (a
+    /// record of primitives); with those defaults. A modeled closure, or a
+    /// runtime function of known code (`facts::KnownFn::object`).
+    fn plain_function(&self, s: &State, t: &Abs) -> Option<(usize, Vec<(String, Abs)>)> {
+        let (fid, object) = match t {
             Abs::Ref(a) => match s.heap.get(a)? {
-                HeapObj::Closure { fid, props, known: true, ident: None, .. } => {
-                    let own_proto = self.own_prototype(*a, &s.heap, WRITABLE);
-                    let plain = props.iter().all(|p| p.key == "prototype" && own_proto.is_some_and(|p| matches!(&s.heap[&p], HeapObj::Object { props, .. } if props.len() == 1)));
-                    plain.then_some(*fid)
-                }
-                _ => None,
+                HeapObj::Closure { fid, known: true, ident: None, .. } => (*fid, self.fn_object(*a, &s.heap)),
+                _ => return None,
             },
             Abs::Dyn(RExpr::Var(v)) => {
                 let kf = s.facts.get(v)?.callee.clone()?;
-                kf.as_made.then_some(kf.fid)
+                (kf.fid, kf.object.clone())
             }
-            _ => None,
+            _ => return None,
+        };
+        if !object.proto_as_made {
+            return None;
         }
+        let mut defaults = Vec::new();
+        for (k, v) in &object.props {
+            match (k.as_str(), v) {
+                ("displayName" | "propTypes", _) => {}
+                ("defaultProps", Some(crate::facts::FnObjectValue::Record(r))) => {
+                    defaults = r.iter().map(|(k, e)| (k.clone(), Abs::from_const_rexpr(e).expect("a record of primitives"))).collect();
+                }
+                _ => return None,
+            }
+        }
+        Some((fid, defaults))
     }
 
     /// `React.createElement(type, config, ...children)` as an element, when
@@ -519,10 +600,33 @@ impl Js {
         // (Any other type: its element is made as written, React adding
         // the type's `defaultProps` when it makes it; what it holds is not
         // read from the model.)
-        let props_known = matches!(ty, Abs::Str(_)) || fragment || self.plain_function(s, &ty).is_some();
+        let plain = self.plain_function(s, &ty);
+        let defaults = plain.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
+        let props_known = matches!(ty, Abs::Str(_)) || fragment || plain.is_some();
         let mut key = Abs::Null;
         let mut r = Abs::Null;
         let mut props: Vec<Prop> = Vec::new();
+        // A runtime config known to give no key or ref (a spread of React's
+        // props: `Object.assign({}, props, {...})`), with no children after
+        // it: its element's props are its own properties (React's copy of
+        // them, with the type's `defaultProps` when there are some).
+        if let (Some(Abs::Dyn(RExpr::Var(c))), 2) = (args.get(1), args.len()) {
+            let undef = |k: &str| s.facts.get(c).is_some_and(|i| i.props.iter().any(|(pk, pi)| pk == k && pi.eq == Some(RExpr::Undef)));
+            if !(undef("key") && undef("ref")) {
+                return None;
+            }
+            // (Defaults: the props are the config's with them, made when
+            // read.)
+            let defaults_obj = if plain.is_some() && !defaults.is_empty() && self.pristine("Object") {
+                let props = defaults.iter().map(|(k, v)| Prop::data(k.clone(), v.clone())).collect();
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }))
+            } else {
+                Abs::Undef
+            };
+            let data =
+                vec![module, ty, Abs::Null, Abs::Null, Abs::Dyn(RExpr::Var(*c)), Abs::Bool(false), Abs::Bool(props_known && defaults.is_empty()), defaults_obj];
+            return Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })));
+        }
         match args.get(1).cloned().unwrap_or(Abs::Undef) {
             Abs::Null | Abs::Undef => {}
             Abs::Ref(c) => {
@@ -569,8 +673,16 @@ impl Js {
                 props.push(Prop::data("children".into(), Abs::Ref(arr)));
             }
         }
+        // The type's `defaultProps`, where a prop is `undefined`.
+        for (k, v) in defaults {
+            match props.iter_mut().find(|p| p.key == k) {
+                Some(p) if p.val == PVal::Data(Abs::Undef) => p.val = PVal::Data(v),
+                Some(_) => {}
+                None => props.push(Prop::data(k, v)),
+            }
+        }
         let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
-        let data = vec![module, ty, key, r, Abs::Ref(p), Abs::Bool(spread), Abs::Bool(props_known)];
+        let data = vec![module, ty, key, r, Abs::Ref(p), Abs::Bool(spread), Abs::Bool(props_known), Abs::Undef];
         Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })))
     }
 
@@ -786,7 +898,15 @@ impl Js {
             react.root.set(Some(fid));
             react.grew.set(false);
             let before = react.inlined.get();
-            let made = self.make_model_body_fn(fid, rfid, forms, render, root_self_var(rfid));
+            // (React's props: `key` and `ref` read `undefined` on them.)
+            let undef = Info::of_const(&RExpr::Undef).expect("undefined is a constant");
+            let props_info = Info {
+                types: crate::facts::T_OBJ,
+                truthy: Some(true),
+                props: vec![("key".to_string(), undef.clone()), ("ref".to_string(), undef)],
+                ..Info::top()
+            };
+            let made = self.make_model_body_fn(fid, rfid, forms, render, root_self_var(rfid), &[(0, props_info)]);
             self.react_building.set(None);
             react.root.set(None);
             if made && react.grew.get() {

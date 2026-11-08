@@ -58,14 +58,39 @@ impl Bound {
 /// The function a runtime value is: its code (`fid`) and what its closure
 /// captured, each a runtime expression. A function's code and captures never
 /// change, so a call of the value can run that code (see `Js::known_callee`).
-/// `as_made`: when this was learned, the function object held only what it
-/// was made with (its own fresh `prototype`, nothing else); that may have
-/// changed since, and only a host model's contract (`--react`) relies on it.
+/// `object`: what its function object held when this was learned (it may
+/// have changed since: only a host model's contract, `--react`, relies on
+/// it).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct KnownFn {
     pub fid: usize,
     pub caps: Vec<KnownCap>,
-    pub as_made: bool,
+    pub object: FnObject,
+}
+
+/// What a function object held, as far as it is told by values with no
+/// identity of their own (see `KnownFn::object`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+pub struct FnObject {
+    /// Its `prototype` was still the object it was made with, holding only
+    /// its `constructor`.
+    pub proto_as_made: bool,
+    /// Its other own properties: data properties holding a primitive or an
+    /// ordinary object of primitives (`None`: any other value), in order.
+    pub props: Vec<(String, Option<FnObjectValue>)>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum FnObjectValue {
+    Prim(RExpr),
+    Record(Vec<(String, RExpr)>),
+}
+
+impl FnObject {
+    /// It held only what it was made with.
+    pub fn as_made(&self) -> bool {
+        self.proto_as_made && self.props.is_empty()
+    }
 }
 
 /// One capture of a `KnownFn`: the value captured, or (`cell`) the value a

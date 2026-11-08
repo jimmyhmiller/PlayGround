@@ -1799,7 +1799,24 @@ impl State {
                 add(c);
             }
         }
-        let named: std::collections::HashSet<usize> = vars.into_iter().collect();
+        let mut named: std::collections::HashSet<usize> = vars.into_iter().collect();
+        // (And what a kept fact names: a known function's captures.)
+        let mut todo: Vec<usize> = named.iter().copied().collect();
+        while let Some(v) = todo.pop() {
+            let Some(kf) = self.facts.get(&v).and_then(|i| i.callee.clone()) else { continue };
+            for c in &kf.caps {
+                let e = match &c.value {
+                    crate::facts::KnownVal::Expr(e) | crate::facts::KnownVal::Module(_, e) => e,
+                };
+                let mut vs = Vec::new();
+                crate::coalesce::rexpr_vars(e, &mut vs);
+                for w in vs {
+                    if named.insert(w) {
+                        todo.push(w);
+                    }
+                }
+            }
+        }
         if self.facts.keys().any(|v| !named.contains(v)) {
             self.facts = self.facts.iter().filter(|(v, _)| named.contains(*v)).map(|(k, v)| (*k, v.clone())).collect();
         }
@@ -3582,10 +3599,10 @@ enum Shape {
     /// A static primitive (a binding never reassigned), not passed.
     Static(Abs),
     /// A function, passed in, whose code (`fid`) and captures are known:
-    /// calls of it run that code (`facts::KnownFn`; `as_made` its). Its
+    /// calls of it run that code (`facts::KnownFn`; `object` its). Its
     /// captures' runtime values are passed in too (after the closure's own
     /// captures, in the order `Js::import_paths` gives).
-    Fn { fid: usize, caps: Vec<CapForm>, as_made: bool },
+    Fn { fid: usize, caps: Vec<CapForm>, object: crate::facts::FnObject },
     /// A module handle (see `HeapObj::Builtin`'s `Module`), passed in: the
     /// module `require(name)` gave.
     Module(String),
@@ -4359,7 +4376,7 @@ impl Js {
             }
             Abs::Ref(a) if !path.contains(a) => {
                 let Some(HeapObj::Closure { fid, captured, .. }) = heap.get(a) else { return Shape::Runtime };
-                let as_made = self.fn_as_made(*a, heap);
+                let object = self.fn_object(*a, heap);
                 // (Its captures' values are passed: room for them.)
                 let need = captured.iter().filter(|c| !matches!(c, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null)).count();
                 if *budget < need {
@@ -4380,18 +4397,47 @@ impl Js {
                     })
                     .collect();
                 path.pop();
-                Shape::Fn { fid, caps, as_made }
+                Shape::Fn { fid, caps, object }
             }
             _ => Shape::Runtime,
         }
     }
 
-    /// The function object at `addr` holds only what it was made with: no
-    /// property but its own `prototype`, as made (only its `constructor`).
-    fn fn_as_made(&self, addr: usize, heap: &Heap) -> bool {
-        let Some(HeapObj::Closure { props, ident: None, .. }) = heap.get(&addr) else { return false };
+    /// What the function object at `addr` holds (see `facts::FnObject`).
+    fn fn_object(&self, addr: usize, heap: &Heap) -> crate::facts::FnObject {
+        use crate::facts::{FnObject, FnObjectValue};
+        let Some(HeapObj::Closure { props, ident: None, known: true, .. }) = heap.get(&addr) else {
+            return FnObject { proto_as_made: false, props: vec![("?".into(), None)] };
+        };
         let own = self.own_prototype(addr, heap, WRITABLE);
-        props.iter().all(|p| p.key == "prototype" && own.is_some_and(|o| matches!(heap.get(&o), Some(HeapObj::Object { props, .. }) if props.len() == 1)))
+        let proto_as_made = own.is_some_and(|o| matches!(heap.get(&o), Some(HeapObj::Object { props, .. }) if props.len() == 1))
+            || (own.is_none() && !props.iter().any(|p| p.key == "prototype"));
+        let prim = |v: &Abs| matches!(v, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Null | Abs::Undef).then(|| v.to_rexpr());
+        let out = props
+            .iter()
+            .filter(|p| p.key != "prototype")
+            .map(|p| {
+                let v = match &p.val {
+                    PVal::Data(v) => prim(v).map(FnObjectValue::Prim).or_else(|| match v {
+                        Abs::Ref(r) => match heap.get(r) {
+                            Some(HeapObj::Object { props: rp, proto, class: ObjClass::Ordinary }) if *proto == INTRINSIC_PROTO => rp
+                                .iter()
+                                .map(|q| match &q.val {
+                                    PVal::Data(x) if q.attrs & ENUMERABLE != 0 => prim(x).map(|e| (q.key.clone(), e)),
+                                    _ => None,
+                                })
+                                .collect::<Option<Vec<_>>>()
+                                .map(FnObjectValue::Record),
+                            _ => None,
+                        },
+                        _ => None,
+                    }),
+                    PVal::Accessor { .. } => None,
+                };
+                (p.key.clone(), v)
+            })
+            .collect();
+        FnObject { proto_as_made, props: out }
     }
 
     /// The values a closure passes its residual function after its own
@@ -4583,7 +4629,7 @@ impl Js {
     /// Facts of `var` (and the variables of what it captured, at `at`) when
     /// `shape` is a function of known code.
     fn known_fn_facts(&self, shape: &Shape, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, facts: &mut crate::facts::Facts, var: usize) {
-        let Shape::Fn { fid, caps, as_made } = shape else { return };
+        let Shape::Fn { fid, caps, object } = shape else { return };
         let mut kcaps = Vec::with_capacity(caps.len());
         for (j, f) in caps.iter().enumerate() {
             let (sh, cell) = match f {
@@ -4599,7 +4645,7 @@ impl Js {
             self.known_fn_facts(sh, &p, import_var, facts, w);
             kcaps.push(crate::facts::KnownCap { cell, value: Js::known_val(sh, w) });
         }
-        let kf = crate::facts::KnownFn { fid: *fid, caps: kcaps, as_made: *as_made };
+        let kf = crate::facts::KnownFn { fid: *fid, caps: kcaps, object: object.clone() };
         facts.insert(var, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
     }
 
@@ -4730,9 +4776,10 @@ impl Js {
     /// `forms`) whose body is `model`'s code instead (a host model's: see
     /// `react`), with the closure's function a runtime function of known
     /// code in `me` (`facts::KnownFn`): what `model` calls it through.
-    /// `false` (the function unusable) when the body needs `me` itself,
-    /// which no variable of the residual function holds.
-    fn make_model_body_fn(&self, fid: usize, rfid: usize, forms: &[CapForm], model: usize, me: usize) -> bool {
+    /// `param_facts`: what is known of its parameters (by index). `false`
+    /// (the function unusable) when the body needs `me` itself, which no
+    /// variable of the residual function holds.
+    fn make_model_body_fn(&self, fid: usize, rfid: usize, forms: &[CapForm], model: usize, me: usize, param_facts: &[(usize, Info)]) -> bool {
         let ncap = self.ncaptured[fid];
         let nparams = self.nparams[model];
         let ntake = ncap + Js::import_paths(forms).len();
@@ -4740,8 +4787,12 @@ impl Js {
         // The closure's function: its code, its captures what it is given.
         let (mut facts, caps) = self.taken_values(rfid, forms, ncap);
         let kcaps: Vec<crate::facts::KnownCap> = caps.into_iter().map(|t| crate::facts::KnownCap { cell: t.cell, value: t.value }).collect();
-        let kf = crate::facts::KnownFn { fid, caps: kcaps, as_made: false };
+        let kf = crate::facts::KnownFn { fid, caps: kcaps, object: crate::facts::FnObject { proto_as_made: false, props: vec![("?".into(), None)] } };
         facts.insert(me, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
+        // (What the model's contract says of its parameters.)
+        for (j, info) in param_facts {
+            facts.insert(Js::residual_param_var(rfid, *j), info.clone());
+        }
         let mut start = self.body_start(model, rfid, facts, nparams);
         for j in 0..nparams {
             start.frames[0].locals[self.ncaptured[model] + j] = Abs::Dyn(RExpr::Var(Js::residual_param_var(rfid, j)));
@@ -7485,6 +7536,11 @@ impl Js {
                         HeapObj::Builtin { kind, .. } if kind == react::ELEMENT => {
                             if let Some(v) = Js::element_member(&s.heap, addr, k) {
                                 return self.push(s, v);
+                            }
+                            if k == "props" {
+                                if let Some(v) = self.element_props(s, addr, pc, out) {
+                                    return self.push(s, v);
+                                }
                             }
                         }
                         _ => {}
@@ -13100,6 +13156,9 @@ impl Js {
                 // (which would runtime-ize everything the try touches — the
                 // simple.js byte array). The call is still emitted as a residual
                 // effect; only the throw-into-the-catch concern is waived.
+                // (What is known of `Object.assign`'s result, from its
+                // arguments as they are before the call: it only reads them.)
+                let assign_info = self.object_assign_info(s, &callee, &args);
                 let nonthrow = matches!(&callee, Abs::Dyn(e) if self.call_nonthrowing(s, e, &args));
                 let symbol_call = matches!(&callee, Abs::Dyn(e) if self.is_symbol_call(e, &args)) && this == Abs::Undef;
                 if env_flag!("CALL_DEBUG") && !s.handlers.is_empty() && !nonthrow {
@@ -13177,6 +13236,10 @@ impl Js {
                     RExpr::Call(c, a) => self.react_runtime_result(c, a, dst, s),
                     _ => None,
                 };
+                // (Known of the variable it defines: see `track_defs`.)
+                if let Some(info) = assign_info {
+                    self.declared_types.borrow_mut().insert(dst, (expr.clone(), info));
+                }
                 self.emit_temp(s, dst, expr, pc, out);
                 s.top_mut().pc += 1;
                 self.finish_call(s, result.unwrap_or(Abs::Dyn(RExpr::Var(dst))), this, ret, pc, out);
@@ -16329,6 +16392,75 @@ impl Js {
             out.push(RExpr::Var(dst));
         }
         out
+    }
+
+    /// What is known of the result of `Object.assign(target, ...sources)`
+    /// (the intrinsic) made with `args`: a property every one of them is
+    /// known not to give it (a modeled ordinary object without it, a value
+    /// whose facts say it reads `undefined`, a `null` or `undefined` source)
+    /// reads `undefined` on it, when `Object.prototype` has no such member;
+    /// one a modeled source after every runtime one gives is that value.
+    fn object_assign_info(&self, s: &State, callee: &Abs, args: &[Abs]) -> Option<Info> {
+        if self.facts_off || !self.pristine("Object") {
+            return None;
+        }
+        let Abs::Dyn(RExpr::Get(o, m)) = callee else { return None };
+        if m != "assign" || !matches!(&**o, RExpr::Global(g) if g == "Object") || args.is_empty() {
+            return None;
+        }
+        let undef = |i: &Info| i.eq == Some(RExpr::Undef);
+        // (Candidates: what the facts of a runtime argument rule out.)
+        let mut keys: Vec<String> = Vec::new();
+        for a in args {
+            if let Abs::Dyn(RExpr::Var(v)) = a {
+                if let Some(i) = s.facts.get(v) {
+                    keys.extend(i.props.iter().filter(|(_, pi)| undef(pi)).map(|(k, _)| k.clone()));
+                }
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        let object_proto_member = |k: &str| {
+            matches!(
+                k,
+                "constructor" | "toString" | "toLocaleString" | "valueOf" | "hasOwnProperty" | "isPrototypeOf" | "propertyIsEnumerable" | "__proto__"
+                    | "__defineGetter__" | "__defineSetter__" | "__lookupGetter__" | "__lookupSetter__"
+            )
+        };
+        let lacks = |a: &Abs, k: &str, target: bool| match a {
+            Abs::Null | Abs::Undef => !target,
+            Abs::Dyn(RExpr::Var(v)) => s.facts.get(v).is_some_and(|i| i.props.iter().any(|(pk, pi)| pk == k && undef(pi))),
+            Abs::Ref(r) => matches!(s.heap.get(r), Some(o @ HeapObj::Object { proto, class: ObjClass::Ordinary, .. }) if o.own(k).is_none() && *proto == INTRINSIC_PROTO),
+            _ => false,
+        };
+        let mut props: Vec<(String, Info)> = keys
+            .into_iter()
+            .filter(|k| !object_proto_member(k) && args.iter().enumerate().all(|(i, a)| lacks(a, k, i == 0)))
+            .map(|k| (k, Info::of_const(&RExpr::Undef).expect("undefined is a constant")))
+            .collect();
+        // A primitive a modeled source after every runtime one gives: it is
+        // the result's (nothing after it changes it; a later modeled source
+        // giving the key too is the one).
+        let last_runtime = args.iter().rposition(|a| !matches!(a, Abs::Null | Abs::Undef) && !matches!(a, Abs::Ref(r) if matches!(s.heap.get(r), Some(HeapObj::Object { class: ObjClass::Ordinary, proto, .. }) if *proto == INTRINSIC_PROTO)));
+        let from = last_runtime.map_or(0, |i| i + 1);
+        for a in &args[from..] {
+            let Abs::Ref(r) = a else { continue };
+            let Some(HeapObj::Object { props: ps, .. }) = s.heap.get(r) else { continue };
+            for p in ps.iter() {
+                if p.attrs & ENUMERABLE == 0 || object_proto_member(&p.key) {
+                    continue;
+                }
+                let info = match &p.val {
+                    PVal::Data(v @ (Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Null | Abs::Undef)) => Info::of_const(&v.to_rexpr()),
+                    _ => None,
+                };
+                props.retain(|(k, _)| *k != p.key);
+                if let Some(info) = info {
+                    props.push((p.key.clone(), info));
+                }
+            }
+        }
+        (!props.is_empty()).then(|| Info { types: crate::facts::T_OBJ, truthy: Some(true), props, ..Info::top() })
     }
 
     /// The runtime value a handle at `addr` is (a runtime function of known
