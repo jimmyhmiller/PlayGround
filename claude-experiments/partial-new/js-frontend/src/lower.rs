@@ -294,6 +294,10 @@ impl Binding {
 struct FnCtx {
     /// Lowering a script's top-level code: there `this` is the global object.
     script_top: bool,
+    /// Variables nothing ever reads (of this function or an enclosing one):
+    /// an assignment to one is only its value, a declaration only its
+    /// initializer's effects, and it needs no cell.
+    dead: HashSet<String>,
     scopes: Vec<HashMap<String, Binding>>,
     next_slot: usize,
     max_slot: usize,
@@ -456,6 +460,7 @@ impl FnCtx {
     fn new(outer_names: HashSet<String>) -> Self {
         FnCtx {
             script_top: false,
+            dead: HashSet::new(),
             scopes: vec![HashMap::new()],
             next_slot: 0,
             max_slot: 0,
@@ -744,7 +749,31 @@ impl Compiler {
                 _ => None,
             })
             .collect();
+        // Variables declared here that nothing reads (no `eval` could): dead.
+        {
+            let declared: BTreeSet<&String> = info.vars.iter().chain(info.top_lexical.iter()).chain(info.lexical.iter()).collect();
+            let mut inherited: HashSet<String> = std::mem::take(&mut ctx.dead);
+            inherited.retain(|n| !info.bound.contains(n));
+            let mut dead = inherited;
+            let reads = read_names(params, stmts);
+            if !reads.contains("eval") {
+                let fns = fn_decl_names(stmts);
+                for n in declared {
+                    if !reads.contains(n.as_str())
+                        && !param_names.contains(&n.as_str())
+                        && !fns.contains(n)
+                        && n != "arguments"
+                        && !n.starts_with('%')
+                        && !ctx.script_globals.contains(n)
+                    {
+                        dead.insert(n.clone());
+                    }
+                }
+            }
+            ctx.dead = dead;
+        }
         ctx.boxed_set = boxed_locals(&info, &param_names, &fn_decl_names(stmts));
+        ctx.boxed_set.retain(|n| !ctx.dead.contains(n));
         // Sloppy code with simple parameters: `arguments[i]` and parameter
         // `i` are one variable while the call passed that argument. That is
         // only observable when a parameter is assigned or `arguments` is
@@ -1349,6 +1378,12 @@ impl Compiler {
             Prop(usize, String),
             Index(usize, usize),
             Private(usize, String),
+        }
+        // (An assignment to a variable nothing reads is its value.)
+        if let (ast::AssignOp::Assign, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(b))) = (a.op, &a.left) {
+            if ctx.dead.contains(&*b.id.sym) {
+                return self.lower_expr(&a.right, ctx);
+            }
         }
         let target = match &a.left {
             ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(b)) => Target::Name(b.id.sym.to_string()),
@@ -2318,6 +2353,7 @@ impl Compiler {
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.ctor = opts.ctor;
         ctx.privates = enclosing.privates.clone();
+        ctx.dead = enclosing.dead.clone();
         let own_directive = match &body {
             ArrowBody::Block(st) => has_use_strict(st),
             ArrowBody::BlockOwned(st) => has_use_strict(st),
@@ -2722,6 +2758,17 @@ impl Compiler {
                 continue;
             }
             let name = pat_ident(&d.name)?;
+            // (A variable nothing reads: only what its initializer does.)
+            if ctx.dead.contains(name) {
+                if !is_var {
+                    ctx.declare(name);
+                }
+                if let Some(e) = &d.init {
+                    let v = self.lower_expr(e, ctx)?;
+                    out.push(Stmt::ExprStmt(v));
+                }
+                continue;
+            }
             // `var x = c ? a : b` is an `if` (see `lower_cond_assign`).
             if let (true, Some(e)) = (
                 is_var && !ctx.boxed_set.contains(name) && !ctx.scopes[0].get(name).is_some_and(|b| b.boxed) && !ctx.script_globals.contains(name),
@@ -4638,6 +4685,54 @@ fn used_in_expr(e: &ast::Expr, out: &mut HashSet<String>) {
 /// (mutated). Boxing makes them shared `{value: ...}` cells so a closure's
 /// mutation is visible to everyone. A block-scoped name gets a fresh cell each
 /// time its block is entered (see `block_prologue`).
+/// Every name a function's code reads (a reference that is not only the
+/// target of a plain `=` or a binding), its nested functions' included.
+fn read_names(params: &[&ast::Pat], stmts: &[ast::Stmt]) -> HashSet<String> {
+    struct Reads(HashSet<String>);
+    impl swc_ecma_visit::Visit for Reads {
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            self.0.insert(i.sym.to_string());
+        }
+        // (A binding is no read; `x = e` writes `x`, `x += e` reads it too.)
+        fn visit_binding_ident(&mut self, _: &ast::BindingIdent) {}
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            if let ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(b)) = &a.left {
+                if a.op != ast::AssignOp::Assign {
+                    self.0.insert(b.id.sym.to_string());
+                }
+                swc_ecma_visit::VisitWith::visit_with(&*a.right, self);
+                return;
+            }
+            swc_ecma_visit::VisitWith::visit_children_with(a, self);
+        }
+        fn visit_fn_decl(&mut self, f: &ast::FnDecl) {
+            swc_ecma_visit::VisitWith::visit_with(&*f.function, self);
+        }
+        fn visit_fn_expr(&mut self, f: &ast::FnExpr) {
+            swc_ecma_visit::VisitWith::visit_with(&*f.function, self);
+        }
+        fn visit_class_decl(&mut self, c: &ast::ClassDecl) {
+            swc_ecma_visit::VisitWith::visit_with(&*c.class, self);
+        }
+        fn visit_class_expr(&mut self, c: &ast::ClassExpr) {
+            swc_ecma_visit::VisitWith::visit_with(&*c.class, self);
+        }
+        fn visit_labeled_stmt(&mut self, l: &ast::LabeledStmt) {
+            swc_ecma_visit::VisitWith::visit_with(&*l.body, self);
+        }
+        fn visit_break_stmt(&mut self, _: &ast::BreakStmt) {}
+        fn visit_continue_stmt(&mut self, _: &ast::ContinueStmt) {}
+    }
+    let mut r = Reads(HashSet::new());
+    for p in params {
+        swc_ecma_visit::VisitWith::visit_with(*p, &mut r);
+    }
+    for st in stmts {
+        swc_ecma_visit::VisitWith::visit_with(st, &mut r);
+    }
+    r.0
+}
+
 fn boxed_locals(info: &scope::FnInfo, params: &[&str], fn_decls: &[String]) -> HashSet<String> {
     let mut boxed = HashSet::new();
     let candidates = info
