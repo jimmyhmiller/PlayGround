@@ -3299,6 +3299,15 @@ const LET_WEIGHT: u64 = 32;
 /// that fits both, hence the env knob.)
 const SPEC_WEIGHT_BUDGET: u64 = 300_000_000;
 
+/// See `Js::take_mat_state`.
+struct MatState {
+    depth: usize,
+    deferred: Vec<(usize, usize)>,
+    in_progress: std::collections::HashSet<usize>,
+    pending_proto: Option<usize>,
+    proto_taken: bool,
+}
+
 pub struct Js {
     code: Vec<Instr>,
     leaders: Vec<bool>,
@@ -5014,6 +5023,34 @@ impl Js {
     /// whose code is known, one specialized with them (`forms`: its branches
     /// on them fold, its calls of them run their code); otherwise
     /// `residual_fn_for`.
+    /// The state of a materialization in progress (`mat_obj`), taken (and
+    /// cleared) while a residual function's body is specialized: it is of
+    /// the caller's heap, and the body has its own, whose addresses overlap
+    /// the caller's, so the body's escapes must neither defer into nor drain
+    /// the caller's queue (they did: `OrdMap::index: invalid key` in
+    /// `mat_contents`, or the wrong object when the address was in both).
+    fn take_mat_state(&self) -> MatState {
+        MatState {
+            depth: self.mat_closure_depth.replace(0),
+            deferred: std::mem::take(&mut *self.mat_deferred.borrow_mut()),
+            in_progress: std::mem::take(&mut *self.mat_in_progress.borrow_mut()),
+            pending_proto: self.pending_proto.replace(None),
+            proto_taken: self.proto_taken.replace(false),
+        }
+    }
+
+    fn restore_mat_state(&self, s: MatState) {
+        assert!(
+            self.mat_closure_depth.get() == 0 && self.mat_deferred.borrow().is_empty(),
+            "a residual function's body left a materialization unfinished"
+        );
+        self.mat_closure_depth.set(s.depth);
+        *self.mat_deferred.borrow_mut() = s.deferred;
+        *self.mat_in_progress.borrow_mut() = s.in_progress;
+        self.pending_proto.set(s.pending_proto);
+        self.proto_taken.set(s.proto_taken);
+    }
+
     fn residual_fn_for_closure(&self, fid: usize, forms: &[CapForm]) -> usize {
         if forms.iter().all(|f| *f == CapForm::PASSED) || env_flag!("PE_NO_CAPTURE_VARIANTS") {
             return self.residual_fn_for(fid);
@@ -5452,9 +5489,11 @@ impl Js {
         let saved_resid = self.in_residual_body.replace(true);
         let saved_strict = self.residual_strict.replace(strict);
         let saved_body = self.current_body.replace(Some(rfid));
+        let saved_mat = self.take_mat_state();
         self.building_fns.borrow_mut().insert(rfid);
         let body = self.specialize_nested(start);
         self.building_fns.borrow_mut().remove(&rfid);
+        self.restore_mat_state(saved_mat);
         self.current_body.set(saved_body);
         self.residual_strict.set(saved_strict);
         self.in_residual_body.set(saved_resid);
@@ -5659,7 +5698,9 @@ impl Js {
         let saved_halt = std::mem::take(&mut *self.halt_at.borrow_mut());
         let saved_try_stack = std::mem::take(&mut *self.residual_try_stack.borrow_mut());
         let saved_resid = self.in_residual_body.replace(true);
+        let saved_mat = self.take_mat_state();
         let mut body = self.specialize_nested(start);
+        self.restore_mat_state(saved_mat);
         self.in_residual_body.set(saved_resid);
         self.probing.set(saved_probing);
         self.try_taint.set(saved_taint);
