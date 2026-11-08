@@ -1627,10 +1627,6 @@ pub struct State {
     /// loop head (see `Js::counter_only_loop`). NOT part of the state's
     /// identity.
     branched_since_head: bool,
-    /// Whether this path has taken a dynamic branch at all, since its
-    /// specialization (the program's, a residual function body's) began: a
-    /// join of paths has. NOT part of the state's identity.
-    path_branched: bool,
     /// What this path knows about residual variables' values (see `facts`):
     /// learned from the branches it took and the expressions it assigned.
     facts: crate::facts::Facts,
@@ -4664,7 +4660,6 @@ impl Js {
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
             branched_since_head: false,
-            path_branched: false,
             facts: if self.facts_off { crate::facts::Facts::new() } else { facts },
         };
         // The body runs at runtime, at any point: what the top-level
@@ -4728,8 +4723,7 @@ impl Js {
     /// `react`), with the closure's function a runtime function of known
     /// code in `me` (`facts::KnownFn`): what `model` calls it through.
     /// `false` (the function unusable) when the body needs `me` itself,
-    /// which no variable of the residual function holds, or branches at
-    /// runtime.
+    /// which no variable of the residual function holds.
     fn make_model_body_fn(&self, fid: usize, rfid: usize, forms: &[CapForm], model: usize, me: usize) -> bool {
         let ncap = self.ncaptured[fid];
         let nparams = self.nparams[model];
@@ -4745,9 +4739,7 @@ impl Js {
             start.frames[0].locals[self.ncaptured[model] + j] = Abs::Dyn(RExpr::Var(Js::residual_param_var(rfid, j)));
         }
         let body = self.specialize_body(rfid, start, self.fn_strict[fid]);
-        // (Nor when it branches at runtime: see `react`'s `inlinable`, a
-        // model body renders in place only on a path that never branched.)
-        if crate::inline::used_vars(&body).contains(&me) || body.blocks.iter().any(|b| matches!(b.term, Terminator::Cond { .. })) {
+        if crate::inline::used_vars(&body).contains(&me) {
             // (The function stays, a program nothing refers to.)
             self.residual_fns.borrow_mut()[rfid].body = body;
             return false;
@@ -4833,7 +4825,6 @@ impl Js {
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
             branched_since_head: false,
-            path_branched: false,
             facts: crate::facts::Facts::new(),
         };
         self.alloc_fn_objects(&mut start, false);
@@ -5121,7 +5112,6 @@ impl Js {
             globals: im::OrdMap::new(),
             escaped: im::OrdSet::new(),
             branched_since_head: false,
-            path_branched: false,
             facts: crate::facts::Facts::new(),
         };
         self.alloc_fn_objects(&mut s, true);
@@ -6629,7 +6619,8 @@ fn compute_liveness(
                     }
                 }
                 match &code[pc] {
-                    Instr::Load(slot) if *slot < nslots[fid] => set(&mut v, *slot),
+                    // (Marking a cell final reads its slot: see `Stmt::FinalCell`.)
+                    Instr::Load(slot) | Instr::FinalCell(slot) if *slot < nslots[fid] => set(&mut v, *slot),
                     Instr::Store(slot) if *slot < nslots[fid] => clear(&mut v, *slot),
                     // (The call made again reads its captures and arguments.)
                     Instr::RerunAtRuntime => {
@@ -7467,7 +7458,7 @@ impl Js {
                     let addr = *addr;
                     match &s.heap[&addr] {
                         HeapObj::Builtin { kind, .. } if kind == react::MODULE => {
-                            let v = self.module_member(s, addr, k);
+                            let v = self.module_member(s, addr, k, pc, out);
                             return self.push(s, v);
                         }
                         HeapObj::Builtin { kind, .. } if kind == react::ELEMENT => {
@@ -8879,13 +8870,11 @@ impl Js {
                         tstate.top_mut().dyn_ctl = true;
                         tstate.top_mut().branched = true;
                         tstate.branched_since_head = true;
-                        tstate.path_branched = true;
                         let mut fstate = s.clone();
                         fstate.top_mut().pc = pc + 1; // truthy branch
                         fstate.top_mut().dyn_ctl = true;
                         fstate.top_mut().branched = true;
                         fstate.branched_since_head = true;
-                        fstate.path_branched = true;
                         // Only schedule a join merge when arms assign primitive
                         // slots differently. With nothing to merge (e.g. an empty
                         // else, or arms that only push to an already-escaped
@@ -9450,7 +9439,6 @@ impl Js {
             mf.branched = sf.branched;
         }
         m.branched_since_head = s.branched_since_head;
-        m.path_branched = true;
         // (Every value that differs is unset until its choice is made: the
         // truthy arm's fresh objects are not in the merged heap.)
         for slot in 0..fa.locals.len() {
@@ -15089,10 +15077,15 @@ impl Js {
     /// reference boxing pattern (`var c = {value: ...}` captured by a closure
     /// whose own value is stored back into `c`).
     fn materialize_value(&self, v: &Abs, heap: &Heap, out: &mut Vec<Op>) -> RExpr {
+        self.materialize_value_made(v, heap, out).0
+    }
+
+    /// `materialize_value`, and the objects it made (by address).
+    fn materialize_value_made(&self, v: &Abs, heap: &Heap, out: &mut Vec<Op>) -> (RExpr, HashMap<usize, usize>) {
         let mut seen = HashMap::new();
         // Acyclic graphs use the compact inline form (`{a: 1}`, `[1, 2]`); only a
         // genuinely cyclic graph needs the verbose two-phase shell+fill form.
-        if matches!(v, Abs::Ref(a) if Self::graph_cyclic(heap, *a)) {
+        let r = if matches!(v, Abs::Ref(a) if Self::graph_cyclic(heap, *a)) {
             let mut shells = Vec::new();
             let mut fills = Vec::new();
             let r = self.mat_value(v, heap, &mut shells, &mut fills, &mut seen);
@@ -15101,7 +15094,8 @@ impl Js {
             r
         } else {
             self.mat_inline(v, heap, out, &mut seen)
-        }
+        };
+        (r, seen)
     }
 
     /// Materialize `v` into the residual variable `dst`, reusing an external
@@ -15332,7 +15326,7 @@ impl Js {
                 }
                 let value = self.closure_value(rfid, addr, &o, caps);
                 out.push(Op::Assign { var: dst, expr: value });
-                let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
+                let kids: Vec<RExpr> = Js::emitted_children(&o).into_iter().map(|c| c.map_or(RExpr::Undef, |c| self.mat_inline(c, heap, out, seen))).collect();
                 self.emit_props(dst, addr, &o, &kids, heap, out);
             }
             // A module handle, or a value a host model made (see `react`).
@@ -15932,7 +15926,7 @@ impl Js {
                             if let HeapObj::Object { props, .. } | HeapObj::Closure { props, .. } = &mut o2 {
                                 props.retain(|pr| pr.key != skip_key);
                             }
-                            let kids: Vec<RExpr> = o2.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                            let kids: Vec<RExpr> = Js::emitted_children(&o2).into_iter().map(|c| c.map_or(RExpr::Undef, |c| self.mat_value(c, heap, shells, fills, seen))).collect();
                             let mut ops = Vec::new();
                             self.emit_props(var, obj_addr, &o2, &kids, heap, &mut ops);
                             fills.extend(ops);
@@ -15955,7 +15949,7 @@ impl Js {
                             if let HeapObj::Object { props, .. } | HeapObj::Closure { props, .. } = &mut o2 {
                                 props.retain(|pr| pr.key != skip_key);
                             }
-                            let kids: Vec<RExpr> = o2.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                            let kids: Vec<RExpr> = Js::emitted_children(&o2).into_iter().map(|c| c.map_or(RExpr::Undef, |c| self.mat_value(c, heap, shells, fills, seen))).collect();
                             let mut ops = Vec::new();
                             self.emit_props(var, obj_addr, &o2, &kids, heap, &mut ops);
                             fills.extend(ops);
@@ -15964,7 +15958,7 @@ impl Js {
                     }
                 }
                 let kids: Vec<RExpr> =
-                    o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                    Js::emitted_children(&o).into_iter().map(|c| c.map_or(RExpr::Undef, |c| self.mat_value(c, heap, shells, fills, seen))).collect();
                 let mut ops = Vec::new();
                 self.emit_props(dst, addr, &o, &kids, heap, &mut ops);
                 fills.extend(ops);
@@ -16157,12 +16151,16 @@ impl Js {
             );
         }
         let heap = s.heap.clone();
-        let root = self.materialize_value(&Abs::Ref(addr), &heap, out);
+        let (root, made) = self.materialize_value_made(&Abs::Ref(addr), &heap, out);
         // (A runtime function of known code and a module handle are their
         // runtime values already, materialized as them: what is known of them,
         // and of what they hold, stays.)
-        let mut reach = std::collections::HashSet::new();
-        Js::reachable_but_handles(&s.heap, addr, &mut reach);
+        // What runtime code can reach now is what was made of it: the
+        // objects materialized (a runtime function of known code and a module
+        // handle are their runtime values already; a capture its function is
+        // not passed, a final cell passed as its value and the parts a
+        // model's value owns are made of nothing here).
+        let reach: std::collections::HashSet<usize> = made.keys().copied().collect();
         for f in &mut s.frames {
             for v in f.values_mut() {
                 invalidate_abs(v, &reach);
@@ -16243,6 +16241,17 @@ impl Js {
         }
     }
 
+    /// The values of `o` its materialized form needs, as `emit_props` takes
+    /// them (`children`'s order): a closure's captures, which its function
+    /// is made with, are not (`None`).
+    fn emitted_children(o: &HeapObj) -> Vec<Option<&Abs>> {
+        let skip = match o {
+            HeapObj::Closure { captured, .. } => captured.len(),
+            _ => 0,
+        };
+        o.children().into_iter().enumerate().map(|(i, c)| (i >= skip).then_some(c)).collect()
+    }
+
     /// The runtime value a handle at `addr` is (a runtime function of known
     /// code, a module handle), if it is one.
     fn handle_expr(heap: &Heap, addr: usize) -> Option<RExpr> {
@@ -16250,30 +16259,6 @@ impl Js {
             HeapObj::Closure { ident: Some(v), .. } => Some(RExpr::Var(*v)),
             HeapObj::Builtin { kind, data } if kind == react::MODULE => Some(react::module_value(data)),
             _ => None,
-        }
-    }
-
-    /// `reachable`, but not through (nor including) a runtime value's handle:
-    /// a runtime function of known code (`HeapObj::Closure::ident`) or a
-    /// module handle.
-    ///
-    /// Nor the parts a model's value owns (see `react::owned_parts`): made
-    /// with it and never changed, they are what its runtime value is made of
-    /// (what they hold is reached).
-    fn reachable_but_handles(heap: &Heap, addr: usize, out: &mut std::collections::HashSet<usize>) {
-        let handle = matches!(heap.get(&addr), Some(HeapObj::Closure { ident: Some(_), .. }))
-            || matches!(heap.get(&addr), Some(HeapObj::Builtin { kind, .. }) if kind == react::MODULE);
-        if handle || !out.insert(addr) {
-            return;
-        }
-        let owned = react::owned_parts(heap, addr);
-        let mut stack = heap[&addr].child_refs();
-        while let Some(c) = stack.pop() {
-            if owned.contains(&c) {
-                stack.extend(heap[&c].child_refs());
-            } else {
-                Js::reachable_but_handles(heap, c, out);
-            }
         }
     }
 
@@ -17360,7 +17345,6 @@ impl Js {
             globals: s.globals.clone(),
             escaped: s.escaped.clone(),
             branched_since_head: s.branched_since_head,
-            path_branched: s.path_branched,
             facts: s.facts.clone(),
         }
     }
@@ -18221,7 +18205,6 @@ fn canonicalize_state(s: &State) -> State {
         },
         escaped: im::OrdSet::new(),
         branched_since_head: false,
-        path_branched: false,
         facts: s.facts.clone(),
     }
 }

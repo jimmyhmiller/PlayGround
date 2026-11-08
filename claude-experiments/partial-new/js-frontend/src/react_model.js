@@ -16,37 +16,47 @@
 function __pe_react_render(props, context) {
   "use strict";
   var tree = __pe_react_root(props, context);
-  return __pe_react_is_static(tree) ? __pe_react_reconcile(tree) : tree;
+  return __pe_react_is_static(tree) ? __pe_react_reconcile(tree, 0) : tree;
 }
 
 // (A root of at most one parameter: React's legacy context is not passed on.)
 function __pe_react_render1(props) {
   "use strict";
   var tree = __pe_react_root(props);
-  return __pe_react_is_static(tree) ? __pe_react_reconcile(tree) : tree;
+  return __pe_react_is_static(tree) ? __pe_react_reconcile(tree, 0) : tree;
 }
 
-// `node` an element or array of the specializer's (`__pe_react_is_static`).
-function __pe_react_reconcile(node) {
+// `node` an element or array of the specializer's (`__pe_react_is_static`),
+// in slot `slot` of its parent's children (a lone child is slot 0, as React
+// reconciles it with the first of an array).
+function __pe_react_reconcile(node, slot) {
   "use strict";
   if (__pe_react_is_array(node)) {
-    var out = [];
-    for (var i = 0; i < node.length; i++) {
-      var child = node[i];
-      out.push(__pe_react_is_static(child) ? __pe_react_reconcile(child) : child);
-    }
-    return out;
+    return __pe_react_items(node, 0, []);
   }
   if (__pe_react_inlinable(node)) {
     // (Called as React calls it: with no `this`.)
     var type = node.type;
     var rendered = type(node.props);
-    if (__pe_react_renderable(rendered)) return __pe_react_is_static(rendered) ? __pe_react_reconcile(rendered) : rendered;
-    return node;
+    if (!__pe_react_renderable(rendered, node)) return node;
+    // (Keyed for the component and its slot: what another component renders
+    // there is another element to React, and siblings keep apart.)
+    return __pe_react_keyed(__pe_react_is_static(rendered) ? __pe_react_reconcile(rendered, slot) : rendered, node, slot);
   }
   if (!__pe_react_has_children(node)) return node;
   var children = node.props.children;
-  return __pe_react_with_children(node, __pe_react_is_static(children) ? __pe_react_reconcile(children) : children);
+  return __pe_react_with_children(node, __pe_react_is_static(children) ? __pe_react_reconcile(children, 0) : children);
+}
+
+// The children of array `node` from `i` on, rendered into `out`. (A
+// recursion on a static index, not a loop: under dynamic control a loop is
+// generalized, its array made the runtime's.)
+function __pe_react_items(node, i, out) {
+  "use strict";
+  if (i >= node.length) return out;
+  var child = node[i];
+  out[i] = __pe_react_is_static(child) ? __pe_react_reconcile(child, i) : child;
+  return __pe_react_items(node, i + 1, out);
 }
 
 function __pe_react_root() {
@@ -72,6 +82,11 @@ function __pe_react_inlinable(node) {
 function __pe_react_renderable(value) {
   "use strict";
   return false;
+}
+
+function __pe_react_keyed(rendered, node, slot) {
+  "use strict";
+  return rendered;
 }
 
 function __pe_react_has_children(node) {
