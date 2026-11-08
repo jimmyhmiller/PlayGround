@@ -3483,6 +3483,7 @@ impl Js {
         crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
         crate::inline::hoist_common_prefix(main);
         crate::inline::inline_temps(main, &keep);
+        crate::inline::fold_global_base(main, &keep);
         if crate::inline::fold_literals(main, &keep) {
             crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
             crate::inline::inline_temps(main, &keep);
@@ -3500,6 +3501,7 @@ impl Js {
             crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
             crate::inline::hoist_common_prefix(&mut rf.body);
             crate::inline::inline_temps(&mut rf.body, &keep);
+            crate::inline::fold_global_base(&mut rf.body, &keep);
             if crate::inline::fold_literals(&mut rf.body, &keep) {
                 crate::inline::drop_dead_defs(&mut rf.body, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
                 crate::inline::inline_temps(&mut rf.body, &keep);

@@ -1473,10 +1473,42 @@ fn inc_dec_into(v: &str, expr: &RExpr) -> Option<String> {
     Some(if xs == v { format!("{sign}{v};") } else { format!("{v} = {xs}; {sign}{v};") })
 }
 
+/// `target = target OP rhs` as `(OP, rhs)` for a compound assignment
+/// (`target` the variable or global `base`, or its property `key`).
+fn compound<'a>(base: &RExpr, key: Option<&String>, val: &'a RExpr) -> Option<(&'static str, &'a RExpr)> {
+    let RExpr::Bin(op, a, b) = val else { return None };
+    let same = match (key, &**a) {
+        (None, x) => x == base,
+        (Some(k), RExpr::Get(o, k2)) => **o == *base && k2 == k,
+        _ => false,
+    };
+    if !same {
+        return None;
+    }
+    let sym = match op {
+        Bop::Add => "+",
+        Bop::Sub => "-",
+        Bop::Mul => "*",
+        Bop::BitAnd => "&",
+        Bop::BitOr => "|",
+        Bop::BitXor => "^",
+        Bop::Shl => "<<",
+        Bop::Shr => ">>",
+        Bop::UShr => ">>>",
+        _ => return None,
+    };
+    Some((sym, b))
+}
+
 pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
     match op {
         Op::Assign { var, expr } | Op::Eval { dst: var, expr } if inc_dec_into(&var_js(*var), expr).is_some() => {
             inc_dec_into(&var_js(*var), expr).unwrap()
+        }
+        // `x = x + e`: `x += e`.
+        Op::Assign { var, expr } if compound(&RExpr::Var(*var), None, expr).is_some() => {
+            let (op, rhs) = compound(&RExpr::Var(*var), None, expr).unwrap();
+            format!("{} {op}= {};", var_js(*var), js_assign(rhs))
         }
         Op::Assign { var, expr } => format!("{} = {};", var_js(*var), js_assign(expr)),
         Op::Return(RExpr::Undef) => "return;".to_string(),
@@ -1495,6 +1527,12 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
             if inc_dec_into(&format!("{}{}", base_js(obj), member_suffix(key)), val).is_some_and(|t| !t.contains(" = ")) =>
         {
             inc_dec_into(&format!("{}{}", base_js(obj), member_suffix(key)), val).unwrap()
+        }
+        // `o.k = o.k + e` of a variable or global `o`: `o.k += e` (which
+        // reads `o` once, as the residual's temp of a global did).
+        Op::SetProp { obj: obj @ (RExpr::Var(_) | RExpr::Global(_)), key, val } if compound(obj, Some(key), val).is_some() => {
+            let (op, rhs) = compound(obj, Some(key), val).unwrap();
+            format!("{}{} {op}= {};", base_js(obj), member_suffix(key), js_assign(rhs))
         }
         Op::SetProp { obj, key, val } => {
             format!("{}{} = {};", base_js(obj), member_suffix(key), js_assign(val))
@@ -1519,7 +1557,11 @@ pub(crate) fn op_to_js(op: &Op, ind: &str) -> String {
         Op::AssignGlobal { name, expr } if STRICT.with(|c| c.get()) => {
             format!("globalThis{} = {};", member_suffix(name), js_assign(expr))
         }
-        Op::AssignGlobal { name, expr } => inc_dec_into(name, expr).unwrap_or_else(|| format!("{name} = {};", js_assign(expr))),
+        Op::AssignGlobal { name, expr } => inc_dec_into(name, expr).unwrap_or_else(|| match compound(&RExpr::Global(name.clone()), None, expr) {
+            // (`g = g + e` reads `g` and then writes it, as `g += e` does.)
+            Some((op, rhs)) => format!("{name} {op}= {};", js_assign(rhs)),
+            None => format!("{name} = {};", js_assign(expr)),
+        }),
         Op::Try { body, catch_slot, catch_body, finally_body } => {
             let inner = format!("{ind}  ");
             let mut text = format!("try {{\n{}{ind}}}", render_blocks(body, &inner, true));

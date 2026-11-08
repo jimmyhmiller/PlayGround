@@ -1015,3 +1015,39 @@ pub fn trim_holes_before_length(prog: &mut Program<Op, Cond>) {
         }
     }
 }
+
+/// `t = g; t.k = t.k OP e` for a global `g` (read once): `g.k = g.k OP e`,
+/// which codegen writes `g.k OP= e`, reading `g` once too.
+pub fn fold_global_base(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
+    let mut defs: HashMap<usize, usize> = HashMap::new();
+    let mut uses: HashMap<usize, usize> = HashMap::new();
+    count_program(prog, &mut defs, &mut uses);
+    for b in prog.blocks.iter_mut() {
+        let mut i = 0;
+        while i + 1 < b.ops.len() {
+            let fold = match (&b.ops[i], &b.ops[i + 1]) {
+                (Op::Eval { dst: t, expr: g @ RExpr::Global(_) } | Op::Assign { var: t, expr: g @ RExpr::Global(_) }, Op::SetProp { obj: RExpr::Var(o), key, val: RExpr::Bin(op, a, rhs) })
+                    if o == t
+                        && !keep.contains(t)
+                        && defs.get(t) == Some(&1)
+                        && uses.get(t) == Some(&2)
+                        && matches!(&**a, RExpr::Get(x, k) if matches!(&**x, RExpr::Var(v) if v == t) && k == key)
+                        && !mentions(rhs, *t) =>
+                {
+                    Some(Op::SetProp {
+                        obj: g.clone(),
+                        key: key.clone(),
+                        val: RExpr::Bin(*op, Box::new(RExpr::Get(Box::new(g.clone()), key.clone())), rhs.clone()),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(op) = fold {
+                b.ops[i + 1] = op;
+                b.ops.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
