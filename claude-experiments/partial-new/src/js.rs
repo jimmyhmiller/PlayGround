@@ -3299,6 +3299,69 @@ const LET_WEIGHT: u64 = 32;
 /// that fits both, hence the env knob.)
 const SPEC_WEIGHT_BUDGET: u64 = 300_000_000;
 
+/// What a residual variable is for: each purpose (with its key) has one
+/// variable, the same every time it is asked for, so a loop's iterations or
+/// a memoized state name it the same way. Ids come from one counter
+/// (`VarIds`): no two purposes share one, however large the program (they
+/// were bands of `base + key`, which overlapped past 100k instructions or
+/// heap objects, or 63 captures).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum VarKey {
+    /// A materialized heap object, by address.
+    Escape(usize),
+    /// The result of an unmodeled call, by pc.
+    OpaqueCall(usize),
+    /// A receiver coercibility guard, by pc.
+    Coerce(usize),
+    /// A postfix-update snapshot, by pc.
+    Snapshot(usize),
+    /// A discarded expression statement that may throw, by pc.
+    Discard(usize),
+    /// A may-throw element of an array or object literal, by (pc, index).
+    Elem(usize, usize),
+    /// A frozen reader at a mutation site, by (pc, slot or stack index).
+    Freeze(usize, usize),
+    /// The exception a `catch` binds, by the catch's pc.
+    Exc(usize),
+    /// A loop/if-materialized local, by (function, slot).
+    Stable(usize, usize),
+    /// The parallel-update scratch of a materialized local, by (function, slot).
+    LoopTmp(usize, usize),
+    /// A residual function's parameter variable, by (kind, residual
+    /// function, index) (see `Js::residual_var`).
+    Residual(u8, usize, usize),
+    /// A temp for a purpose `(tag, a, b)` (`Js::aux_var`).
+    Aux(u8, usize, usize),
+    /// A primitive field of a heap object, by (creation pc, field index).
+    HeapField(usize, usize),
+    /// The parallel-update scratch of such a field.
+    HeapFieldTmp(usize, usize),
+    /// The pre-write value of a location read by a live value, by (pc, location).
+    Clobber(usize, ClobberLoc),
+}
+
+/// A location `freeze_readers` binds the old value of (see `VarKey::Clobber`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum ClobberLoc {
+    Local(usize, usize),
+    Stack(usize, usize),
+    Heap(usize, usize),
+    This(usize),
+    Global(String),
+}
+
+/// The residual variables handed out: by purpose, and back.
+#[derive(Default)]
+struct VarIds {
+    ids: HashMap<VarKey, usize>,
+    keys: HashMap<usize, VarKey>,
+    next: usize,
+}
+
+/// The first id `VarIds` gives (0 is the input; the residual's own
+/// renumbering, `coalesce`, gives small ids and skips the ones it keeps).
+const VAR_ID_BASE: usize = 1_000_000;
+
 /// See `Js::take_mat_state`.
 struct MatState {
     depth: usize,
@@ -3602,18 +3665,15 @@ pub struct Js {
     /// whose primitive field is generalized at a loop head (see
     /// `heap_field_changes`). Interned so every iteration's state names the field
     /// the same way and the loop memo-ties.
-    heap_field_ids: std::cell::RefCell<HashMap<(usize, usize), usize>>,
     /// The leader a jump went on to in its block (`jump_to`), for the step
     /// that starts there.
     passed_leader: std::cell::Cell<Option<usize>>,
-    /// Residual functions' parameter variables (see `residual_var`).
-    residual_var_ids: std::cell::RefCell<HashMap<(u8, usize, usize), usize>>,
     /// Residual temps named by a (tag, a, b) key, e.g. a property descriptor
     /// built while materializing object `a`'s property `b`. See `aux_var`.
-    aux_ids: std::cell::RefCell<HashMap<(u8, usize, usize), usize>>,
+    /// The residual variables by purpose (see `VarKey`).
+    var_ids: std::cell::RefCell<VarIds>,
     /// Residual temp per (pc, location) for `freeze_refs_to`, interned so the
     /// same freeze in every iteration of a loop names the same variable.
-    clobber_ids: std::cell::RefCell<HashMap<(usize, u8, usize, usize), usize>>,
     /// BUDGET_DEBUG: block entries per (function, pc), to see where a runaway
     /// specialization spends its blocks.
     block_hist: std::cell::RefCell<HashMap<(usize, usize), usize>>,
@@ -4376,11 +4436,8 @@ impl Js {
             simple_vars: std::cell::RefCell::new(std::collections::HashSet::new()),
             eager_stores: std::cell::Cell::new(false),
             creation_pc: std::cell::RefCell::new(HashMap::new()),
-            heap_field_ids: std::cell::RefCell::new(HashMap::new()),
-            aux_ids: std::cell::RefCell::new(HashMap::new()),
-            residual_var_ids: std::cell::RefCell::new(HashMap::new()),
+            var_ids: std::cell::RefCell::new(VarIds::default()),
             passed_leader: std::cell::Cell::new(None),
-            clobber_ids: std::cell::RefCell::new(HashMap::new()),
             block_hist: std::cell::RefCell::new(HashMap::new()),
             branched_contexts: std::cell::RefCell::new(std::collections::HashSet::new()),
             dup_counts: std::cell::RefCell::new(HashMap::new()),
@@ -4533,6 +4590,35 @@ impl Js {
 
     /// Stable residual var for a residual function's i-th captured param / j-th
     /// real param. Disjoint id bands so distinct residual functions don't clash.
+    /// The variable of purpose `k` (made the first time it is asked for).
+    fn var_id(&self, k: VarKey) -> usize {
+        let mut v = self.var_ids.borrow_mut();
+        if let Some(&id) = v.ids.get(&k) {
+            return id;
+        }
+        let id = VAR_ID_BASE + v.next;
+        v.next += 1;
+        v.ids.insert(k.clone(), id);
+        v.keys.insert(id, k);
+        id
+    }
+
+    /// A variable no purpose has, and none will.
+    fn fresh_var(&self) -> usize {
+        let mut v = self.var_ids.borrow_mut();
+        let id = VAR_ID_BASE + v.next;
+        v.next += 1;
+        id
+    }
+
+    /// The heap address whose escape variable `v` is, if it is one.
+    fn escape_addr(&self, v: usize) -> Option<usize> {
+        match self.var_ids.borrow().keys.get(&v) {
+            Some(VarKey::Escape(a)) => Some(*a),
+            _ => None,
+        }
+    }
+
     fn residual_cap_var(&self, rfid: usize, i: usize) -> usize {
         self.residual_var(0, rfid, i)
     }
@@ -4546,20 +4632,17 @@ impl Js {
         self.residual_var(2, rfid, 0)
     }
 
-    /// A residual function's parameter variable, interned by `(kind,
-    /// rfid, i)` (0: its `i`-th taken value, 1: its `i`-th parameter, 2: its
-    /// `arguments`, 3: a root's own value, see `react`): one id each, apart
-    /// from every other band.
     /// Whether `x` is a residual function's capture, parameter or other
     /// binding `residual_var` interns: a variable no code assigns.
-    fn is_residual_binding(x: usize) -> bool {
-        (3_650_000_000..3_800_000_000).contains(&x)
+    fn is_residual_binding(&self, x: usize) -> bool {
+        matches!(self.var_ids.borrow().keys.get(&x), Some(VarKey::Residual(..)))
     }
 
+    /// A residual function's parameter variable, of purpose `(kind, rfid,
+    /// i)` (0: its `i`-th taken value, 1: its `i`-th parameter, 2: its
+    /// `arguments`, 3: a root's own value, see `react`).
     fn residual_var(&self, kind: u8, rfid: usize, i: usize) -> usize {
-        let mut ids = self.residual_var_ids.borrow_mut();
-        let n = ids.len();
-        *ids.entry((kind, rfid, i)).or_insert(3_650_000_000 + n)
+        self.var_id(VarKey::Residual(kind, rfid, i))
     }
 
     /// Get-or-generate the residual function for source `fid`. Captures are
@@ -8034,7 +8117,7 @@ impl Js {
                 self.forget_fns(s, &fids, out);
                 let mut escaped = std::collections::HashSet::new();
                 let e = self.operand_rexpr(s, &v, &mut escaped, out);
-                let dst = Js::opaque_call_var(pc);
+                let dst = self.opaque_call_var(pc);
                 self.emit_temp(s, dst, RExpr::Await(Box::new(e)), pc, out);
                 s.top_mut().yields += 1;
                 self.push(s, Abs::Dyn(RExpr::Var(dst)))
@@ -8051,7 +8134,7 @@ impl Js {
                     self.forget_fns(s, &fids, out);
                     let mut escaped = std::collections::HashSet::new();
                     let e = self.operand_rexpr(s, &v, &mut escaped, out);
-                    let dst = Js::opaque_call_var(pc);
+                    let dst = self.opaque_call_var(pc);
                     self.emit_temp(s, dst, RExpr::Yield(Box::new(e)), pc, out);
                     s.top_mut().yields += 1;
                     return self.push(s, Abs::Dyn(RExpr::Var(dst)));
@@ -8136,7 +8219,7 @@ impl Js {
                 // A dynamic value is bound to a stable temp so it survives a
                 // following store unchanged; a static value needs no snapshot.
                 let v = if let Abs::Dyn(expr) = v {
-                    let dst = Js::snapshot_var(pc);
+                    let dst = self.snapshot_var(pc);
                     self.emit_temp(s, dst, expr, pc, out);
                     Abs::Dyn(RExpr::Var(dst))
                 } else {
@@ -8179,7 +8262,7 @@ impl Js {
                 if let Abs::Dyn(rexpr) = &v {
                     if self.throws(rexpr) || self.converts_unknown_in(s, rexpr) {
                         self.forbid_residual_in_try(s, "a discarded may-throw expression");
-                        let dst = Js::discard_var(pc);
+                        let dst = self.discard_var(pc);
                         out.push(Op::Eval { dst, expr: rexpr.clone() });
                     } else if coerces_object(rexpr, &|x| self.known_object(x)) {
                         // (Converting an object runs its `valueOf`/`toString`.)
@@ -9047,7 +9130,7 @@ impl Js {
                     Some(k) => reads_prop(e, k),
                     None => reads_array(e, &o) || matches!(e, RExpr::Get(..)),
                 });
-                let dst = Js::opaque_call_var(pc);
+                let dst = self.opaque_call_var(pc);
                 self.emit_temp(s, dst, RExpr::Delete(Box::new(RExpr::Index(Box::new(obj_r), Box::new(idx)))), pc, out);
                 self.push(s, Abs::Dyn(RExpr::Var(dst)))
             }
@@ -9127,7 +9210,7 @@ impl Js {
                     // is null/undefined (matching `recv.key`).
                     self.forbid_residual_in_try(s, "a receiver coercibility check");
                     let recv = a.to_rexpr();
-                    let dst = Js::coerce_var(pc);
+                    let dst = self.coerce_var(pc);
                     out.push(Op::Eval { dst, expr: RExpr::Get(Box::new(recv), k.clone()) });
                     // (A method call's `recv.key`, which follows: this read is
                     // it, the method called, not read again: a getter runs
@@ -9597,7 +9680,7 @@ impl Js {
                 for a in args {
                     arg_rs.push(self.operand_rexpr(s, &a, &mut escaped, out));
                 }
-                let dst = Js::opaque_call_var(pc);
+                let dst = self.opaque_call_var(pc);
                 self.emit_temp(s, dst, RExpr::New(Box::new(callee_r), arg_rs), pc, out);
                 s.top_mut().pc += 1;
                 s.top_mut().ostack.push(Abs::Dyn(RExpr::Var(dst)));
@@ -10272,9 +10355,7 @@ impl Js {
                 let lookup = |x: usize| {
                     s.facts.get(&x).cloned().or_else(|| {
                         // (An escaped object's variable.)
-                        (x >= 100_000
-                            && s.escaped.contains(&(x - 100_000))
-                            && Js::escape_var(x - 100_000) == x
+                        (self.escape_addr(x).is_some_and(|a| s.escaped.contains(&a))
                             && !self.maybe_primitive_escapes.borrow().contains(&x))
                             .then(|| Info { types: crate::facts::T_OBJ | crate::facts::T_FUNC, truthy: Some(true), ..Info::top() })
                     })
@@ -10818,7 +10899,7 @@ impl Js {
             // (The condition still runs for what it does: it may throw.)
             if self.throws(cond) || self.converts_unknown_in(&m, cond) {
                 self.forbid_residual_in_try(&mut m, "a discarded may-throw expression");
-                out.push(Op::Eval { dst: Js::discard_var(pc), expr: cond.clone() });
+                out.push(Op::Eval { dst: self.discard_var(pc), expr: cond.clone() });
             }
             m.prune_facts();
             return Ok(m);
@@ -12115,7 +12196,7 @@ impl Js {
             if let Abs::Dyn(e) = v {
                 if self.throws(e) || self.converts_unknown_in(s, e) {
                     self.forbid_residual_in_try(s, "a discarded may-throw expression");
-                    out.push(Op::Eval { dst: Js::discard_var(pc), expr: e.clone() });
+                    out.push(Op::Eval { dst: self.discard_var(pc), expr: e.clone() });
                 }
             }
         }
@@ -12222,7 +12303,7 @@ impl Js {
                 if n.ends_with("OrUndefined") || n.ends_with("OrNullOrUndefined") {
                     mask |= crate::facts::T_UNDEF;
                 }
-                let dst = Js::opaque_call_var(pc);
+                let dst = self.opaque_call_var(pc);
                 let info = Info { types: mask, props: if self.facts_off { Vec::new() } else { tprops }, ..Info::top() };
                 self.declared_types.borrow_mut().insert(dst, (expr.clone(), info));
                 self.emit_temp(s, dst, expr, pc, out);
@@ -12628,9 +12709,7 @@ impl Js {
     /// A residual temp interned by `(tag, a, b)`, so the same purpose at the
     /// same place always gets the same name.
     fn aux_var(&self, tag: u8, a: usize, b: usize) -> usize {
-        let mut ids = self.aux_ids.borrow_mut();
-        let n = ids.len();
-        *ids.entry((tag, a, b)).or_insert(3_800_000_000 + 2 * n)
+        self.var_id(VarKey::Aux(tag, a, b))
     }
 
     /// Emit the property definitions (and prototype) of a materialized object
@@ -12887,9 +12966,7 @@ impl Js {
     }
 
     fn heap_field_id(&self, cpc: usize, idx: usize) -> usize {
-        let mut ids = self.heap_field_ids.borrow_mut();
-        let n = ids.len();
-        *ids.entry((cpc, idx)).or_insert(3_200_000_000 + 2 * n)
+        self.var_id(VarKey::HeapField(cpc, idx))
     }
 
     fn push(&self, s: &mut State, v: Abs) -> Step<Js> {
@@ -13999,7 +14076,7 @@ impl Js {
                         for p in &props {
                             if let PVal::Data(val) = &p.val {
                                 let e = match val {
-                                    Abs::Ref(c) if s.escaped.contains(c) => Some(RExpr::Var(Js::escape_var(*c))),
+                                    Abs::Ref(c) if s.escaped.contains(c) => Some(RExpr::Var(self.escape_var(*c))),
                                     Abs::Ref(_) => None,
                                     Abs::Dyn(e) => Some(e.clone()),
                                     prim => Some(prim.to_rexpr()),
@@ -14177,7 +14254,7 @@ impl Js {
             for a in &args {
                 call_args.push(self.operand_rexpr(s, a, &mut escaped, out));
             }
-            let dst = Js::opaque_call_var(pc);
+            let dst = self.opaque_call_var(pc);
             self.emit_temp(s, dst, RExpr::Call(Box::new(callee_fn), call_args), pc, out);
             s.top_mut().pc += 1;
             s.top_mut().ostack.push(Abs::Dyn(RExpr::Var(dst)));
@@ -14464,7 +14541,7 @@ impl Js {
                 let arg_rs: Vec<RExpr> =
                     args.iter().map(|a| self.operand_rexpr(s, a, &mut escaped, out)).collect();
                 let recv = RExpr::New(Box::new(RExpr::Global(base.to_string())), vec![]);
-                let dst = Js::opaque_call_var(pc);
+                let dst = self.opaque_call_var(pc);
                 let expr = RExpr::Call(Box::new(RExpr::Get(Box::new(recv), method.to_string())), arg_rs);
                 self.emit_temp(s, dst, expr, pc, out);
                 s.top_mut().pc += 1;
@@ -14542,7 +14619,7 @@ impl Js {
                         let mut escaped = std::collections::HashSet::new();
                         let arg_rs: Vec<RExpr> = trimmed.iter().map(|a| self.operand_rexpr(s, a, &mut escaped, out)).collect();
                         self.freeze_before_opaque_call(s, pc, out);
-                        let dst = Js::opaque_call_var(pc);
+                        let dst = self.opaque_call_var(pc);
                         self.emit_temp(s, dst, RExpr::Call(Box::new(RExpr::Global(g)), arg_rs), pc, out);
                         s.top_mut().pc += 1;
                         self.finish_call(s, Abs::Dyn(RExpr::Var(dst)), Abs::Undef, ret, pc, out);
@@ -14773,7 +14850,7 @@ impl Js {
                     self.symbol_temps.borrow_mut().insert(v);
                     v
                 } else {
-                    Js::opaque_call_var(pc)
+                    self.opaque_call_var(pc)
                 };
                 // (What a host model says the result is: `require("react")`.)
                 let result = match &expr {
@@ -14903,7 +14980,7 @@ impl Js {
                     RExpr::Call(Box::new(RExpr::Get(Box::new(fref), "call".to_string())), call_args)
                 }
             };
-            let dst = Js::opaque_call_var(pc);
+            let dst = self.opaque_call_var(pc);
             self.emit_temp(s, dst, expr, pc, out);
             s.top_mut().pc += 1;
             self.finish_call(s, Abs::Dyn(RExpr::Var(dst)), this, ret, pc, out);
@@ -16006,7 +16083,7 @@ impl Js {
         // the other has it escaped: a cheap test first.)
         let compat = |x: &Abs, y: &Abs| {
             x == y
-                || matches!((x, y), (Abs::Ref(r), Abs::Dyn(RExpr::Var(v))) | (Abs::Dyn(RExpr::Var(v)), Abs::Ref(r)) if *v == Js::escape_var(*r))
+                || matches!((x, y), (Abs::Ref(r), Abs::Dyn(RExpr::Var(v))) | (Abs::Dyn(RExpr::Var(v)), Abs::Ref(r)) if *v == self.escape_var(*r))
         };
         if a.pending_joins == b.pending_joins
             && a.frames.iter().zip(b.frames.iter()).any(|(fa, fb)| {
@@ -16339,7 +16416,7 @@ impl Js {
         let nt = s.top().new_target.clone();
         let nt_r = self.operand_rexpr(s, &nt, &mut escaped, out);
         let construct = RExpr::Get(Box::new(RExpr::Global("Reflect".into())), "construct".into());
-        let dst = Js::opaque_call_var(pc);
+        let dst = self.opaque_call_var(pc);
         self.emit_temp(s, dst, RExpr::Call(Box::new(construct), vec![parent_r, args_r, nt_r]), pc, out);
         s.top_mut().pc += 1;
         let this = Abs::Dyn(RExpr::Var(dst));
@@ -16538,7 +16615,7 @@ impl Js {
         self.freeze_before_opaque_call(s, pc, out);
         let fids = self.runtime_reachable_fns(false);
         self.forget_fns(s, &fids, out);
-        let dst = Js::opaque_call_var(pc);
+        let dst = self.opaque_call_var(pc);
         self.emit_temp(s, dst, expr, pc, out);
         Abs::Dyn(RExpr::Var(dst))
     }
@@ -16551,7 +16628,7 @@ impl Js {
         self.freeze_before_opaque_call(s, pc, out);
         let fids = self.runtime_reachable_fns(false);
         self.forget_fns(s, &fids, out);
-        let dst = Js::opaque_call_var(pc);
+        let dst = self.opaque_call_var(pc);
         self.emit_temp(s, dst, RExpr::Call(Box::new(callee), args), pc, out);
         Abs::Dyn(RExpr::Var(dst))
     }
@@ -16819,7 +16896,7 @@ impl Js {
                 if let Some(e) = Js::handle_expr(heap, *addr).or_else(|| self.react_element_ident(*addr)).or_else(|| self.react_hoist(heap, *addr)) {
                     return e;
                 }
-                let dst = Js::escape_var(*addr);
+                let dst = self.escape_var(*addr);
                 seen.insert(*addr, dst);
                 self.mat_inline_obj(dst, *addr, heap, out, seen);
                 RExpr::Var(dst)
@@ -17086,7 +17163,7 @@ impl Js {
                     Abs::Ref(buf) if !seen.contains_key(buf) && off == 0 && matches!(&heap[buf], HeapObj::Builtin { data: bd, .. } if bd.len() - 1 == len) => {
                         let HeapObj::Builtin { data: bd, .. } = &heap[buf] else { unreachable!() };
                         out.push(Op::Eval { dst, expr: typed_array_literal(ctor, &bd.slice(1..bd.len())) });
-                        let bvar = Js::escape_var(*buf);
+                        let bvar = self.escape_var(*buf);
                         seen.insert(*buf, bvar);
                         out.push(Op::Eval { dst: bvar, expr: RExpr::Get(Box::new(RExpr::Var(dst)), "buffer".into()) });
                     }
@@ -17161,7 +17238,7 @@ impl Js {
                 if let Some(e) = Js::handle_expr(heap, *addr).or_else(|| self.react_element_ident(*addr)).or_else(|| self.react_hoist(heap, *addr)) {
                     return e;
                 }
-                let dst = Js::escape_var(*addr);
+                let dst = self.escape_var(*addr);
                 seen.insert(*addr, dst);
                 self.mat_obj(dst, *addr, heap, shells, fills, seen);
                 RExpr::Var(dst)
@@ -17203,8 +17280,8 @@ impl Js {
                 let mut o = o.clone();
                 for v in o.children_mut() {
                     if let Abs::Dyn(RExpr::Var(var)) = v {
-                        if (Js::escape_var(0)..Js::escape_var(400_000)).contains(var) {
-                            *v = Abs::Ref(*var - Js::escape_var(0));
+                        if let Some(a) = self.escape_addr(*var) {
+                            *v = Abs::Ref(a);
                         }
                     }
                 }
@@ -17302,7 +17379,7 @@ impl Js {
         }
         shells.push(Op::Assign { var: dst, expr: RExpr::ClassSrc { fid, parent, caps, unboxed, omit: omit.clone(), keep } });
         let p = objs[1].0;
-        let pvar = Js::escape_var(p);
+        let pvar = self.escape_var(p);
         seen.insert(p, pvar);
         if pending == Some(p) {
             self.proto_taken.set(true);
@@ -17323,7 +17400,7 @@ impl Js {
                 for (v, kind) in vals {
                     if let Abs::Ref(m) = v {
                         if !seen.contains_key(m) {
-                            let mv = Js::escape_var(*m);
+                            let mv = self.escape_var(*m);
                             seen.insert(*m, mv);
                             shells.push(Op::Eval { dst: mv, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(var)), key: pr.key.clone(), kind } });
                         }
@@ -17694,7 +17771,7 @@ impl Js {
                     None
                 };
                 if let Some(p) = reserved {
-                    seen.insert(p, Js::escape_var(p));
+                    seen.insert(p, self.escape_var(p));
                 }
                 // (What the captures' objects hold waits until this function
                 // exists: see `mat_contents`.)
@@ -17747,7 +17824,7 @@ impl Js {
                         if own.is_some() { rfs[rfid].as_class = true } else { rfs[rfid].as_function = true }
                     }
                     if let Some(p) = own {
-                        let pvar = Js::escape_var(p);
+                        let pvar = self.escape_var(p);
                         seen.insert(p, pvar);
                         if self.pending_proto.get() == Some(p) {
                             self.proto_taken.set(true);
@@ -17771,7 +17848,7 @@ impl Js {
                 // `constructor`); the rest of both is filled in.
                 if let Some(p) = reserved {
                     {
-                        let pvar = Js::escape_var(p);
+                        let pvar = self.escape_var(p);
                         if self.pending_proto.get() == Some(p) {
                             self.proto_taken.set(true);
                         }
@@ -17854,7 +17931,7 @@ impl Js {
                     Abs::Ref(buf) if !seen.contains_key(buf) && off == 0 && matches!(&heap[buf], HeapObj::Builtin { data: bd, .. } if bd.len() - 1 == len) => {
                         let HeapObj::Builtin { data: bd, .. } = &heap[buf] else { unreachable!() };
                         shells.push(Op::Eval { dst, expr: typed_array_literal(ctor, &bd.slice(1..bd.len())) });
-                        let bvar = Js::escape_var(*buf);
+                        let bvar = self.escape_var(*buf);
                         seen.insert(*buf, bvar);
                         shells.push(Op::Eval { dst: bvar, expr: RExpr::Get(Box::new(RExpr::Var(dst)), "buffer".into()) });
                     }
@@ -17905,9 +17982,8 @@ impl Js {
         }
     }
 
-    fn escape_var(addr: usize) -> usize {
-        // Disjoint from the input var (0) and the loop/if materialization band.
-        100_000 + addr
+    fn escape_var(&self, addr: usize) -> usize {
+        self.var_id(VarKey::Escape(addr))
     }
 
     /// If `v` is a live heap reference, escape it into the residual and return
@@ -17953,7 +18029,7 @@ impl Js {
             }
         }
         if escaped.contains(&addr) || s.escaped.contains(&addr) {
-            return RExpr::Var(Js::escape_var(addr));
+            return RExpr::Var(self.escape_var(addr));
         }
         // (What `bind` made of a function this escape reaches, not yet made
         // (`react::LAZY_BOUND`): made first, while what it copies of its
@@ -17980,7 +18056,7 @@ impl Js {
                 self.escape(s, b, escaped, out);
             }
             if escaped.contains(&addr) || s.escaped.contains(&addr) {
-                return RExpr::Var(Js::escape_var(addr));
+                return RExpr::Var(self.escape_var(addr));
             }
         }
         if env_flag!("ESCAPE_DEBUG") {
@@ -18080,7 +18156,7 @@ impl Js {
         let reach: std::collections::HashSet<usize> = made.keys().copied().filter(|a| !final_cell(a)).collect();
         for f in &mut s.frames {
             for v in f.values_mut() {
-                invalidate_abs(v, &reach);
+                invalidate_abs(self, v, &reach);
             }
         }
         s.fns = s
@@ -18088,7 +18164,7 @@ impl Js {
             .iter()
             .map(|(fid, v)| {
                 let mut v = v.clone();
-                invalidate_abs(&mut v, &reach);
+                invalidate_abs(self, &mut v, &reach);
                 (*fid, v)
             })
             .collect();
@@ -18097,7 +18173,7 @@ impl Js {
             .iter()
             .map(|(k, (v, d))| {
                 let mut v = v.clone();
-                invalidate_abs(&mut v, &reach);
+                invalidate_abs(self, &mut v, &reach);
                 (k.clone(), (v, *d))
             })
             .collect();
@@ -18108,7 +18184,7 @@ impl Js {
             .iter()
             .map(|(addr, h)| {
                 let mut h = h.clone();
-                h.children_mut().into_iter().for_each(|v| invalidate_abs(v, &reach));
+                h.children_mut().into_iter().for_each(|v| invalidate_abs(self, v, &reach));
                 (*addr, h)
             })
             .collect();
@@ -18119,11 +18195,11 @@ impl Js {
                 let Some(HeapObj::Object { props, class: ObjClass::FinalCell { .. }, .. }) = heap.get(a) else { continue };
                 let Some(PVal::Data(v)) = props.first().map(|p| &p.val) else { continue };
                 let e = match v {
-                    Abs::Ref(c) if reach.contains(c) || s.escaped.contains(c) => RExpr::Var(Js::escape_var(*c)),
+                    Abs::Ref(c) if reach.contains(c) || s.escaped.contains(c) => RExpr::Var(self.escape_var(*c)),
                     Abs::Ref(_) => continue,
                     v => v.to_rexpr(),
                 };
-                let var = Js::escape_var(*a);
+                let var = self.escape_var(*a);
                 let fixed = vec![("value".to_string(), e)];
                 let info = Info { types: crate::facts::T_OBJ, truthy: Some(true), fixed: fixed.clone(), ..Info::top() };
                 s.facts.insert(var, info);
@@ -18271,7 +18347,7 @@ impl Js {
                     PVal::Data(v @ (Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Null | Abs::Undef)) => Info::of_const(&v.to_rexpr()),
                     // (A residual function's capture or parameter, which no
                     // code assigns: that value, and what is known of it.)
-                    PVal::Data(Abs::Dyn(RExpr::Var(x))) if Js::is_residual_binding(*x) => {
+                    PVal::Data(Abs::Dyn(RExpr::Var(x))) if self.is_residual_binding(*x) => {
                         let mut i = s.facts.get(x).cloned().unwrap_or_else(Info::top);
                         i.eq = Some(RExpr::Var(*x));
                         Some(i)
@@ -18368,7 +18444,7 @@ impl Js {
     fn emit_if_maythrow(&self, s: &mut State, pc: usize, i: usize, v: Abs, out: &mut Vec<Op>) -> Abs {
         if matches!(&v, Abs::Dyn(e) if self.throws_in(s, e)) {
             self.forbid_residual_in_try(s, "a may-throw heap write/element");
-            let dst = Js::elem_var(pc, i);
+            let dst = self.elem_var(pc, i);
             self.emit_temp(s, dst, v.to_rexpr(), pc, out);
             Abs::Dyn(RExpr::Var(dst))
         } else {
@@ -18380,27 +18456,27 @@ impl Js {
     /// bytecode pc. Keyed by pc so a call in a loop reuses one temp (reassigned
     /// each iteration) and specialization converges. Disjoint from the other
     /// id bands.
-    fn opaque_call_var(pc: usize) -> usize {
-        500_000 + pc
+    fn opaque_call_var(&self, pc: usize) -> usize {
+        self.var_id(VarKey::OpaqueCall(pc))
     }
 
     /// Stable residual temp for a receiver coercibility guard (`Instr::ChkCoercible`).
     /// The result is discarded (only the throw-if-null/undefined matters); keyed by
     /// pc so a check in a loop reuses one temp. Well above every other id band.
-    fn coerce_var(pc: usize) -> usize {
-        3_000_000_000 + pc
+    fn coerce_var(&self, pc: usize) -> usize {
+        self.var_id(VarKey::Coerce(pc))
     }
 
     /// Stable residual temp for a postfix-update snapshot (`Instr::Snapshot`).
     /// Keyed by pc so a snapshot in a loop reuses one temp and converges.
-    fn snapshot_var(pc: usize) -> usize {
-        600_000 + pc
+    fn snapshot_var(&self, pc: usize) -> usize {
+        self.var_id(VarKey::Snapshot(pc))
     }
 
     /// Stable residual temp for a discarded-but-may-throw expression statement
     /// (`Instr::Pop`). Keyed by pc so a discard in a loop reuses one temp.
-    fn discard_var(pc: usize) -> usize {
-        700_000 + pc
+    fn discard_var(&self, pc: usize) -> usize {
+        self.var_id(VarKey::Discard(pc))
     }
 
     /// Stable residual temp for a may-throw element of an array/object literal
@@ -18408,8 +18484,8 @@ impl Js {
     /// exception is preserved even when the literal is discarded or folds. Keyed
     /// by (pc, element index); placed well above the `freeze_var` band so it
     /// cannot collide (pc is far below 1e6 in practice, element index below 256).
-    fn elem_var(pc: usize, i: usize) -> usize {
-        1_000_000_000 + pc * 256 + i
+    fn elem_var(&self, pc: usize, i: usize) -> usize {
+        self.var_id(VarKey::Elem(pc, i))
     }
 
     /// Stable residual temp for freezing a stale reader at a mutation site.
@@ -18511,25 +18587,14 @@ impl Js {
         // never clobbers anything itself.
         for (loc, expr) in found {
             let key = match loc {
-                Loc::Local(a, b) => (pc, 0u8, a, b),
-                Loc::Stack(a, b) => (pc, 1u8, a, b),
-                Loc::Heap(a, b) => (pc, 2u8, a, b),
-                Loc::This(a) => (pc, 4u8, a, 0),
-                Loc::Global(ref n) => (pc, 5u8, n.len(), n.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize))),
+                Loc::Local(a, b) => ClobberLoc::Local(a, b),
+                Loc::Stack(a, b) => ClobberLoc::Stack(a, b),
+                Loc::Heap(a, b) => ClobberLoc::Heap(a, b),
+                Loc::This(a) => ClobberLoc::This(a),
+                Loc::Global(ref n) => ClobberLoc::Global(n.clone()),
             };
-            let interned = {
-                let mut m = self.clobber_ids.borrow_mut();
-                let n = m.len();
-                *m.entry(key).or_insert(3_500_000_000 + 2 * n)
-            };
-            let dst = if state_reads_var(s, interned) {
-                let mut m = self.clobber_ids.borrow_mut();
-                let n = m.len();
-                m.insert((usize::MAX - n, 3, 0, 0), 0);
-                3_500_000_001 + 2 * n
-            } else {
-                interned
-            };
+            let interned = self.var_id(VarKey::Clobber(pc, key));
+            let dst = if state_reads_var(s, interned) { self.fresh_var() } else { interned };
             out.push(Op::Eval { dst, expr });
             let fresh = Abs::Dyn(RExpr::Var(dst));
             match loc {
@@ -18566,15 +18631,15 @@ impl Js {
     fn known_object(&self, e: &RExpr) -> bool {
         match e {
             RExpr::Var(v) => {
-                ((Js::escape_var(0)..Js::escape_var(400_000)).contains(v) && !self.maybe_primitive_escapes.borrow().contains(v))
+                (self.escape_addr(*v).is_some() && !self.maybe_primitive_escapes.borrow().contains(v))
                     || self.object_temps.borrow().contains(v)
             }
             e => makes_object(e),
         }
     }
 
-    fn freeze_var(pc: usize, idx: usize) -> usize {
-        2_000_000 + pc * 8192 + idx
+    fn freeze_var(&self, pc: usize, idx: usize) -> usize {
+        self.var_id(VarKey::Freeze(pc, idx))
     }
 
     /// Before a residual write to some location, freeze every live value (in the
@@ -18641,7 +18706,7 @@ impl Js {
             if let Abs::Dyn(e) = &s.frames[fi].locals[slot] {
                 if !rexpr_is_atom(e) && rexpr_contains(e, reads) {
                     let expr = e.clone();
-                    let dst = Js::freeze_var(pc, slot);
+                    let dst = self.freeze_var(pc, slot);
                     out.push(Op::Eval { dst, expr });
                     s.frames[fi].locals[slot] = Abs::Dyn(RExpr::Var(dst));
                 }
@@ -18651,7 +18716,7 @@ impl Js {
             if let Abs::Dyn(e) = &s.frames[fi].ostack[i] {
                 if !rexpr_is_atom(e) && rexpr_contains(e, reads) {
                     let expr = e.clone();
-                    let dst = Js::freeze_var(pc, 4096 + i);
+                    let dst = self.freeze_var(pc, 4096 + i);
                     // If this operand is a pending method-access callee
                     // (`recv.m` / `recv[i]`) with an *atom* receiver, snapshot the
                     // method VALUE to the temp (a value use then sees the same
@@ -19285,7 +19350,7 @@ impl Js {
                 continue;
             }
             if *cell != Abs::Dyn(RExpr::Var(id)) {
-                updates.push((id + 1, id, cell.to_rexpr()));
+                updates.push((self.var_id(VarKey::HeapFieldTmp(cpc, idx)), id, cell.to_rexpr()));
             }
             *cell = Abs::Dyn(RExpr::Var(id));
         }
@@ -19343,8 +19408,8 @@ impl Js {
     }
 
     /// The residual variable an emitted `catch` binds its exception to.
-    fn exc_var(catch_pc: usize) -> usize {
-        800_000 + catch_pc
+    fn exc_var(&self, catch_pc: usize) -> usize {
+        self.var_id(VarKey::Exc(catch_pc))
     }
 
     /// Carve a single-frame state out of the top frame at `pc`, for bounded
@@ -19518,7 +19583,7 @@ impl Js {
         let body = self.specialize_nested(body_state);
         self.halt_at.borrow_mut().pop();
         // Catch: the exception is a runtime value bound to a residual variable.
-        let ev = Js::exc_var(catch_pc);
+        let ev = self.exc_var(catch_pc);
         let mut catch_state = self.sole_frame_state(s, catch_pc);
         if let Some(slot) = exc_slot {
             catch_state.frames[0].locals[slot] = Abs::Dyn(RExpr::Var(ev));
@@ -19622,15 +19687,13 @@ impl Js {
     }
 
     fn stable_id(&self, func: usize, slot: usize) -> usize {
-        // Reserve a deterministic band of ids for loop/if materialization,
-        // disjoint from input vars (which are small).
-        1_000 + func * 64 + slot
+        self.var_id(VarKey::Stable(func, slot))
     }
 
     /// Scratch var for the parallel-update snapshot in `materialize`. Disjoint
     /// from the other id bands.
     fn loop_tmp(&self, func: usize, slot: usize) -> usize {
-        700_000 + func * 256 + slot
+        self.var_id(VarKey::LoopTmp(func, slot))
     }
 }
 
@@ -20423,10 +20486,10 @@ fn op_defs_deep(op: &Op, out: &mut Vec<usize>) {
 }
 
 /// Replace a reference to an escaped object with its residual variable.
-fn invalidate_abs(v: &mut Abs, escaped: &std::collections::HashSet<usize>) {
+fn invalidate_abs(vm: &Js, v: &mut Abs, escaped: &std::collections::HashSet<usize>) {
     if let Abs::Ref(a) = v {
         if escaped.contains(a) {
-            *v = Abs::Dyn(RExpr::Var(Js::escape_var(*a)));
+            *v = Abs::Dyn(RExpr::Var(vm.escape_var(*a)));
         }
     }
 }

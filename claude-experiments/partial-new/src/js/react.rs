@@ -1793,7 +1793,7 @@ impl Js {
             return false;
         }
         react.statics_assumed.set(true);
-        react.statics_vars.borrow_mut().insert(Js::escape_var(a));
+        react.statics_vars.borrow_mut().insert(self.escape_var(a));
         true
     }
 
@@ -1819,7 +1819,7 @@ impl Js {
         match &v {
             Abs::Dyn(RExpr::Var(x)) => {
                 let x = *x;
-                let Some(a) = x.checked_sub(Js::escape_var(0)).filter(|a| Js::escape_var(*a) == x && s.escaped.contains(a)) else { return v };
+                let Some(a) = self.escape_addr(x).filter(|a| s.escaped.contains(a)) else { return v };
                 let Some(HeapObj::Closure { fid, captured, props, proto, once, ident: None, .. }) = s.heap.get(&a).cloned() else { return v };
                 let captured = captured.into_iter().map(|c| self.react_as_made(s, c, depth + 1)).collect();
                 if let Some(react) = &self.react {
@@ -1842,7 +1842,7 @@ impl Js {
                         p
                     })
                     .collect();
-                Abs::Ref(s.alloc(HeapObj::Object { props, proto, class: ObjClass::FinalCell { made: Some(Js::escape_var(c)) } }))
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto, class: ObjClass::FinalCell { made: Some(self.escape_var(c)) } }))
             }
             _ => v,
         }
@@ -1855,7 +1855,7 @@ impl Js {
     fn escaped_known_fn(&self, s: &mut State, v: Abs, depth: usize) -> Abs {
         let Abs::Dyn(RExpr::Var(x)) = &v else { return v };
         let x = *x;
-        let Some(a) = x.checked_sub(Js::escape_var(0)).filter(|a| depth < 16 && s.escaped.contains(a)) else { return v };
+        let Some(a) = self.escape_addr(x).filter(|a| depth < 16 && s.escaped.contains(a)) else { return v };
         let Some(HeapObj::Closure { fid, captured, once, ident: None, .. }) = s.heap.get(&a).cloned() else { return v };
         let captured = captured.into_iter().map(|c| self.escaped_known_fn(s, c, depth + 1)).collect();
         Abs::Ref(s.alloc(HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: false, once, ident: Some(x) }))
@@ -3724,7 +3724,7 @@ impl Js {
                 let Some(RExpr::Call(c, xs)) = def else { return None };
                 let RExpr::Get(f, m) = &*c else { return None };
                 let RExpr::Var(e) = &**f else { return None };
-                let addr = e.checked_sub(Js::escape_var(0)).filter(|a| m == "bind" && xs.len() == 1 && Js::escape_var(*a) == *e && s.escaped.contains(a))?;
+                let addr = self.escape_addr(*e).filter(|a| m == "bind" && xs.len() == 1 && s.escaped.contains(a))?;
                 (addr, Some((RExpr::Var(*b), xs[0].clone())))
             }
             _ => return None,
