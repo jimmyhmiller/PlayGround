@@ -32,6 +32,19 @@ function main(n) {
   var q = c1 ? { y: 1 } : { z: 2 };
   delete q.y;
   out.push(Object.keys(q).join("|"));
+  // Deleting from an object only under a condition: every name of it sees
+  // it, whatever is done with it after.
+  var da = { k: 1, keep: "x" };
+  var db = { k: 2 };
+  var dch = c2 ? da : db;
+  delete dch.k;
+  var dalias = da;
+  out.push(String(da.k), "k" in da, JSON.stringify(dalias), Object.keys(db).join(""));
+  dch.k = 9;
+  out.push(da.k, db.k, id(da) === dalias);
+  delete dch.k;
+  delete dch.keep;
+  out.push(JSON.stringify([da, db]));
   // Arrays: pure methods on each, then a mutation.
   var arr = c2 ? [1, 2, 3] : [4, 5];
   out.push(arr.join("-"), arr.length, arr.indexOf(5), arr.slice(1).join(""));

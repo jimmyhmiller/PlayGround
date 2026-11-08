@@ -814,7 +814,9 @@ enum HeapObj {
     /// an `Array` or another `Choice`) or a static primitive, at least one
     /// an object. Only the steps that know choices meet one (see
     /// `Js::guard_choices`); anything else makes it escape as
-    /// `cond ? a : b`.
+    /// `cond ? a : b`. An object a step changed only under conditions (see
+    /// `Js::choice_delete`) is one in place: every reference to it is then
+    /// one to a choice of what it may be, whose sides are only its own.
     Choice { cond: Abs, a: Abs, b: Abs },
 }
 
@@ -6863,6 +6865,14 @@ impl Js {
                 self.advance(s)
             }
             Instr::DeletePropOp(k) => {
+                // A choice of objects: deleted from each, as it is the one.
+                if let Some(c) = Js::choice_at(s, 0) {
+                    if self.choice_delete(s, c, k) {
+                        s.top_mut().ostack.pop();
+                        return self.advance(s);
+                    }
+                    self.escape_choice_at(s, 0, out);
+                }
                 let o = s.top_mut().ostack.pop().unwrap();
                 match o {
                     // Static object: drop the field from the abstract heap.
@@ -8637,8 +8647,9 @@ impl Js {
     /// moved only between the stack, locals and the value returned; any
     /// other operation on one (an operator, a call, storing it in an
     /// object) makes it escape first, as `cond ? a : b`. So no other code
-    /// ever meets one: the heap's objects never hold one (a choice is only
-    /// ever another choice's side).
+    /// ever meets one. (Objects hold one only when an object they hold
+    /// became one in place, see `choice_delete`: it is the same object, and
+    /// reading it puts the choice on the stack.)
     fn guard_choices(&self, s: &mut State, out: &mut Vec<Op>) {
         let pc = s.top().pc;
         let Some(instr) = self.code.get(pc) else { return };
@@ -8666,7 +8677,7 @@ impl Js {
                 Instr::OpaqueOp { op, arity: 3 } => op == "?:" && pos == 0,
                 Instr::Bin(Bop::Eq | Bop::Ne) => true,
                 Instr::GetIndex => pos == 0,
-                Instr::SetPropOp(_) => pos == 0,
+                Instr::SetPropOp(_) | Instr::DeletePropOp(_) => pos == 0,
                 Instr::CallMethod(n) => {
                     pos == 0
                         || (*n == 3 && pos == 2 && self.is_object_define_property(&s.top().ostack[base + 1]))
@@ -9138,6 +9149,56 @@ impl Js {
         };
         stack.pop();
         r
+    }
+
+    /// `delete o.k` on the choice at `addr`: deleted from each ordinary
+    /// object it may be that has `k` as its own configurable property. One
+    /// it is only under conditions becomes, at its own address (so every
+    /// reference to it stays one), a choice by those conditions of a copy
+    /// without `k` and one with it. `false` (nothing done) when a side is
+    /// no ordinary object, or its `k` is not configurable.
+    fn choice_delete(&self, s: &mut State, addr: usize, k: &str) -> bool {
+        let mut leaves = Vec::new();
+        if !self.choice_leaves(s, addr, &mut Vec::new(), &mut leaves) {
+            return false;
+        }
+        // (An object it may be under two sets of conditions is not done
+        // here.)
+        let mut seen = std::collections::HashSet::new();
+        for (leaf, _) in &leaves {
+            let Some(o @ HeapObj::Object { class: ObjClass::Ordinary, .. }) = s.heap.get(leaf) else { return false };
+            if o.own(k).is_some_and(|p| p.attrs & CONFIGURABLE == 0) || !seen.insert(*leaf) {
+                return false;
+            }
+        }
+        for (leaf, path) in leaves {
+            let Some(o) = s.heap.get(&leaf).cloned() else { continue };
+            let HeapObj::Object { props, proto, class } = &o else { continue };
+            if !props.iter().any(|p| p.key == k) {
+                continue;
+            }
+            let without = HeapObj::Object { props: props.iter().filter(|p| p.key != k).cloned().collect(), proto: proto.clone(), class: *class };
+            if path.is_empty() {
+                s.heap.insert(leaf, without);
+                continue;
+            }
+            let gone = Abs::Ref(s.alloc(without));
+            let kept = Abs::Ref(s.alloc(o.clone()));
+            // (Innermost condition first: each level picks the deleted copy
+            // on its side, the kept one on the other.)
+            let mut inner = gone;
+            for (i, (c, side)) in path.iter().enumerate().rev() {
+                let (a, b) = if *side { (inner, kept.clone()) } else { (kept.clone(), inner) };
+                let ch = HeapObj::Choice { cond: c.clone(), a, b };
+                if i == 0 {
+                    s.heap.insert(leaf, ch);
+                    inner = Abs::Ref(leaf);
+                } else {
+                    inner = Abs::Ref(s.alloc(ch));
+                }
+            }
+        }
+        true
     }
 
     /// Whether `f` is the unmodified `Object.defineProperty`.
