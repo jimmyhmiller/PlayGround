@@ -1,1 +1,7 @@
 .worktrees
+# Programs of modules (tools/modules.js): fixture packages are part of the
+# cases; what a run writes next to them is not.
+!corpus-modules/**/node_modules/
+!corpus-modules/**/node_modules/**
+corpus-modules/**/.residual.js
+corpus-modules/**/.linked.js

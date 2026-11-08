@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Regression gate for partial-new: unit tests, the Futamura projections, a
-# short fuzz run, and the corpus scoreboard (reported, not required to pass).
+# short fuzz run, and the corpus and module-program scoreboards (reported, not
+# required to pass).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release -p js-frontend 2>&1 | grep -E "^error" -A5 && exit 1
@@ -20,5 +21,8 @@ node docs/p3/p3rust.js | grep -c identical | sed 's/^/P3 via Rust: targets ident
 node docs/p3/rust-p2-check.js | tr '\n' ' '; echo
 cargo run -q -p js-frontend --release --bin fuzz -- --seed 7 --count 300 --batch 150 --no-shrink 2>&1 | tail -2
 node tools/corpus.js | tail -1 || true
+# Programs of modules, against Node's loader (reported, not required to pass;
+# TypeScript cases need `npm install` in tools/ts-oracle).
+node tools/modules.js | tail -1 || true
 # Probes that need Prepack's intrinsics (prepack-hard.js format).
 node tools/prepack-hard.js prepack-probes --suite probes | tail -1 || true

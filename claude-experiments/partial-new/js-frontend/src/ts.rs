@@ -70,12 +70,13 @@ fn erase_decl(d: &ast::Decl, errors: &mut Vec<String>) -> Option<Option<ast::Stm
 /// `var E = {A: 0, 0: "A", ...}`: the object TypeScript builds for an enum
 /// (a numeric member also maps its value back to its name).
 fn enum_object(e: &ast::TsEnumDecl) -> Result<ast::Stmt, String> {
+    #[derive(Clone)]
     enum V {
         Num(f64),
         Str(String),
     }
     let mut props: Vec<ast::PropOrSpread> = Vec::new();
-    let mut known: Vec<(String, f64)> = Vec::new();
+    let mut known: Vec<(String, V)> = Vec::new();
     let mut next: Option<f64> = Some(0.0);
     let key = |s: &str| ast::PropName::Str(ast::Str { span: DUMMY_SP, value: s.into(), raw: None });
     let kv = |k: ast::PropName, v: ast::Expr| ast::PropOrSpread::Prop(Box::new(ast::Prop::KeyValue(ast::KeyValueProp { key: k, value: Box::new(v) })));
@@ -89,20 +90,73 @@ fn enum_object(e: &ast::TsEnumDecl) -> Result<ast::Stmt, String> {
         let v = match &m.init {
             None => V::Num(next.ok_or_else(|| format!("enum member `{name}` needs an initializer"))?),
             Some(init) => {
-                fn eval(x: &ast::Expr, known: &[(String, f64)]) -> Option<V> {
+                // TypeScript's constant enum expressions: literals, earlier
+                // members (`A`, `E.A`, `E["A"]`), unary `+ - ~`, binary
+                // arithmetic and bitwise operators (on numbers, as JS
+                // computes them), `+` of strings, parentheses.
+                fn eval(x: &ast::Expr, known: &[(String, V)], enum_name: &str) -> Option<V> {
+                    use partial::jsnum::JsNum;
+                    let int32 = |n: f64| JsNum::new(n).to_int32();
+                    let uint32 = |n: f64| JsNum::new(n).to_uint32();
+                    let member = |k: &str| known.iter().find(|(m, _)| m == k).map(|(_, v)| v.clone());
                     match x {
                         ast::Expr::Lit(ast::Lit::Num(n)) => Some(V::Num(n.value)),
                         ast::Expr::Lit(ast::Lit::Str(s)) => Some(V::Str(s.value.to_string_lossy().into_owned())),
-                        ast::Expr::Paren(p) => eval(&p.expr, known),
-                        ast::Expr::Unary(u) if u.op == ast::UnaryOp::Minus => match eval(&u.arg, known)? {
-                            V::Num(n) => Some(V::Num(-n)),
-                            V::Str(_) => None,
+                        ast::Expr::Tpl(t) if t.exprs.is_empty() => t.quasis[0].cooked.as_ref().map(|c| V::Str(c.to_string_lossy().into_owned())),
+                        ast::Expr::Paren(p) => eval(&p.expr, known, enum_name),
+                        ast::Expr::Ident(i) => member(&i.sym),
+                        ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::Ident(o) if &*o.sym == enum_name) => match &m.prop {
+                            ast::MemberProp::Ident(p) => member(&p.sym),
+                            ast::MemberProp::Computed(c) => match &*c.expr {
+                                ast::Expr::Lit(ast::Lit::Str(s)) => member(&s.value.to_string_lossy()),
+                                _ => None,
+                            },
+                            ast::MemberProp::PrivateName(_) => None,
                         },
-                        ast::Expr::Ident(i) => known.iter().find(|(k, _)| *k == *i.sym).map(|(_, n)| V::Num(*n)),
+                        ast::Expr::Unary(u) => match (u.op, eval(&u.arg, known, enum_name)?) {
+                            (ast::UnaryOp::Minus, V::Num(n)) => Some(V::Num(-n)),
+                            (ast::UnaryOp::Plus, V::Num(n)) => Some(V::Num(n)),
+                            (ast::UnaryOp::Tilde, V::Num(n)) => Some(V::Num(!int32(n) as f64)),
+                            _ => None,
+                        },
+                        ast::Expr::Bin(b) => {
+                            let l = eval(&b.left, known, enum_name)?;
+                            let r = eval(&b.right, known, enum_name)?;
+                            use ast::BinaryOp::*;
+                            match (l, r) {
+                                (V::Num(a), V::Num(c)) => Some(V::Num(match b.op {
+                                    Add => a + c,
+                                    Sub => a - c,
+                                    Mul => a * c,
+                                    Div => a / c,
+                                    // (`%` is IEEE fmod in both.)
+                                    Mod => a % c,
+                                    // (JS `**`: a NaN exponent, or ±1 to ±Infinity, is NaN.)
+                                    Exp => {
+                                        if c.is_nan() || (a.abs() == 1.0 && c.is_infinite()) {
+                                            f64::NAN
+                                        } else {
+                                            a.powf(c)
+                                        }
+                                    }
+                                    LShift => int32(a).wrapping_shl(uint32(c) & 31) as f64,
+                                    RShift => (int32(a) >> (uint32(c) & 31)) as f64,
+                                    ZeroFillRShift => (uint32(a) >> (uint32(c) & 31)) as f64,
+                                    BitAnd => (int32(a) & int32(c)) as f64,
+                                    BitOr => (int32(a) | int32(c)) as f64,
+                                    BitXor => (int32(a) ^ int32(c)) as f64,
+                                    _ => return None,
+                                })),
+                                (V::Str(a), V::Str(c)) if b.op == Add => Some(V::Str(format!("{a}{c}"))),
+                                (V::Str(a), V::Num(c)) if b.op == Add => Some(V::Str(format!("{a}{}", JsNum::new(c).to_js_string()))),
+                                (V::Num(a), V::Str(c)) if b.op == Add => Some(V::Str(format!("{}{c}", JsNum::new(a).to_js_string()))),
+                                _ => None,
+                            }
+                        }
                         _ => None,
                     }
                 }
-                eval(init, &known).ok_or_else(|| format!("enum member `{name}`: only constant initializers are supported"))?
+                eval(init, &known, &e.id.sym).ok_or_else(|| format!("enum member `{name}`: only constant initializers are supported"))?
             }
         };
         match v {
@@ -110,11 +164,12 @@ fn enum_object(e: &ast::TsEnumDecl) -> Result<ast::Stmt, String> {
                 props.push(kv(key(&name), num(n)));
                 let rev = partial::jsnum::JsNum::new(n).to_js_string();
                 props.push(kv(key(&rev), string(&name)));
-                known.push((name, n));
+                known.push((name, V::Num(n)));
                 next = Some(n + 1.0);
             }
             V::Str(s) => {
                 props.push(kv(key(&name), string(&s)));
+                known.push((name, V::Str(s)));
                 next = None;
             }
         }

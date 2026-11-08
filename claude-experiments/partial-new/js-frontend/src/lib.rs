@@ -11,7 +11,9 @@ use partial::js::{Cond, DeepVal, Js, Op};
 use partial::residual::Program;
 
 mod codegen;
+pub mod link;
 mod lower;
+mod node_resolve;
 mod scope;
 mod source_mode;
 mod structured;
