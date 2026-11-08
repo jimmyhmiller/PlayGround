@@ -137,7 +137,8 @@ impl JsNum {
             Some(v)
         };
         for (p, r) in [("0x", 16), ("0o", 8), ("0b", 2)] {
-            if t.len() >= 2 && t[..2].eq_ignore_ascii_case(p) {
+            // (By bytes: `t` may begin with a character of more than one.)
+            if t.as_bytes().len() >= 2 && t.as_bytes()[..2].eq_ignore_ascii_case(p.as_bytes()) {
                 return JsNum(radix(p, r).unwrap_or(f64::NAN));
             }
         }
