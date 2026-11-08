@@ -644,6 +644,8 @@ enum PrivKind {
 struct ClassSource {
     globals: BTreeSet<String>,
     vars: Vec<(String, bool)>,
+    /// Per variable: the members naming it (`partial::js::ClassSourceCaps`).
+    users: Vec<Vec<String>>,
 }
 
 /// What lowering a class constructor needs to know.
@@ -2421,7 +2423,7 @@ impl Compiler {
         ctx.pop();
         // A class the residual may make from its source: remembered as its
         // definition leaves it (see `Instr::MarkClass`).
-        if let (Some(ClassSource { globals, vars }), Some(source_caps)) = (source, source_caps) {
+        if let (Some(ClassSource { globals, vars, users }), Some(source_caps)) = (source, source_caps) {
             let mut c = class.clone();
             // (Its variables in cells are read as `x.value`: rewritten where
             // it is made, for those passed as cells, see `RExpr::ClassSrc`.)
@@ -2438,7 +2440,7 @@ impl Compiler {
             let name = name.map(|n| ast::Ident::new_no_ctxt(n.into(), Default::default()));
             let i = ctor_fid - self.decls.len();
             self.lifted_sources[i] = Some(FnSource { node: FnNode::Class { class: c, name, hint }, captures: vars, globals, strict: true, rerun: false });
-            self.lifted[i].class_source = Some(source_caps);
+            self.lifted[i].class_source = Some(partial::js::ClassSourceCaps { caps: source_caps, users });
             return Ok(Expr::Seq(stmts, Box::new(Expr::MarkClass(Box::new(Expr::Var(class_slot))))));
         }
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(class_slot))))
@@ -2608,10 +2610,12 @@ impl Compiler {
             return None;
         }
         let computed = |k: &ast::PropName| matches!(k, ast::PropName::Computed(_));
-        let mut free: Vec<String> = Vec::new();
-        let mut add = |params: &[ast::Pat], body: &[ast::Stmt], arrow: bool| {
+        // (The names each member's code names free, by member: a prototype
+        // method by its name, anything else as `constructor` or `static`.)
+        let mut free: Vec<(String, String)> = Vec::new();
+        let mut add = |member: String, params: &[ast::Pat], body: &[ast::Stmt], arrow: bool| {
             let refs: Vec<&ast::Pat> = params.iter().collect();
-            free.extend(scope::analyze(&refs, scope::Body::Stmts(body), arrow).free);
+            free.extend(scope::analyze(&refs, scope::Body::Stmts(body), arrow).free.into_iter().map(|n| (n, member.clone())));
         };
         for m in &class.body {
             match m {
@@ -2623,16 +2627,21 @@ impl Compiler {
                             ast::ParamOrTsParamProp::TsParamProp(_) => return None,
                         }
                     }
-                    add(&ps, c.body.as_ref().map(|b| b.stmts.as_slice()).unwrap_or(&[]), false);
+                    add("constructor".into(), &ps, c.body.as_ref().map(|b| b.stmts.as_slice()).unwrap_or(&[]), false);
                 }
                 ast::ClassMember::Method(m) if !computed(&m.key) => {
                     let ps: Vec<ast::Pat> = m.function.params.iter().map(|p| p.pat.clone()).collect();
-                    add(&ps, m.function.body.as_ref().map(|b| b.stmts.as_slice()).unwrap_or(&[]), false);
+                    let member = match (&m.key, m.is_static, m.kind) {
+                        (ast::PropName::Ident(i), false, ast::MethodKind::Method) => i.sym.to_string(),
+                        (ast::PropName::Str(st), false, ast::MethodKind::Method) => st.value.to_string_lossy().into_owned(),
+                        _ => "static".into(),
+                    };
+                    add(member, &ps, m.function.body.as_ref().map(|b| b.stmts.as_slice()).unwrap_or(&[]), false);
                 }
                 ast::ClassMember::ClassProp(p) if !p.is_static && !computed(&p.key) && p.decorators.is_empty() => {
                     if let Some(v) = &p.value {
                         let ret = ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(v.clone()) });
-                        add(&[], &[ret], true);
+                        add("constructor".into(), &[], &[ret], true);
                     }
                 }
                 ast::ClassMember::Empty(_) => {}
@@ -2641,8 +2650,15 @@ impl Compiler {
         }
         let mut globals = BTreeSet::new();
         let mut vars: Vec<(String, bool)> = Vec::new();
-        for n in free {
-            if Some(n.as_str()) == name || n == "arguments" || vars.iter().any(|(v, _)| *v == n) {
+        let mut users: Vec<Vec<String>> = Vec::new();
+        for (n, member) in free {
+            if let Some(i) = vars.iter().position(|(v, _)| *v == n) {
+                if !users[i].contains(&member) {
+                    users[i].push(member);
+                }
+                continue;
+            }
+            if Some(n.as_str()) == name || n == "arguments" {
                 continue;
             }
             if !(ctx.resolve_binding(&n).is_some() || ctx.outer_names.contains(&n) || self.name_to_fid.contains_key(&n)) {
@@ -2658,8 +2674,9 @@ impl Compiler {
                 Some(b) if ctx.initialized.contains(&b.slot) && !assigned.contains(&n) && !ctx.outer_assigned.contains(&n) => vars.push((n, false)),
                 _ => return None,
             }
+            users.push(vec![member]);
         }
-        Some(ClassSource { globals, vars })
+        Some(ClassSource { globals, vars, users })
     }
 
     fn finish_with_sources(mut self) -> (Vec<FuncDef>, Vec<Option<FnSource>>) {

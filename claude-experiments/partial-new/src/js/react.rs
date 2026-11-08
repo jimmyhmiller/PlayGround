@@ -301,6 +301,15 @@ impl React {
     }
 }
 
+/// The parts of a handle of kind `kind` that are values (passed into a
+/// residual function as values are, with what is known of them: see
+/// `Shape::Handle`), by index into its data. None of the kinds so far has
+/// one: their parts are constants.
+pub(super) fn handle_value_parts(kind: &str) -> &'static [usize] {
+    let _ = kind;
+    &[]
+}
+
 /// The runtime value of a module handle.
 pub(super) fn module_value(data: &BData) -> RExpr {
     match &data[1] {
@@ -1273,6 +1282,15 @@ impl Js {
         }
         let defaults = Js::component_statics_with(&object, true)?;
         Some(Mount { fid, defaults, derive, prototype })
+    }
+
+    /// Whether reading a property of `o` runs nothing (React's contract:
+    /// its module's members are data properties): `o` a variable defined
+    /// as `require("react")` (`defs`: the residual's definitions).
+    pub(super) fn react_pure_read(&self, o: &RExpr, defs: &HashMap<usize, RExpr>) -> bool {
+        let RExpr::Var(m) = o else { return false };
+        matches!(defs.get(m), Some(RExpr::Call(c, args)) if matches!(&**c, RExpr::Global(g) if g == "require")
+            && matches!(args.as_slice(), [RExpr::Str(n)] if NAMES.contains(&n.as_str())))
     }
 
     /// Whether runtime variable `p` holds React's `Component` or

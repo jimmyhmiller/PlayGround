@@ -352,7 +352,7 @@ pub struct FuncDef {
     /// source when the class is as its definition left it (see
     /// `Instr::MarkClass`): the source is passed these of its captures, in
     /// order (the variables it names, see `RExpr::ClassSrc`).
-    pub class_source: Option<Vec<usize>>,
+    pub class_source: Option<ClassSourceCaps>,
     /// Per capture: it is a variable's `{value}` cell (made by the
     /// lowering; reading its `value` runs nothing and cannot throw).
     pub cell_captures: Vec<bool>,
@@ -588,7 +588,10 @@ pub enum RExpr {
     /// The class of constructor `fid` made from its source (with `parent`
     /// as its heritage): it is as its definition left it (see
     /// `Instr::MarkClass`).
-    ClassSrc { fid: usize, parent: Option<Box<RExpr>>, caps: Vec<RExpr>, unboxed: Vec<bool>, omit: Vec<String> },
+    /// `keep`: per variable its source names, whether it is passed (one only
+    /// the methods `omit` leaves out name is not); `caps` and `unboxed` are
+    /// those passed.
+    ClassSrc { fid: usize, parent: Option<Box<RExpr>>, caps: Vec<RExpr>, unboxed: Vec<bool>, omit: Vec<String>, keep: Vec<bool> },
     /// A method (`kind` 0), getter (1) or setter (2) a class definition put
     /// on `obj` under `key`: reading it has no effect.
     OwnMember { obj: Box<RExpr>, key: String, kind: u8 },
@@ -1822,8 +1825,16 @@ impl State {
             let known = kf.caps.iter().map(|c| &c.value).chain(kf.methods.iter().map(|(_, m)| m)).chain(kf.statics.iter().map(|(_, m)| m));
             let mut vs = Vec::new();
             for k in known {
-                let (crate::facts::KnownVal::Expr(e) | crate::facts::KnownVal::Handle(_, _, e)) = k;
-                crate::coalesce::rexpr_vars(e, &mut vs);
+                match k {
+                    crate::facts::KnownVal::Expr(e) => crate::coalesce::rexpr_vars(e, &mut vs),
+                    // (A handle's value parts are variables too.)
+                    crate::facts::KnownVal::Handle(_, statics, e) => {
+                        crate::coalesce::rexpr_vars(e, &mut vs);
+                        for x in statics {
+                            crate::coalesce::rexpr_vars(x, &mut vs);
+                        }
+                    }
+                }
             }
             if let Some(p) = &kf.object.parent {
                 crate::coalesce::rexpr_vars(p, &mut vs);
@@ -3361,7 +3372,7 @@ pub struct Js {
     symbol_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Per function: a class constructor whose class may be emitted from
     /// its source (`FuncDef::class_source`).
-    fn_class_source: Vec<Option<Vec<usize>>>,
+    fn_class_source: Vec<Option<ClassSourceCaps>>,
     /// Per function: `FuncDef::this_forward`.
     fn_this_forward: Vec<Option<usize>>,
     /// While a function's own prototype is being materialized: that
@@ -3637,8 +3648,11 @@ enum Shape {
     /// `Js::carried_statics`).
     Fn { fid: usize, caps: Vec<CapForm>, object: crate::facts::FnObject, methods: Vec<(String, Shape)>, statics: Vec<(String, Shape)> },
     /// A handle of a host model (see `react::is_handle`), passed in: of
-    /// this kind and static parts (the module `require(name)` gave, ...).
-    Handle(String, Vec<RExpr>),
+    /// this kind and static parts (the module `require(name)` gave, ...);
+    /// its parts that are values (`react::handle_value_parts`: the function
+    /// `React.forwardRef` was given, ...), by index, passed in too (after
+    /// it, in the order `Js::import_paths` gives), what is known of each.
+    Handle(String, Vec<RExpr>, Vec<(usize, Shape)>),
     /// The value taken at `index` (the closure's own captures, then the
     /// values `Js::import_paths` locates), met again: not passed again (a
     /// handle's kind and static parts in `handle`).
@@ -3670,8 +3684,10 @@ impl Taker {
     /// `v` given at the next index (a handle's kind and static parts, see
     /// `Js::handle_parts`).
     fn take(&mut self, v: &Abs, heap: &Heap) {
+        // (A handle with value parts met again is its runtime value only:
+        // its parts' variables are its first form's.)
         let handle = match v {
-            Abs::Ref(a) => Js::handle_parts(heap, *a),
+            Abs::Ref(a) => Js::handle_parts(heap, *a).filter(|(k, _)| react::handle_value_parts(k).is_empty()),
             _ => None,
         };
         if let Some(k) = Taker::key(v) {
@@ -3716,6 +3732,22 @@ enum PathStep {
     /// Its own property of this name (a static method a host model reads:
     /// see `Js::carried_statics`).
     Static(String),
+    /// A host model handle's part at this index (see `Shape::Handle`).
+    Part(usize),
+}
+
+/// The captures of a class constructor its source is passed (see
+/// `FuncDef::class_source`).
+#[derive(Clone, Debug)]
+pub struct ClassSourceCaps {
+    /// The variables its source names, as the constructor's captures, in
+    /// order.
+    pub caps: Vec<usize>,
+    /// Per variable: the members whose code names it (a prototype method by
+    /// its name; `constructor` for the constructor and instance fields,
+    /// `static` for any other member). A source leaving some methods out
+    /// is passed only those another member names (`RExpr::ClassSrc::keep`).
+    pub users: Vec<Vec<String>>,
 }
 
 /// A generated residual function: `function __rf{id}(cap.., param..) { body }`.
@@ -4559,7 +4591,23 @@ impl Js {
             Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => Shape::Static(v.clone()),
             Abs::Ref(a) if Js::handle_parts(heap, *a).is_some() => {
                 let (kind, statics) = Js::handle_parts(heap, *a).expect("a handle");
-                Shape::Handle(kind, statics)
+                let mut parts = Vec::new();
+                if let Some(HeapObj::Builtin { data, .. }) = heap.get(a) {
+                    for &j in react::handle_value_parts(&kind) {
+                        let part = data[j].clone();
+                        let sh = if let Some(al) = taker.alias(&part) {
+                            al
+                        } else if *budget == 0 {
+                            break;
+                        } else {
+                            *budget -= 1;
+                            taker.take(&part, heap);
+                            self.shape_of(&part, heap, budget, path, taker)
+                        };
+                        parts.push((j, sh));
+                    }
+                }
+                Shape::Handle(kind, statics, parts)
             }
             Abs::Ref(a) if !path.contains(a) => {
                 let Some(HeapObj::Closure { fid, captured, .. }) = heap.get(a) else { return Shape::Runtime };
@@ -4767,6 +4815,17 @@ impl Js {
     /// captures (see `Shape::Fn`), in order: where each lies.
     fn import_paths(forms: &[CapForm]) -> Vec<ImportPath> {
         fn walk(shape: &Shape, at: &ImportPath, out: &mut Vec<ImportPath>) {
+            if let Shape::Handle(_, _, parts) = shape {
+                for (j, sh) in parts {
+                    let mut p = at.clone();
+                    p.steps.push(PathStep::Part(*j));
+                    if !matches!(sh, Shape::Static(_) | Shape::Alias { .. }) {
+                        out.push(p.clone());
+                    }
+                    walk(sh, &p, out);
+                }
+                return;
+            }
             let Shape::Fn { caps, methods, statics, .. } = shape else { return };
             for (j, f) in caps.iter().enumerate() {
                 let (sh, cell) = match f {
@@ -4852,6 +4911,12 @@ impl Js {
             let mut v = if p.top_cell { cell_value(&top) } else { top };
             for step in &p.steps {
                 let Abs::Ref(a) = &v else { unreachable!("a function a shape knows is a heap closure: {v:?}") };
+                // (A handle's part.)
+                if let PathStep::Part(j) = step {
+                    let Some(HeapObj::Builtin { data, .. }) = heap.get(a) else { unreachable!("a handle a shape knows is a heap value") };
+                    v = data[*j].clone();
+                    continue;
+                }
                 let Some(HeapObj::Closure { captured, props, .. }) = heap.get(a) else { unreachable!("a function a shape knows is a heap closure") };
                 v = match step {
                     PathStep::Cap(j, true) => cell_value(&captured[*j]),
@@ -4870,6 +4935,7 @@ impl Js {
                         Some(PVal::Data(m)) => m,
                         _ => unreachable!("a static method a shape knows is its function's own"),
                     },
+                    PathStep::Part(_) => unreachable!("a handle's part, above"),
                 };
             }
             out.push(v);
@@ -4970,19 +5036,33 @@ impl Js {
                 CapForm::Value(sh) => (sh, false),
                 CapForm::FinalCell(sh) => (sh, true),
             };
-            self.known_fn_facts(sh, &ImportPath { top: i, top_cell: cell, steps: Vec::new() }, &import_var, &mut facts, var, rfid);
-            caps.push(Taken { cell, value: Js::known_val(sh, var) });
+            let at = ImportPath { top: i, top_cell: cell, steps: Vec::new() };
+            self.known_fn_facts(sh, &at, &import_var, &mut facts, var, rfid);
+            caps.push(Taken { cell, value: self.known_val(sh, var, &at, &import_var, rfid) });
         }
         (facts, caps)
     }
 
     /// What the body knows of a value of shape `sh` arriving in `var`.
-    fn known_val(sh: &Shape, var: usize) -> crate::facts::KnownVal {
+    /// (`at`: where it lies; a handle's value parts are the variables
+    /// they arrive in, see `Shape::Handle`.)
+    fn known_val(&self, sh: &Shape, var: usize, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, rfid: usize) -> crate::facts::KnownVal {
         match sh {
             Shape::Static(v) => crate::facts::KnownVal::Expr(v.to_rexpr()),
-            Shape::Handle(kind, statics) | Shape::Alias { handle: Some((kind, statics)), .. } => {
-                crate::facts::KnownVal::Handle(kind.clone(), statics.clone(), RExpr::Var(var))
+            Shape::Handle(kind, statics, parts) => {
+                let mut statics = statics.clone();
+                for (j, psh) in parts {
+                    let mut p = at.clone();
+                    p.steps.push(PathStep::Part(*j));
+                    statics[*j] = match psh {
+                        Shape::Static(v) => v.to_rexpr(),
+                        Shape::Alias { index, .. } => RExpr::Var(self.residual_cap_var(rfid, *index)),
+                        _ => RExpr::Var(import_var[&p]),
+                    };
+                }
+                crate::facts::KnownVal::Handle(kind.clone(), statics, RExpr::Var(var))
             }
+            Shape::Alias { handle: Some((kind, statics)), .. } => crate::facts::KnownVal::Handle(kind.clone(), statics.clone(), RExpr::Var(var)),
             Shape::Runtime | Shape::Fn { .. } | Shape::Alias { handle: None, .. } => crate::facts::KnownVal::Expr(RExpr::Var(var)),
         }
     }
@@ -4990,6 +5070,20 @@ impl Js {
     /// Facts of `var` (and the variables of what it captured, at `at`) when
     /// `shape` is a function of known code.
     fn known_fn_facts(&self, shape: &Shape, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, facts: &mut crate::facts::Facts, var: usize, rfid: usize) {
+        // (A handle's value parts: what is known of each.)
+        if let Shape::Handle(_, _, parts) = shape {
+            for (j, sh) in parts {
+                let mut p = at.clone();
+                p.steps.push(PathStep::Part(*j));
+                let w = match sh {
+                    Shape::Static(_) => continue,
+                    Shape::Alias { index, .. } => self.residual_cap_var(rfid, *index),
+                    _ => import_var[&p],
+                };
+                self.known_fn_facts(sh, &p, import_var, facts, w, rfid);
+            }
+            return;
+        }
         let Shape::Fn { fid, caps, object, methods, statics } = shape else { return };
         let mut kcaps = Vec::with_capacity(caps.len());
         for (j, f) in caps.iter().enumerate() {
@@ -5005,7 +5099,7 @@ impl Js {
                 _ => import_var[&p],
             };
             self.known_fn_facts(sh, &p, import_var, facts, w, rfid);
-            kcaps.push(crate::facts::KnownCap { cell, value: Js::known_val(sh, w) });
+            kcaps.push(crate::facts::KnownCap { cell, value: self.known_val(sh, w, &p, import_var, rfid) });
         }
         let mut kmethods = Vec::with_capacity(methods.len());
         for (name, sh) in methods {
@@ -5016,7 +5110,7 @@ impl Js {
                 _ => import_var[&p],
             };
             self.known_fn_facts(sh, &p, import_var, facts, w, rfid);
-            kmethods.push((name.clone(), Js::known_val(sh, w)));
+            kmethods.push((name.clone(), self.known_val(sh, w, &p, import_var, rfid)));
         }
         let mut kstatics = Vec::with_capacity(statics.len());
         for (name, sh) in statics {
@@ -5027,7 +5121,7 @@ impl Js {
                 _ => import_var[&p],
             };
             self.known_fn_facts(sh, &p, import_var, facts, w, rfid);
-            kstatics.push((name.clone(), Js::known_val(sh, w)));
+            kstatics.push((name.clone(), self.known_val(sh, w, &p, import_var, rfid)));
         }
         let kf = crate::facts::KnownFn { fid: *fid, caps: kcaps, object: object.clone(), methods: kmethods, statics: kstatics };
         facts.insert(var, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
@@ -5039,7 +5133,9 @@ impl Js {
         let v = match t.value {
             crate::facts::KnownVal::Expr(e) => Abs::from_const_rexpr(&e).unwrap_or(Abs::Dyn(e)),
             crate::facts::KnownVal::Handle(kind, statics, e) => {
-                let mut data: Vec<Abs> = statics.iter().map(|x| Abs::from_const_rexpr(x).expect("a handle's static part is a constant")).collect();
+                // (A static part a constant; a value part the variable it
+                // arrives in, see `Shape::Handle`.)
+                let mut data: Vec<Abs> = statics.iter().map(|x| Abs::from_const_rexpr(x).unwrap_or_else(|| Abs::Dyn(x.clone()))).collect();
                 data.push(Abs::Dyn(e));
                 Abs::Ref(s.alloc(HeapObj::Builtin { kind, data: data.into() }))
             }
@@ -5523,6 +5619,10 @@ impl Js {
             // (A property of an ordinary function as made, none an
             // accessor but `Function.prototype`'s `caller` and `arguments`.)
             if self.ordinary_value(o) && !matches!(k.as_str(), "caller" | "arguments") {
+                return true;
+            }
+            // (A member of a host model's module: see `react`.)
+            if self.react.is_some() && self.react_pure_read(o, defs) {
                 return true;
             }
             if let RExpr::Var(v) = &**o {
@@ -16208,7 +16308,13 @@ impl Js {
         // which may be filled later; such a final cell is passed as the
         // cell.)
         let HeapObj::Closure { captured, .. } = o else { unreachable!("a class constructor is a closure") };
-        let which = self.fn_class_source[fid].clone().expect("a class made from its source");
+        let source = self.fn_class_source[fid].clone().expect("a class made from its source");
+        // (A root's `render` its model body replaces: left out of the
+        // source, defined after it: see `react_class_made`. Only what the
+        // rest of the class names is passed.)
+        let omit: Vec<String> = if self.react_replaced_render(addr, heap).is_some() { vec!["render".to_string()] } else { Vec::new() };
+        let keep: Vec<bool> = source.users.iter().map(|us| us.iter().any(|u| !omit.contains(u))).collect();
+        let which: Vec<usize> = source.caps.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| *c).collect();
         let in_progress = |v: &Abs| match v {
             Abs::Ref(r) => {
                 let mut reach = std::collections::HashSet::new();
@@ -16237,10 +16343,7 @@ impl Js {
                 }
             }
         }
-        // (A root's `render` its model body replaces: left out of the
-        // source, defined after it: see `react_class_made`.)
-        let omit: Vec<String> = if self.react_replaced_render(addr, heap).is_some() { vec!["render".to_string()] } else { Vec::new() };
-        shells.push(Op::Assign { var: dst, expr: RExpr::ClassSrc { fid, parent, caps, unboxed, omit: omit.clone() } });
+        shells.push(Op::Assign { var: dst, expr: RExpr::ClassSrc { fid, parent, caps, unboxed, omit: omit.clone(), keep } });
         let p = objs[1].0;
         let pvar = Js::escape_var(p);
         seen.insert(p, pvar);

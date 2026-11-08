@@ -1814,16 +1814,19 @@ fn js(e: &RExpr, min: u8) -> String {
         RExpr::ArrayLit(xs) => array_literal(xs),
         RExpr::Hole => unreachable!("a hole is only an element of an array literal"),
         RExpr::Verbatim(t, _) => wrap(P_ASSIGN, t.clone()),
-        RExpr::ClassSrc { fid, parent, caps, unboxed, omit } => {
+        RExpr::ClassSrc { fid, parent, caps, unboxed, omit, keep } => {
             // (A variable in a cell passed as the cell is read as `x.value`;
-            // one passed as its final cell's value, as is.)
+            // one passed as its final cell's value, as is. Only those
+            // passed: see `keep`.)
             let text = CLASS_TEXT.with(|m| {
                 m.borrow().get(fid).map(|t| {
+                    let passed: Vec<&(String, bool)> = t.src.captures.iter().zip(keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
                     let cells: std::collections::BTreeSet<String> =
-                        t.src.captures.iter().zip(unboxed).filter(|((_, cell), u)| *cell && !**u).map(|((n, _), _)| n.clone()).collect();
+                        passed.iter().zip(unboxed).filter(|((_, cell), u)| *cell && !**u).map(|((n, _), _)| n.clone()).collect();
                     let (before, after) = crate::source_mode::class_text_with_cells(&t.src, &cells, omit)
                         .unwrap_or_else(|| panic!("internal: the class of function {fid} cannot be printed with its cells"));
-                    (before, after, t.params.clone())
+                    let params: Vec<String> = t.params.iter().zip(keep).filter(|(_, k)| **k).map(|(p, _)| p.clone()).collect();
+                    (before, after, params)
                 })
             });
             let (before, after, params) = text.unwrap_or_else(|| panic!("internal: no source for the class of function {fid}"));
