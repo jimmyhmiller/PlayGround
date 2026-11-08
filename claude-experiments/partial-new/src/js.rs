@@ -7809,7 +7809,7 @@ impl Js {
                         let val = self.operand_rexpr(s, &v, &mut escaped, out);
                         let key = k.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_prop(e, &key));
-                        out.push(Op::SetProp { obj: obj_r, key: k.clone(), val });
+                        out.push(self.in_mode(s, Op::SetProp { obj: obj_r, key: k.clone(), val }));
                     }
                     // A write to a dynamic object — or a primitive base, where JS
                     // either silently ignores the write (`(5).a = v`) or throws
@@ -7822,7 +7822,7 @@ impl Js {
                         let val = self.operand_rexpr(s, &v, &mut escaped, out);
                         let key = k.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_prop(e, &key));
-                        out.push(Op::SetProp { obj: obj_r, key: k.clone(), val });
+                        out.push(self.in_mode(s, Op::SetProp { obj: obj_r, key: k.clone(), val }));
                     }
                 }
                 self.advance(s)
@@ -7908,7 +7908,7 @@ impl Js {
                         let idx = self.escape_if_ref(s, i, out);
                         let a = arr_r.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_array(e, &a));
-                        out.push(Op::SetIndex { arr: arr_r, index: idx.to_rexpr(), val: r });
+                        out.push(self.in_mode(s, Op::SetIndex { arr: arr_r, index: idx.to_rexpr(), val: r }));
                     }
                     // Dynamic array/object, or a primitive base (`(5)[0] = v` is
                     // a silent no-op, `null[0] = v` throws): residualize the
@@ -7920,7 +7920,7 @@ impl Js {
                         let idx = self.escape_if_ref(s, i, out);
                         let a = arr_r.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_array(e, &a));
-                        out.push(Op::SetIndex { arr: arr_r, index: idx.to_rexpr(), val: r });
+                        out.push(self.in_mode(s, Op::SetIndex { arr: arr_r, index: idx.to_rexpr(), val: r }));
                     }
                 }
                 self.advance(s)
@@ -7947,7 +7947,7 @@ impl Js {
                     Abs::Ref(addr) => {
                         let obj_r = self.escape(s, addr, &mut std::collections::HashSet::new(), out);
                         self.forbid_residual_in_try(s, "a property delete");
-                        out.push(Op::DeleteProp { obj: obj_r, key: k.clone() });
+                        out.push(self.in_mode(s, Op::DeleteProp { obj: obj_r, key: k.clone() }));
                     }
                     // Dynamic object, or a primitive base (`delete (5).a` → true,
                     // a no-op): residualize the delete.
@@ -7956,7 +7956,7 @@ impl Js {
                         self.forbid_residual_in_try(s, "a property delete");
                         let key = k.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_prop(e, &key));
-                        out.push(Op::DeleteProp { obj: obj_r, key: k.clone() });
+                        out.push(self.in_mode(s, Op::DeleteProp { obj: obj_r, key: k.clone() }));
                     }
                 }
                 self.advance(s)
@@ -7984,7 +7984,7 @@ impl Js {
                 let expr = self.operand_rexpr(s, &v, &mut escaped, out);
                 let nm = name.clone();
                 self.freeze_readers(s, pc, out, &|e| matches!(e, RExpr::Global(n) if *n == nm));
-                out.push(Op::AssignGlobal { name: name.clone(), expr });
+                out.push(self.in_mode(s, Op::AssignGlobal { name: name.clone(), expr }));
                 // (No longer tracked: it is the runtime's from here.)
                 s.globals.remove(name);
                 self.advance(s)
@@ -8067,7 +8067,7 @@ impl Js {
                         let idx = self.escape_if_ref(s, i, out);
                         let a = arr_r.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_array(e, &a));
-                        out.push(Op::DeleteIndex { arr: arr_r, index: idx.to_rexpr() });
+                        out.push(self.in_mode(s, Op::DeleteIndex { arr: arr_r, index: idx.to_rexpr() }));
                     }
                     // Dynamic array, or a primitive base (`delete (5)[0]` → true,
                     // a no-op): residualize the delete.
@@ -8077,7 +8077,7 @@ impl Js {
                         let idx = self.escape_if_ref(s, i, out);
                         let a = arr_r.clone();
                         self.freeze_readers(s, pc, out, &|e| reads_array(e, &a));
-                        out.push(Op::DeleteIndex { arr: arr_r, index: idx.to_rexpr() });
+                        out.push(self.in_mode(s, Op::DeleteIndex { arr: arr_r, index: idx.to_rexpr() }));
                     }
                 }
                 self.advance(s)
@@ -13050,17 +13050,15 @@ impl Js {
             }
         }
 
-        // A runtime function of known code (`known_callee`) runs inline in
-        // code as strict as it, when that makes straight-line code; otherwise
-        // the call is that function's runtime call. (A residual write inlined
-        // from code of another strictness would be the residual function's.)
+        // A runtime function of known code (`known_callee`) runs inline when
+        // that makes straight-line code; otherwise the call is that
+        // function's runtime call. (Its runtime writes keep its strictness:
+        // see `in_mode`.)
         let callee = match &callee {
             Abs::Ref(a) => match &s.heap[a] {
-                HeapObj::Closure { ident: Some(v), fid, .. } => {
-                    let (v, fid) = (*v, *fid);
-                    let inline = self.probing_known_call.get()
-                        || (self.fn_strict[fid] == self.residual_strict.get()
-                            && (self.straight_probe.get() || self.call_unfolds(s.clone(), callee.clone(), &args, &this, pc)));
+                HeapObj::Closure { ident: Some(v), .. } => {
+                    let v = *v;
+                    let inline = self.probing_known_call.get() || self.straight_probe.get() || self.call_unfolds(s.clone(), callee.clone(), &args, &this, pc);
                     if inline {
                         callee
                     } else {
@@ -16220,6 +16218,29 @@ impl Js {
         s.escaped.extend(reach.iter().copied());
         escaped.extend(reach);
         root
+    }
+
+    /// A runtime write (`op`) the code of the top activation makes, in the
+    /// residual function being made: as is when they are equally strict,
+    /// else run by a helper of the code's strictness (`runtime.js`'s
+    /// `__pe_strictSet`, ...), as a write that fails throws in strict code
+    /// only (and an undeclared global's assignment).
+    fn in_mode(&self, s: &State, op: Op) -> Op {
+        let strict = self.fn_strict[s.top().func];
+        if strict == self.residual_strict.get() {
+            return op;
+        }
+        let call = |name: &str, args: Vec<RExpr>| Op::Effect(RExpr::Call(Box::new(RExpr::Global(name.to_string())), args));
+        let (set, delete, global) =
+            if strict { ("__pe_strictSet", "__pe_strictDelete", "__pe_strictSetGlobal") } else { ("__pe_sloppySet", "__pe_sloppyDelete", "__pe_sloppySetGlobal") };
+        match op {
+            Op::SetProp { obj, key, val } => call(set, vec![obj, RExpr::Str(key), val]),
+            Op::SetIndex { arr, index, val } => call(set, vec![arr, index, val]),
+            Op::DeleteProp { obj, key } => call(delete, vec![obj, RExpr::Str(key)]),
+            Op::DeleteIndex { arr, index } => call(delete, vec![arr, index]),
+            Op::AssignGlobal { name, expr } => call(global, vec![RExpr::Str(name), expr]),
+            op => unreachable!("in_mode of a runtime write: {op:?}"),
+        }
     }
 
     /// The runtime value a handle at `addr` is (a runtime function of known

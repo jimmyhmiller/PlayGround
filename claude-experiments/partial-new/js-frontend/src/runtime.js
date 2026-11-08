@@ -23,6 +23,45 @@ function __pe_strictArgs() {
   return arguments;
 }
 
+// helper: __pe_strictSet
+// `o[k] = v` as strict code does it (inlined into a sloppy residual
+// function): a write that fails throws.
+function __pe_strictSet(o, k, v) {
+  "use strict";
+  o[k] = v;
+}
+
+// helper: __pe_sloppySet
+// `o[k] = v` as sloppy code does it (inlined into a strict residual
+// function): a write that fails is ignored. (A function made by `Function`
+// is sloppy code wherever it is made.)
+var __pe_sloppySet = Function("o", "k", "v", "o[k] = v;");
+
+// helper: __pe_strictDelete
+// `delete o[k]` as strict code does it: deleting a non-configurable
+// property throws.
+function __pe_strictDelete(o, k) {
+  "use strict";
+  return delete o[k];
+}
+
+// helper: __pe_sloppyDelete
+// `delete o[k]` as sloppy code does it.
+var __pe_sloppyDelete = Function("o", "k", "return delete o[k];");
+
+// helper: __pe_strictSetGlobal
+// `name = v` as strict code does it: assigning an undeclared global throws.
+// (The name is resolved from the global scope: a direct eval in a function
+// of these parameters only.)
+function __pe_strictSetGlobal(__pe_n, __pe_v) {
+  "use strict";
+  eval(__pe_n + " = __pe_v");
+}
+
+// helper: __pe_sloppySetGlobal
+// `name = v` as sloppy code does it: an undeclared global is created.
+var __pe_sloppySetGlobal = Function("__pe_n", "__pe_v", "eval(__pe_n + ' = __pe_v');");
+
 // helper: __pe_inc
 // `++` of a value that may be a BigInt.
 function __pe_inc(v) {

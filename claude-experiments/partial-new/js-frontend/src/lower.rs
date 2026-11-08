@@ -3381,12 +3381,21 @@ impl Compiler {
                                 out.push(b.write(value));
                             }
                             // Assignment to an undeclared name = an implicit global
-                            // write; passes through to the residual.
+                            // write; passes through to the residual. (In strict
+                            // code, to a name the script does not declare: the
+                            // runtime's strict assignment, which throws if no
+                            // global of that name exists then: `runtime.js`'s
+                            // `__pe_strictSetGlobal`.)
                             None => {
                                 let value = combine_assign(&op_combine, rhs, || {
                                     Expr::Global(name.to_string())
                                 });
-                                out.push(Stmt::SetGlobal(name.to_string(), value));
+                                if ctx.strict && !ctx.script_globals.contains(name) {
+                                    let helper = Expr::Global("__pe_strictSetGlobal".into());
+                                    out.push(Stmt::ExprStmt(Expr::Call(Box::new(helper), vec![Expr::Str(name.to_string()), value])));
+                                } else {
+                                    out.push(Stmt::SetGlobal(name.to_string(), value));
+                                }
                             }
                         }
                     }
