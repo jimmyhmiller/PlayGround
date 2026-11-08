@@ -17199,11 +17199,12 @@ impl Js {
             }
         }
         // (Nor the global object, while the program does not rebind
-        // `globalThis`: its properties may change.)
+        // `globalThis`: its properties may change. Nor `new.target`, the
+        // activation's, which no code changes.)
         self.freeze_readers(s, pc, out, &|e| {
             matches!(e, RExpr::Get(..) | RExpr::Index(..) | RExpr::Global(..))
                 && !builtin_path(self, e)
-                && !matches!(e, RExpr::Global(g) if g == "globalThis" && self.pristine("globalThis"))
+                && !matches!(e, RExpr::Global(g) if (g == "globalThis" && self.pristine("globalThis")) || g == "new.target")
         });
     }
 
