@@ -186,8 +186,11 @@ pub fn program_to_js(
         once
     };
     {
+        // (In a fixed order: the pools' and factories' numbering follows it.)
+        let mut order: Vec<usize> = reachable.iter().copied().collect();
+        order.sort_unstable();
         let mut progs: Vec<&Program<Op, Cond>> = vec![main_prog];
-        progs.extend(reachable.iter().map(|&r| &fns[r].body));
+        progs.extend(order.iter().map(|&r| &fns[r].body));
         let pool = string_pool(&progs);
         STRING_POOL.with(|p| *p.borrow_mut() = pool);
         let factories = object_factories(&progs);
@@ -735,7 +738,7 @@ fn string_pool(progs: &[&Program<Op, Cond>]) -> Vec<String> {
         for_each_program_expr(p, &mut |e| collect(e, &mut values));
     }
     let mut candidates: Vec<String> = values.iter().filter(|v| v.chars().count() >= MIN_POOLED).cloned().collect();
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.len()));
+    candidates.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     candidates.dedup();
     let mut pool: Vec<String> = Vec::new();
     for c in candidates {

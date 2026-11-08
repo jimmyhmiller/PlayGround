@@ -80,6 +80,7 @@ function __pe_react_reconcile(node, slot, env) {
     if (!__pe_react_consumable(out, node)) return node;
     return __pe_react_keyed(__pe_react_is_static(out) ? __pe_react_reconcile(out, slot, env) : out, node, slot);
   }
+  node = __pe_react_first_render(node);
   if (!__pe_react_has_children(node)) return node;
   var children = node.props.children;
   return __pe_react_with_children(node, __pe_react_is_static(children) ? __pe_react_reconcile(children, 0, env) : children);
@@ -212,6 +213,155 @@ function __pe_react_has_children(node) {
 }
 
 function __pe_react_with_children(node, children) {
+  "use strict";
+  return node;
+}
+
+// A first-render-only tree (`__optimizeReactComponentTree(root,
+// {firstRenderOnly: true})`: the program renders it once, as a server does)
+// renders a class component in place as React mounts it (its fiber's
+// `constructClassInstance` and `mountClassInstance`): its instance made
+// (`super` React's `Component`, `__pe_react_component`), its state derived
+// from its props (`getDerivedStateFromProps`) or else merged from the updates
+// `componentWillMount` enqueued, then what its `render` returns. `undefined`
+// (not rendered in place: see `__pe_react_renderable`) when it does what this
+// does not model: an update outside `componentWillMount` or with a callback
+// (React calls it after the commit).
+function __pe_react_mount(type, props, context, derive) {
+  "use strict";
+  var instance = __pe_react_new(type, props, context);
+  var made = instance.updater;
+  var updater = __pe_react_updater();
+  __pe_react_track(instance, type);
+  __pe_react_track(updater, type);
+  __pe_react_track(updater.queue, type);
+  __pe_react_track(made, type);
+  // (`adoptClassInstance`, then `mountClassInstance`.)
+  instance.updater = updater;
+  var state = instance.state !== null && instance.state !== undefined ? instance.state : null;
+  instance.props = props;
+  instance.state = state;
+  instance.context = context;
+  // (`derive`: its `getDerivedStateFromProps`, or `undefined`.)
+  if (typeof derive === "function") {
+    var partial = __pe_react_invoke(derive, undefined, props, state);
+    state = partial === null || partial === undefined ? state : Object.assign({}, state, partial);
+    instance.state = state;
+  }
+  if (typeof derive !== "function" && typeof instance.getSnapshotBeforeUpdate !== "function"
+      && (typeof instance.UNSAFE_componentWillMount === "function" || typeof instance.componentWillMount === "function")) {
+    updater.open = true;
+    if (typeof instance.componentWillMount === "function") __pe_react_invoke(instance.componentWillMount, instance);
+    if (typeof instance.UNSAFE_componentWillMount === "function") __pe_react_invoke(instance.UNSAFE_componentWillMount, instance);
+    updater.open = false;
+    // (`this.state` assigned in it: React replaces the state with it.)
+    if (instance.state !== state) updater.queue.push({ payload: instance.state, replace: true });
+    state = __pe_react_updated(instance, updater.queue, 0, state, props);
+    instance.state = state;
+  }
+  if (updater.spoiled || (made !== null && typeof made === "object" && made.spoiled === true)) return undefined;
+  return __pe_react_invoke(instance.render, instance);
+}
+
+// React's `Component` constructor (`react`'s ReactBaseClasses.js), as
+// `super(...)` runs it in a class `__pe_react_mount` makes. (`refs` is
+// React's one empty object; an empty object of its own here.)
+function __pe_react_component(props, context, updater) {
+  "use strict";
+  this.props = props;
+  this.context = context;
+  this.refs = {};
+  this.updater = updater || __pe_react_updater();
+}
+
+// An instance's updater (React's `classComponentUpdater`, the update queue
+// its fiber's): updates enqueued while it is `open` (`componentWillMount`
+// runs) are queued; any other is not modeled (`spoiled`).
+function __pe_react_updater() {
+  "use strict";
+  return {
+    queue: [],
+    open: false,
+    spoiled: false,
+    isMounted: __pe_react_is_mounted,
+    enqueueSetState: __pe_react_enqueue_set_state,
+    enqueueReplaceState: __pe_react_enqueue_replace_state,
+    enqueueForceUpdate: __pe_react_enqueue_force_update,
+  };
+}
+
+function __pe_react_is_mounted(instance) {
+  "use strict";
+  return false;
+}
+
+function __pe_react_enqueue_set_state(instance, payload, callback) {
+  "use strict";
+  if (!this.open || (callback !== undefined && callback !== null)) this.spoiled = true;
+  else this.queue.push({ payload: payload, replace: false });
+}
+
+function __pe_react_enqueue_replace_state(instance, payload, callback) {
+  "use strict";
+  if (!this.open || (callback !== undefined && callback !== null)) this.spoiled = true;
+  else this.queue.push({ payload: payload, replace: true });
+}
+
+// (In `componentWillMount` it changes no state.)
+function __pe_react_enqueue_force_update(instance, callback) {
+  "use strict";
+  if (!this.open || (callback !== undefined && callback !== null)) this.spoiled = true;
+}
+
+// React's `Component.prototype.setState` and `forceUpdate` (read so from an
+// instance of a class extending it: see `react_proto_member`).
+function __pe_react_set_state(partialState, callback) {
+  "use strict";
+  if (typeof partialState !== "object" && typeof partialState !== "function" && partialState != null) {
+    throw new Error("setState(...): takes an object of state variables to update or a function which returns an object of state variables.");
+  }
+  this.updater.enqueueSetState(this, partialState, callback, "setState");
+}
+
+function __pe_react_force_update(callback) {
+  "use strict";
+  this.updater.enqueueForceUpdate(this, callback, "forceUpdate");
+}
+
+// The state the updates of `queue` from `i` on make of `state` (React's
+// `getStateFromUpdate`, in order).
+function __pe_react_updated(instance, queue, i, state, props) {
+  "use strict";
+  if (i >= queue.length) return state;
+  var update = queue[i];
+  var payload = update.payload;
+  var next = typeof payload === "function" ? payload.call(instance, state, props) : payload;
+  if (!update.replace) next = next === null || next === undefined ? state : Object.assign({}, state, next);
+  return __pe_react_updated(instance, queue, i + 1, next, props);
+}
+
+// `new type(props, context)`, its code run here (see `__pe_react_render_now`).
+function __pe_react_new(type, props, context) {
+  "use strict";
+  throw new Error("__pe_react_new runs only as the specializer's");
+}
+
+// `f.call(self, ...args)`, its code run here.
+function __pe_react_invoke(f, self) {
+  "use strict";
+  throw new Error("__pe_react_invoke runs only as the specializer's");
+}
+
+// `value` is a mount's own (of a class of `type`): should it reach the
+// residual, that class is not rendered in place.
+function __pe_react_track(value, type) {
+  "use strict";
+  throw new Error("__pe_react_track runs only as the specializer's");
+}
+
+// `node` as a first-render-only tree renders it: a host element without the
+// props a server does not render (event handlers, functions) nor its ref.
+function __pe_react_first_render(node) {
   "use strict";
   return node;
 }

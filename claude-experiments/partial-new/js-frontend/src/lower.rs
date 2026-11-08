@@ -273,6 +273,11 @@ fn react_root_names(module: &ast::Module) -> HashSet<String> {
         roots: HashSet<String>,
         types: HashSet<String>,
         simple_classes: HashSet<String>,
+        /// Classes with a parent (a first render may mount one: see the
+        /// engine's `mountable_class`).
+        classes: HashSet<String>,
+        /// A root's tree is rendered once (`firstRenderOnly: true`).
+        first_render: bool,
     }
     impl swc_ecma_visit::Visit for Names {
         fn visit_call_expr(&mut self, c: &ast::CallExpr) {
@@ -281,6 +286,11 @@ fn react_root_names(module: &ast::Module) -> HashSet<String> {
                 match (&**e, first) {
                     (ast::Expr::Ident(i), Some(ast::Expr::Ident(a))) if &*i.sym == "__optimizeReactComponentTree" => {
                         self.roots.insert(a.sym.to_string());
+                        let first_render = c.args.get(1).is_some_and(|o| matches!(&*o.expr, ast::Expr::Object(o) if o.props.iter().any(|p| matches!(p,
+                            ast::PropOrSpread::Prop(p) if matches!(&**p, ast::Prop::KeyValue(kv)
+                                if matches!(&kv.key, ast::PropName::Ident(k) if &*k.sym == "firstRenderOnly")
+                                    && matches!(&*kv.value, ast::Expr::Lit(ast::Lit::Bool(b)) if b.value))))));
+                        self.first_render |= first_render;
                     }
                     (ast::Expr::Member(m), Some(ast::Expr::Ident(a))) if matches!(&m.prop, ast::MemberProp::Ident(p) if &*p.sym == "createElement") => {
                         self.types.insert(a.sym.to_string());
@@ -294,6 +304,9 @@ fn react_root_names(module: &ast::Module) -> HashSet<String> {
             if class_may_be_simple(&d.class) {
                 self.simple_classes.insert(d.ident.sym.to_string());
             }
+            if d.class.super_class.is_some() {
+                self.classes.insert(d.ident.sym.to_string());
+            }
             swc_ecma_visit::VisitWith::visit_children_with(d, self);
         }
     }
@@ -301,6 +314,9 @@ fn react_root_names(module: &ast::Module) -> HashSet<String> {
     swc_ecma_visit::VisitWith::visit_with(module, &mut r);
     let mut out = r.roots;
     out.extend(r.types.intersection(&r.simple_classes).cloned());
+    if r.first_render {
+        out.extend(r.types.intersection(&r.classes).cloned());
+    }
     out
 }
 

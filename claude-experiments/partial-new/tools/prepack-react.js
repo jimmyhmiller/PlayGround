@@ -100,10 +100,12 @@ function requireShim(name) {
 // runner's globals; `entry` (if given) is then called. Returns module.exports.
 // As in Prepack's runner, the original and the residual share one realm
 // (its global object), so the original's getTrials can drive both.
+// (No `__optimizeReactComponentTree`: as in Prepack's runner, the original
+// runs as it does unoptimized, `this.__optimizeReactComponentTree`
+// undefined; the residual has the specializer's answer.)
 function newRealm() {
   return vm.createContext({
     require: requireShim, babelHelpers, cx: cxShim, console,
-    __optimizeReactComponentTree() {}, __optimize() {},
   });
 }
 function load(ctx, code, entry) {
@@ -118,13 +120,16 @@ function trials(mod, other) {
   const r = ReactTestRenderer.create(null, { createNodeMock: (x) => x });
   return other.getTrials(r, mod, undefined, false);
 }
-function compare(A, B) {
+// `firstRenderOnly`: as Prepack's runner (setupReactTests.js), a tree
+// rendered once is compared without its functions (event handlers a server
+// does not render).
+function compare(A, B, firstRenderOnly) {
   const util = require('util');
   const ra = trials(A, A), rb = trials(B, A);
   for (let i = 0; i < ra.length; i++) {
     const [na, va] = ra[i], [nb, vb] = rb[i];
-    const ma = typeof va === 'string' ? va : mergeAdjacentJSONTextNodes(va, false);
-    const mb = typeof vb === 'string' ? vb : mergeAdjacentJSONTextNodes(vb, false);
+    const ma = typeof va === 'string' ? va : mergeAdjacentJSONTextNodes(va, firstRenderOnly);
+    const mb = typeof vb === 'string' ? vb : mergeAdjacentJSONTextNodes(vb, firstRenderOnly);
     if (na !== nb || !util.isDeepStrictEqual(JSON.parse(JSON.stringify(ma, cyc())), JSON.parse(JSON.stringify(mb, cyc())))) {
       if (process.env.FULL) console.error('EXPECTED', util.inspect(ma, { depth: 20 }), '\nGOT', util.inspect(mb, { depth: 20 }));
       return `trial ${i} "${na}" differs`;
@@ -203,7 +208,7 @@ for (const rel of files) {
       let ea = null, eb = null, d = null;
       try { trials(A, A); } catch (e) { ea = String(e); }
       if (ea) { try { trials(B, A); } catch (e) { eb = String(e); } d = ea === eb ? null : `orig threw ${ea.slice(0, 60)}, residual ${eb ? 'threw ' + eb.slice(0, 60) : 'did not'}`; }
-      else { try { d = compare(A, B); } catch (e) { d = 'residual threw: ' + String(e).slice(0, 100); } }
+      else { try { d = compare(A, B, /firstRenderOnly:\s*true/.test(raw)); } catch (e) { d = 'residual threw: ' + String(e).slice(0, 100); } }
       if (d) { status = 'WRONG'; detail = d; }
     } else if (A == null) detail = '(no exports: compile-only)';
   }

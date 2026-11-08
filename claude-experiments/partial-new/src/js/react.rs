@@ -103,6 +103,14 @@ const NEEDS_NO_CONTEXT: &str = "__pe_react_needs_no_context";
 const EXTENDS_COMPONENT: &str = "__pe_react_extends_component";
 const CHOICE_COND: &str = "__pe_react_choice_cond";
 const CHOICE_SIDE: &str = "__pe_react_choice_side";
+const MOUNT: &str = "__pe_react_mount";
+const COMPONENT: &str = "__pe_react_component";
+const SET_STATE: &str = "__pe_react_set_state";
+const FORCE_UPDATE: &str = "__pe_react_force_update";
+const NEW: &str = "__pe_react_new";
+const INVOKE: &str = "__pe_react_invoke";
+const TRACK: &str = "__pe_react_track";
+const FIRST_RENDER: &str = "__pe_react_first_render";
 
 /// The module names `require` gives React's module for.
 const NAMES: &[&str] = &["react", "React"];
@@ -178,6 +186,14 @@ pub(super) struct React {
     /// The contexts whose Consumers a root's body renders as elements,
     /// never in place (by root, context id; as `never`).
     never_consumed: RefCell<std::collections::HashSet<(usize, usize)>>,
+    /// The roots the program renders only once (`firstRenderOnly`), this
+    /// pass: their trees render as a first render does (see `first_render`).
+    first_render: RefCell<std::collections::HashSet<usize>>,
+    /// The objects a mount made for its own use (its instance, updaters,
+    /// update queue: by address, the class's fid; see `__pe_react_mount`):
+    /// one reaching the residual has that class rendered as an element in
+    /// that root (`react_note_escape`).
+    tracked: RefCell<HashMap<usize, usize>>,
 }
 
 /// A static element a root's residual function is given (made once, where
@@ -239,7 +255,7 @@ impl Js {
 impl React {
     pub(super) fn new(names: &[String]) -> React {
         let mut model = HashMap::new();
-        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT] {
+        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT, MOUNT, COMPONENT, SET_STATE, FORCE_UPDATE, NEW, INVOKE, TRACK, FIRST_RENDER] {
             let fid = names.iter().position(|m| m == n).unwrap_or_else(|| panic!("--react: the model function `{n}` (react_model.js) is not in the program"));
             model.insert(n, fid);
         }
@@ -261,6 +277,8 @@ impl React {
             function_rfids: RefCell::new(Default::default()),
             contexts: std::cell::Cell::new(0),
             never_consumed: RefCell::new(Default::default()),
+            first_render: RefCell::new(Default::default()),
+            tracked: RefCell::new(HashMap::new()),
         }
     }
 
@@ -278,6 +296,7 @@ impl React {
         self.class_renders.borrow_mut().clear();
         self.escaped_fns.borrow_mut().clear();
         self.contexts.set(0);
+        self.first_render.borrow_mut().clear();
         self.again.set(false);
     }
 }
@@ -296,6 +315,16 @@ struct SimpleClass {
     fid: usize,
     methods: Vec<(String, Abs)>,
     defaults: Vec<(String, Abs)>,
+}
+
+/// A class a first render mounts (see `Js::mount_of`): its constructor's
+/// function, its `defaultProps`, its `getDerivedStateFromProps` (or
+/// `undefined`), and its `prototype`.
+struct Mount {
+    fid: usize,
+    defaults: Vec<(String, Abs)>,
+    derive: Abs,
+    prototype: Abs,
 }
 
 /// React's lifecycle methods: a class with one is never rendered in place.
@@ -679,6 +708,28 @@ impl Js {
                     // React keeps an element's key apart from a place.)
                     let Abs::Ref(n) = node else { unreachable!("__pe_react_keyed of an element") };
                     let HeapObj::Builtin { data: nd, .. } = &s.heap[n] else { unreachable!("__pe_react_keyed of an element") };
+                    // (A tree rendered once is never reconciled with another
+                    // render: what stands for an element needs no key of its
+                    // own, only the element's, should it have one.)
+                    if self.first_render_root() {
+                        let outer = match &nd[E_KEY] {
+                            Abs::Str(k) => Some(k.clone()),
+                            Abs::Num(k) => Some(k.to_js_string()),
+                            _ => None,
+                        };
+                        let v = match (outer, v) {
+                            (Some(k), Abs::Ref(e)) if Js::is_element(&s.heap, Some(v)) => {
+                                let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!() };
+                                let mut nd = data.to_vec();
+                                nd[E_KEY] = Abs::Str(k);
+                                Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+                            }
+                            (_, v) => v.clone(),
+                        };
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                        return Some(Step::Continue);
+                    }
                     let here = match &nd[E_KEY] {
                         Abs::Str(k) => format!("pe{f}#{k}"),
                         Abs::Num(k) => format!("pe{f}#{}", k.to_js_string()),
@@ -731,6 +782,45 @@ impl Js {
                     Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
                 }
                 ROOT => return Some(self.call_root(s, args, Abs::Undef, pc, out, ret)),
+                // (A mount's `new type(props, context)`, its code run here.)
+                NEW => {
+                    let ty = match args.first().cloned().unwrap_or(Abs::Undef) {
+                        t @ Abs::Dyn(_) => self.known_callee(s, t),
+                        t => t,
+                    };
+                    let rest = args.get(1..).map(|a| a.to_vec()).unwrap_or_default();
+                    let saved = self.probing_known_call.replace(true);
+                    let step = self.try_construct(s, ty, rest, pc, out);
+                    self.probing_known_call.set(saved);
+                    return Some(step.unwrap_or_else(|_| unreachable!("__pe_react_new of a class mountable_class allows")));
+                }
+                // (`f.call(self, ...args)`, its code run here.)
+                INVOKE => {
+                    let f = args.first().cloned().unwrap_or(Abs::Undef);
+                    let this = args.get(1).cloned().unwrap_or(Abs::Undef);
+                    let rest: Vec<Abs> = args.get(2..).map(|a| a.to_vec()).unwrap_or_default();
+                    let f = match f {
+                        Abs::Dyn(_) => self.known_callee(s, f),
+                        f => f,
+                    };
+                    s.top_mut().ostack.push(f);
+                    s.top_mut().ostack.extend(rest.iter().cloned());
+                    let saved = self.probing_known_call.replace(true);
+                    let step = self.do_call(s, rest.len(), pc, out, this, ret, Abs::Undef);
+                    self.probing_known_call.set(saved);
+                    return Some(step);
+                }
+                TRACK => {
+                    if let (Some(Abs::Ref(v)), Some(t)) = (args.first(), args.get(1)) {
+                        let m = self.mount_of(s, t).expect("__pe_react_track of a mount's class");
+                        react.tracked.borrow_mut().insert(*v, m.fid);
+                    }
+                    Abs::Undef
+                }
+                FIRST_RENDER => {
+                    let node = args.first().cloned().unwrap_or(Abs::Undef);
+                    if self.first_render_root() { self.first_render_element(s, node) } else { node }
+                }
                 RENDER_NOW => return Some(self.render_now(s, args.first().cloned().unwrap_or(Abs::Undef), pc, out, ret)),
                 // (A class's `render`: called as React calls it, on the
                 // instance the model body runs on.)
@@ -770,7 +860,10 @@ impl Js {
         if kind != ELEMENT {
             return None;
         }
-        self.plain_function(s, &data[E_TYPE]).map(|(f, _)| f).or_else(|| self.simple_class(s, &data[E_TYPE]).map(|c| c.fid))
+        self.plain_function(s, &data[E_TYPE])
+            .map(|(f, _)| f)
+            .or_else(|| self.simple_class(s, &data[E_TYPE]).map(|c| c.fid))
+            .or_else(|| self.mountable_class(s, &data[E_TYPE]).map(|(f, _)| f))
     }
 
     /// `context.k` for a context handle: its Provider and Consumer, handles
@@ -883,11 +976,13 @@ impl Js {
     fn inlinable(&self, s: &State, e: Option<&Abs>) -> bool {
         let Some(Abs::Ref(e)) = e else { return false };
         let Some(HeapObj::Builtin { kind, data }) = s.heap.get(e) else { return false };
-        // (A key known: what it renders is keyed by it, see `KEYED`.)
-        if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)) || data[E_REF] != Abs::Null {
+        // (A key known: what it renders is keyed by it, see `KEYED`. A first
+        // render attaches no ref.)
+        let first = self.first_render_root();
+        if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)) || (data[E_REF] != Abs::Null && !first) {
             return false;
         }
-        let class = self.simple_class(s, &data[E_TYPE]).map(|c| c.fid);
+        let class = self.simple_class(s, &data[E_TYPE]).map(|c| c.fid).or_else(|| if first { self.mountable_class(s, &data[E_TYPE]).map(|(f, _)| f) } else { None });
         let Some(fid) = class.or_else(|| self.plain_function(s, &data[E_TYPE]).map(|(f, _)| f)) else {
             return false;
         };
@@ -946,12 +1041,19 @@ impl Js {
     /// otherwise. (Others, `displayName`, `propTypes` (development checks)
     /// and the program's own, React does not read.)
     fn component_statics(object: &crate::facts::FnObject) -> Option<Vec<(String, Abs)>> {
+        Js::component_statics_with(object, false)
+    }
+
+    /// `component_statics`; `derived`: `getDerivedStateFromProps` allowed
+    /// (a mount runs it: see `mountable_class`).
+    fn component_statics_with(object: &crate::facts::FnObject, derived: bool) -> Option<Vec<(String, Abs)>> {
         let mut defaults = Vec::new();
         for (k, v) in &object.props {
             match (k.as_str(), v) {
                 ("defaultProps", Some(crate::facts::FnObjectValue::Record(r))) => {
                     defaults = r.iter().map(|(k, e)| (k.clone(), Abs::from_const_rexpr(e).expect("a record of primitives"))).collect();
                 }
+                ("getDerivedStateFromProps", _) if derived => {}
                 ("defaultProps" | "contextTypes" | "childContextTypes" | "contextType" | "getDerivedStateFromProps" | "getDerivedStateFromError", _) => return None,
                 // (A function object of unknown contents: see `fn_object`.)
                 ("?", None) => return None,
@@ -1040,6 +1142,291 @@ impl Js {
         Some(SimpleClass { fid, methods, defaults })
     }
 
+    /// A host element as a first render renders it (`FIRST_RENDER`): no
+    /// ref (React attaches it after the commit), and, its props known, none
+    /// a server does not render: an event handler (`on` and more, as React
+    /// DOM's `shouldIgnoreAttribute`) nor a function. (Not a custom
+    /// element's, whose attributes are rendered as they are.)
+    fn first_render_element(&self, s: &mut State, node: Abs) -> Abs {
+        let Abs::Ref(e) = &node else { return node };
+        let Some(HeapObj::Builtin { kind, data }) = s.heap.get(e) else { return node };
+        if kind != ELEMENT {
+            return node;
+        }
+        let Abs::Str(tag) = &data[E_TYPE] else { return node };
+        if tag.contains('-') {
+            return node;
+        }
+        let mut nd = data.to_vec();
+        let mut changed = nd[E_REF] != Abs::Null;
+        nd[E_REF] = Abs::Null;
+        if nd[E_PROPS_KNOWN] == Abs::Bool(true) {
+            if let Abs::Ref(p) = &nd[E_PROPS] {
+                if let Some(HeapObj::Object { props, proto, class }) = s.heap.get(p).cloned() {
+                    if props.iter().any(|p| p.key == "is") {
+                        return node;
+                    }
+                    let event = |k: &str| {
+                        let b = k.as_bytes();
+                        b.len() > 2 && (b[0] == b'o' || b[0] == b'O') && (b[1] == b'n' || b[1] == b'N')
+                    };
+                    let function = |v: &PVal| match v {
+                        PVal::Data(Abs::Ref(f)) => matches!(s.heap.get(f), Some(HeapObj::Closure { .. })),
+                        PVal::Data(Abs::Dyn(RExpr::Var(x))) => !self.facts_off && s.facts.get(x).is_some_and(|i| i.types == crate::facts::T_FUNC),
+                        _ => false,
+                    };
+                    let kept: Vec<Prop> = props.iter().filter(|p| p.key == "children" || !(event(&p.key) || function(&p.val))).cloned().collect();
+                    if kept.len() != props.len() {
+                        changed = true;
+                        nd[E_PROPS] = Abs::Ref(s.alloc(HeapObj::Object { props: kept, proto, class }));
+                    }
+                }
+            }
+        }
+        if !changed {
+            return node;
+        }
+        Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+    }
+
+    /// The static methods a shape of function `fid` carries (`Shape::Fn`):
+    /// with React's model, a class component's `getDerivedStateFromProps`
+    /// (a mount runs it: see `mountable_class`).
+    pub(super) fn carried_statics(&self, fid: usize) -> &'static [&'static str] {
+        if self.react.is_some() && matches!(self.fn_kinds[fid], FnKind::ClassCtor { .. }) {
+            &["getDerivedStateFromProps"]
+        } else {
+            &[]
+        }
+    }
+
+    /// Whether the root whose body is being made renders its tree once
+    /// (`firstRenderOnly`): its class components are then mounted in place
+    /// (`mountable_class`), and its host elements lose what a first render
+    /// does not use (`FIRST_RENDER`).
+    fn first_render_root(&self) -> bool {
+        self.react.as_ref().is_some_and(|r| r.root.get().is_some_and(|f| r.first_render.borrow().contains(&f)))
+    }
+
+    /// The class `t` is (its constructor's fid) when a first render may
+    /// mount it in place (`__pe_react_mount`): a class of known code
+    /// extending React's `Component` or `PureComponent` (its `super` then
+    /// that constructor's model, see `react_super_parent`), with a `render`,
+    /// neither a legacy context provider (`getChildContext`) nor an error
+    /// boundary (`componentDidCatch`), its object holding only what
+    /// `component_statics` allows and `getDerivedStateFromProps`.
+    fn mountable_class(&self, s: &State, t: &Abs) -> Option<(usize, Vec<(String, Abs)>)> {
+        self.mount_of(s, t).map(|m| (m.fid, m.defaults))
+    }
+
+    /// What a mount of class `t` needs (see `mountable_class`): a class
+    /// made here (a closure of known code), or a runtime value whose code
+    /// is known (`facts::KnownFn`), its methods and the static methods React
+    /// reads then known too.
+    fn mount_of(&self, s: &State, t: &Abs) -> Option<Mount> {
+        let (fid, object, methods, derive, prototype) = match t {
+            Abs::Ref(a) => {
+                let Some(HeapObj::Closure { fid, known: true, ident: None, props, .. }) = s.heap.get(a) else { return None };
+                let prototype = match &props.iter().find(|p| p.key == "prototype")?.val {
+                    PVal::Data(p @ Abs::Ref(_)) => p.clone(),
+                    _ => return None,
+                };
+                let names: Vec<String> = self.proto_methods[*fid].iter().map(|(n, _)| n.clone()).collect();
+                let derive = match props.iter().find(|p| p.key == "getDerivedStateFromProps").map(|p| &p.val) {
+                    None => Abs::Undef,
+                    Some(PVal::Data(v @ Abs::Ref(r))) if matches!(s.heap.get(r), Some(HeapObj::Closure { .. })) => v.clone(),
+                    Some(_) => return None,
+                };
+                (*fid, self.fn_object(*a, &s.heap), names, derive, prototype)
+            }
+            Abs::Dyn(RExpr::Var(v)) => {
+                if self.facts_off {
+                    return None;
+                }
+                let kf = s.facts.get(v)?.callee.clone()?;
+                // (All its methods known: as its definition gave them.)
+                if kf.methods.len() != self.proto_methods[kf.fid].len() {
+                    return None;
+                }
+                let names = kf.methods.iter().map(|(n, _)| n.clone()).collect();
+                let derive = match kf.statics.iter().find(|(n, _)| n == "getDerivedStateFromProps") {
+                    Some((_, crate::facts::KnownVal::Expr(e))) => Abs::Dyn(e.clone()),
+                    Some(_) => return None,
+                    // (Not one of its own data properties, or one holding
+                    // other than a function: see `carried_statics`.)
+                    None if kf.object.props.iter().any(|(k, _)| k == "getDerivedStateFromProps") => return None,
+                    None => Abs::Undef,
+                };
+                (kf.fid, kf.object.clone(), names, derive, Abs::Dyn(RExpr::Get(Box::new(RExpr::Var(*v)), "prototype".into())))
+            }
+            _ => return None,
+        };
+        if self.fn_kinds[fid] != (FnKind::ClassCtor { derived: true }) {
+            return None;
+        }
+        let Some(RExpr::Var(p)) = &object.parent else { return None };
+        if !self.react_component_var(*p) {
+            return None;
+        }
+        if !methods.iter().any(|n| n == "render") || methods.iter().any(|n| n == "getChildContext" || n == "componentDidCatch") {
+            return None;
+        }
+        let defaults = Js::component_statics_with(&object, true)?;
+        Some(Mount { fid, defaults, derive, prototype })
+    }
+
+    /// Whether runtime variable `p` holds React's `Component` or
+    /// `PureComponent` (read from its module: see `module_member`).
+    fn react_component_var(&self, p: usize) -> bool {
+        !self.facts_off && matches!(self.declared_types.borrow().get(&p), Some((RExpr::Get(_, k), i)) if (k == "Component" || k == "PureComponent") && i.ordinary)
+    }
+
+    /// `super(...)` in the constructor of a class `__pe_react_mount` makes
+    /// (its activation, the mount's `new`), its parent React's `Component`:
+    /// `this` made with the class's `prototype`, and that constructor's
+    /// model (`__pe_react_component`), React's code, run on it.
+    pub(super) fn react_super(&self, s: &mut State, parent: &Abs, args: &[Abs], pc: usize, out: &mut Vec<Op>) -> Option<Step<Js>> {
+        let react = self.react.as_ref()?;
+        let n = s.frames.len();
+        if n < 2 || !matches!(s.top().ret, RetMode::Construct) || s.frames[n - 2].func != react.model[MOUNT] {
+            return None;
+        }
+        let nt = (*s.top().new_target).clone();
+        let ty = match &nt {
+            Abs::Ref(c) => match s.heap.get(c) {
+                Some(HeapObj::Closure { ident: Some(v), .. }) => Abs::Dyn(RExpr::Var(*v)),
+                _ => nt.clone(),
+            },
+            _ => return None,
+        };
+        let m = self.mount_of(s, &ty);
+        if env_flag!("REACT_DEBUG") {
+            eprintln!("[REACT] super of a mount: {:?} mountable={}", ty, m.is_some());
+        }
+        let m = m?;
+        // (Its parent, as its definition gave it: React's `Component`.)
+        let _ = parent;
+        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto: m.prototype, class: ObjClass::Ordinary });
+        self.creation_pc.borrow_mut().insert(obj, pc);
+        let component = Abs::Ref(s.alloc(HeapObj::Closure {
+            fid: react.model[COMPONENT],
+            captured: vec![],
+            props: vec![],
+            proto: INTRINSIC_PROTO,
+            known: true,
+            once: false,
+            ident: None,
+        }));
+        s.top_mut().ostack.push(component);
+        s.top_mut().ostack.extend(args.iter().cloned());
+        let saved = self.probing_known_call.replace(true);
+        let step = self.do_call(s, args.len(), pc, out, Abs::Ref(obj), RetMode::SuperConstruct, nt);
+        self.probing_known_call.set(saved);
+        Some(step)
+    }
+
+    /// Whether runtime object `e` is one whose properties React's contract
+    /// tells, all data properties: React's `Component.prototype` (or
+    /// `PureComponent`'s), or the `prototype` of a class of known code
+    /// extending one, as its definition left it (see `react_proto_member`).
+    /// An assignment to an object inheriting from it then makes or updates
+    /// its own data property.
+    pub(super) fn react_data_proto(&self, s: &State, e: &RExpr) -> bool {
+        if self.react.is_none() || !self.pristine("Object") {
+            return false;
+        }
+        let mut e = e.clone();
+        for _ in 0..64 {
+            let next = match &e {
+                RExpr::Get(c, p) if p == "prototype" => match &**c {
+                    RExpr::Var(c) if self.react_component_var(*c) => return true,
+                    RExpr::Var(v) => match (!self.facts_off).then(|| s.facts.get(v).and_then(|i| i.callee.clone())).flatten() {
+                        Some(kf) if matches!(self.fn_kinds[kf.fid], FnKind::ClassCtor { .. }) && kf.object.class_proto => match &kf.object.parent {
+                            Some(p) => RExpr::Get(Box::new(p.clone()), "prototype".into()),
+                            None => return false,
+                        },
+                        _ => return false,
+                    },
+                    _ => return false,
+                },
+                RExpr::Var(t) => match self.declared_types.borrow().get(t) {
+                    Some((g @ RExpr::Get(_, p), _)) if p == "prototype" => g.clone(),
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            e = next;
+        }
+        false
+    }
+
+    /// `o.k` read through `o`'s prototype chain (none of it holding `k`)
+    /// from a runtime object known here: React's `Component.prototype` (or
+    /// `PureComponent`'s) as `react` defines it (React's contract: its
+    /// `setState` and `forceUpdate` their models, `__pe_react_set_state`,
+    /// `isReactComponent` read at runtime, nothing else but what
+    /// `Object.prototype` has); the `prototype` of a class whose code is
+    /// known (`facts::KnownFn`), extending one, as its definition left it
+    /// (its methods, its `constructor`); or, `o` a class, React's `Component`
+    /// itself (nothing but what `Function.prototype` has). `None` for any
+    /// other chain.
+    pub(super) fn react_proto_member(&self, s: &mut State, addr: usize, k: &str) -> Option<Abs> {
+        let react = self.react.as_ref()?;
+        let mut cur = addr;
+        let (end, is_fn) = loop {
+            let o = s.heap.get(&cur)?;
+            if o.own(k).is_some() {
+                return None;
+            }
+            match o {
+                HeapObj::Object { proto: Abs::Ref(p), .. } | HeapObj::Closure { proto: Abs::Ref(p), known: true, .. } => cur = *p,
+                HeapObj::Object { proto: Abs::Dyn(e), .. } => break (e.clone(), false),
+                HeapObj::Closure { proto: Abs::Dyn(e), known: true, .. } => break (e.clone(), true),
+                _ => return None,
+            }
+        };
+        if is_fn {
+            let RExpr::Var(c) = &end else { return None };
+            if !self.react_component_var(*c) || !self.pristine("Function") || is_function_own_or_proto_member(k) || is_object_proto_member(k) {
+                return None;
+            }
+            return Some(Abs::Undef);
+        }
+        // (A class's `prototype`: its methods, then its parent's.)
+        let mut end = end;
+        if let RExpr::Get(c, p) = &end {
+            if let (RExpr::Var(v), "prototype") = (&**c, p.as_str()) {
+                if let Some(kf) = (!self.facts_off).then(|| s.facts.get(v).and_then(|i| i.callee.clone())).flatten() {
+                    if matches!(self.fn_kinds[kf.fid], FnKind::ClassCtor { .. }) && kf.object.class_proto && kf.methods.len() == self.proto_methods[kf.fid].len() {
+                        if k == "constructor" {
+                            return Some(Abs::Dyn(RExpr::Var(*v)));
+                        }
+                        if let Some((_, crate::facts::KnownVal::Expr(m))) = kf.methods.iter().find(|(n, _)| n == k) {
+                            return Some(Abs::Dyn(m.clone()));
+                        }
+                        let parent = kf.object.parent.clone()?;
+                        end = RExpr::Get(Box::new(parent), "prototype".into());
+                    }
+                }
+            }
+        }
+        let component = match &end {
+            RExpr::Get(c, p) if p == "prototype" => matches!(&**c, RExpr::Var(c) if self.react_component_var(*c)),
+            RExpr::Var(t) => matches!(self.declared_types.borrow().get(t), Some((RExpr::Get(c, p), _)) if p == "prototype" && matches!(&**c, RExpr::Var(c) if self.react_component_var(*c))),
+            _ => false,
+        };
+        if !component || !self.pristine("Object") || is_object_proto_member(k) {
+            return None;
+        }
+        let model = |name: &str| HeapObj::Closure { fid: react.model[name], captured: vec![], props: vec![], proto: INTRINSIC_PROTO, known: true, once: false, ident: None };
+        Some(match k {
+            "setState" => Abs::Ref(s.alloc(model(SET_STATE))),
+            "forceUpdate" => Abs::Ref(s.alloc(model(FORCE_UPDATE))),
+            "isReactComponent" => return None,
+            _ => Abs::Undef,
+        })
+    }
+
     /// `__pe_react_render_now(element)`: what React renders for an element
     /// rendered in place (`inlinable`): its function component called with
     /// its props, no `this`; or its simple class's `render` run on an
@@ -1061,6 +1448,21 @@ impl Js {
             p
         };
         let ty = data[E_TYPE].clone();
+        // (A class a first render mounts: `__pe_react_mount(type, props,
+        // context, getDerivedStateFromProps)`, React's legacy context an
+        // empty object.)
+        let mount = if self.simple_class(s, &ty).is_none() && self.first_render_root() { self.mount_of(s, &ty) } else { None };
+        if let Some(m) = mount {
+            let react = self.react.as_ref().expect("--react");
+            let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }));
+            let mount = Abs::Ref(s.alloc(HeapObj::Closure { fid: react.model[MOUNT], captured: vec![], props: vec![], proto: INTRINSIC_PROTO, known: true, once: false, ident: None }));
+            s.top_mut().ostack.push(mount);
+            s.top_mut().ostack.extend([ty, props, context, m.derive]);
+            let saved = self.probing_known_call.replace(true);
+            let step = self.do_call(s, 4, pc, out, Abs::Undef, ret, Abs::Undef);
+            self.probing_known_call.set(saved);
+            return step;
+        }
         let (callee, this, args) = match self.simple_class(s, &ty) {
             Some(c) => {
                 let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }));
@@ -1112,7 +1514,12 @@ impl Js {
         // (Any other type: its element is made as written, React adding
         // the type's `defaultProps` when it makes it; what it holds is not
         // read from the model.)
-        let plain = self.plain_function(s, &ty).or_else(|| self.simple_class(s, &ty).map(|c| (c.fid, c.defaults)));
+        // (A class a first render mounts, in such a tree: see
+        // `mountable_class`.)
+        let plain = self
+            .plain_function(s, &ty)
+            .or_else(|| self.simple_class(s, &ty).map(|c| (c.fid, c.defaults)))
+            .or_else(|| if self.first_render_root() { self.mountable_class(s, &ty) } else { None });
         let defaults = plain.as_ref().map(|(_, d)| d.clone()).unwrap_or_default();
         // (A context's Provider and Consumer have no `defaultProps`.)
         let context_type = matches!(&ty, Abs::Ref(t) if matches!(s.heap.get(t), Some(HeapObj::Builtin { kind, .. }) if kind == PROVIDER || kind == CONSUMER));
@@ -1406,6 +1813,13 @@ impl Js {
     /// its model body run on the instance (see `react_class_made`).
     pub(super) fn react_mark_root(&self, s: &State, args: &[Abs]) {
         let Some(react) = &self.react else { return };
+        // (`{firstRenderOnly: true}`: the program renders the tree once.)
+        let first = matches!(args.get(1), Some(Abs::Ref(o)) if matches!(s.heap.get(o).and_then(|o| o.own("firstRenderOnly")).map(|p| &p.val), Some(PVal::Data(Abs::Bool(true)))));
+        let mark = |fid: usize| {
+            if first {
+                react.first_render.borrow_mut().insert(fid);
+            }
+        };
         // (A class made at runtime: its prototype and `render` as written.)
         if let Some(Abs::Dyn(RExpr::Var(c))) = args.first() {
             // (A class: the `render` its definition gives its prototype.)
@@ -1418,6 +1832,7 @@ impl Js {
                 .or_else(|| react.proto_writes.borrow().get(c).and_then(|p| react.render_writes.borrow().get(p).copied()));
             match render {
                 Some(r) => {
+                    mark(r);
                     if react.methods.borrow_mut().insert(r) {
                         react.again.set(true);
                     }
@@ -1437,6 +1852,7 @@ impl Js {
         // run on an instance of the props and context React passes and its
         // methods, as React renders it: see `react_class_root_fn`.)
         if let Some(c) = self.simple_class(s, &Abs::Ref(*a)) {
+            mark(c.fid);
             react.roots.borrow_mut().insert(c.fid);
             react.class_roots.borrow_mut().insert(c.fid);
             return;
@@ -1463,11 +1879,13 @@ impl Js {
         let render = render.or_else(|| self.proto_methods[*fid].iter().find(|(n, _)| n == "render").map(|(_, m)| *m));
         match render {
             Some(r) => {
+                mark(r);
                 if react.methods.borrow_mut().insert(r) {
                     react.again.set(true);
                 }
             }
             None => {
+                mark(*fid);
                 react.roots.borrow_mut().insert(*fid);
             }
         }
@@ -1486,6 +1904,13 @@ impl Js {
         for (a, v) in made {
             if let Some(HeapObj::Closure { fid, .. }) = heap.get(a) {
                 react.escaped_fns.borrow_mut().insert(*v, *fid);
+            }
+            // (A mount's own object: its class is rendered as an element in
+            // this root, and its body made again.)
+            if let (Some(class), Some(root)) = (react.tracked.borrow().get(a).copied(), react.root.get()) {
+                if react.never.borrow_mut().insert((root, class)) {
+                    react.grew.set(true);
+                }
             }
         }
     }
@@ -1659,9 +2084,10 @@ impl Js {
             // what it renders more than once: see `react_root_sizes`.)
             let refusal = if !made {
                 Some("its model body was not made".to_string())
-            } else if react.inlined.get() == before && !class_root {
+            } else if react.inlined.get() == before && !class_root && !react.first_render.borrow().contains(&fid) {
                 // (A class root's function component is smaller than its
-                // class even so: the size rule decides.)
+                // class even so, and a tree rendered once loses what a first
+                // render does not use: the size rule decides.)
                 Some("nothing rendered in place".to_string())
             } else {
                 let (model, plain) = self.react_root_sizes(fid, forms, rfid);
@@ -1697,7 +2123,14 @@ impl Js {
         let mut plain = self.residual_bytes(fid, forms);
         let rendered: Vec<(usize, usize)> = react.rendered.borrow().iter().map(|(f, b)| (*f, *b)).collect();
         for (f, statics) in rendered {
-            let fns: Vec<usize> = if matches!(self.fn_kinds[f], FnKind::ClassCtor { .. }) { self.proto_methods[f].iter().map(|(_, m)| *m).collect() } else { vec![f] };
+            // (A class's methods; and its constructor, when it uses `this`:
+            // one a first render mounts.)
+            let fns: Vec<usize> = if matches!(self.fn_kinds[f], FnKind::ClassCtor { .. }) {
+                let simple = self.this_reads[f].as_ref().is_some_and(|r| r.is_empty());
+                self.proto_methods[f].iter().map(|(_, m)| *m).chain((!simple).then_some(f)).collect()
+            } else {
+                vec![f]
+            };
             for g in fns {
                 plain += self.residual_bytes(g, &vec![CapForm::PASSED; self.ncaptured[g]]);
             }

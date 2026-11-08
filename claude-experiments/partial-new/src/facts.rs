@@ -70,6 +70,9 @@ pub struct KnownFn {
     /// as they were when this was learned, each a runtime value (whose own
     /// facts say what it is).
     pub methods: Vec<(String, KnownVal)>,
+    /// The static methods of its own a host model reads (by name; see
+    /// `Js::carried_statics`), each a runtime value.
+    pub statics: Vec<(String, KnownVal)>,
 }
 
 /// What a function object held, as far as it is told by values with no
@@ -89,6 +92,10 @@ pub struct FnObject {
     /// parent does (`parent.apply(this, arguments)`), its own `prototype`
     /// an object inheriting from the parent's (see `Js::es5_methods`).
     pub es5_class: bool,
+    /// A class's: its `prototype` holds its `constructor` and the methods
+    /// its definition gave it, nothing else, and inherits from its parent's
+    /// `prototype` (as `Js::fn_object` tells it).
+    pub class_proto: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
