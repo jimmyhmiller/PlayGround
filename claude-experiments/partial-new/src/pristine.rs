@@ -42,6 +42,14 @@ pub const BUILTIN_GLOBALS: &[&str] = &[
 /// Names of the global object itself.
 const GLOBAL_OBJECT_NAMES: &[&str] = &["globalThis", "global", "window", "self"];
 
+/// The global bindings whose values the specializer may assume while the
+/// program does not write them: the standard built-ins, and `globalThis`
+/// (the global object: sloppy code's `this` for none, see `Instr::PushThis`;
+/// its properties are not assumed).
+pub fn tracked(name: &str) -> bool {
+    BUILTIN_GLOBALS.contains(&name) || name == "globalThis"
+}
+
 /// What a residual program writes that may change built-ins.
 #[derive(Debug, Default, Clone)]
 pub struct Writes {
@@ -193,7 +201,7 @@ fn classify(e: &RExpr, cx: &Ctx, depth: usize) -> Target {
             Target::Builtin { root: _, global_object: true } => {
                 // A property of the global object: a built-in if its key names one.
                 match e {
-                    RExpr::Get(_, k) if BUILTIN_GLOBALS.contains(&k.as_str()) => Target::Builtin { root: k.clone(), global_object: false },
+                    RExpr::Get(_, k) if tracked(k) => Target::Builtin { root: k.clone(), global_object: false },
                     _ => Target::Unknown,
                 }
             }
@@ -218,7 +226,7 @@ fn write(target: &RExpr, key: Option<&str>, cx: &Ctx, w: &mut Writes) {
         Target::Fresh => {}
         Target::Builtin { root: _, global_object: true } => match key {
             Some(k) => {
-                if BUILTIN_GLOBALS.contains(&k) {
+                if tracked(k) {
                     w.names.insert(k.to_string());
                 }
             }
@@ -229,7 +237,7 @@ fn write(target: &RExpr, key: Option<&str>, cx: &Ctx, w: &mut Writes) {
         }
         Target::Unknown => match key {
             Some(k) => {
-                if BUILTIN_GLOBALS.contains(&k) {
+                if tracked(k) {
                     w.names.insert(k.to_string());
                 }
             }
@@ -255,7 +263,7 @@ fn scan_program(prog: &Program<Op, Cond>, cx: &Ctx, w: &mut Writes) {
         for op in &b.ops {
             match op {
                 Op::AssignGlobal { name, expr } => {
-                    if BUILTIN_GLOBALS.contains(&name.as_str()) {
+                    if tracked(name) {
                         w.names.insert(name.clone());
                     }
                     scan_expr(expr, cx, w);

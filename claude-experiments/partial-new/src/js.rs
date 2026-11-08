@@ -3231,6 +3231,9 @@ pub struct Js {
     /// (a `continue`'s target), outermost first: (pc, slots, globals) the
     /// paths assign up to there.
     if_forward_joins: Vec<Vec<(usize, Vec<usize>, Vec<String>)>>,
+    /// Per `if` branch pc: an arm calls a function (which, run at runtime,
+    /// may change what a pending read reads: see `Instr::JmpIfFalsy`).
+    if_arm_calls: Vec<bool>,
     /// per `if` branch pc, the slots whose heap object is mutated in an arm;
     /// these escape to residual variables before a dynamic branch so the arms
     /// merge instead of path-splitting.
@@ -3882,7 +3885,9 @@ impl Js {
         let mut if_join: Vec<Option<(usize, Vec<usize>)>> = vec![None; code.len()];
         let mut if_global_mods: Vec<Vec<String>> = vec![Vec::new(); code.len()];
         let mut if_forward_joins: Vec<Vec<(usize, Vec<usize>, Vec<String>)>> = vec![Vec::new(); code.len()];
+        let mut if_arm_calls: Vec<bool> = vec![false; code.len()];
         for (jz, end) in aux.ifs {
+            if_arm_calls[jz] = code[jz + 1..end].iter().any(|ins| matches!(ins, Instr::Call(_) | Instr::CallMethod(_) | Instr::NewOp(_)));
             let mut m: Vec<usize> = code[jz + 1..end]
                 .iter()
                 .filter_map(|ins| match ins {
@@ -4123,6 +4128,7 @@ impl Js {
             loop_modified,
             if_join,
             if_global_mods,
+            if_arm_calls,
             if_forward_joins,
             if_heap_modified,
             drives_dispatch,
@@ -4268,7 +4274,7 @@ impl Js {
     /// it against the residual's writes. Names that are not built-ins carry no
     /// assumption.
     fn pristine(&self, name: &str) -> bool {
-        if !crate::pristine::BUILTIN_GLOBALS.contains(&name) {
+        if !crate::pristine::tracked(name) {
             return true;
         }
         if self.all_unpristine.get() || self.unpristine.borrow().contains(name) {
@@ -8449,17 +8455,25 @@ impl Js {
                     // runtime unless it is provably coercible (`Math`, `new X()`,
                     // a literal); guard those that could be nullish.
                     Abs::Null | Abs::Undef => true,
+                    // (One the facts know is neither cannot throw either.)
+                    Abs::Dyn(RExpr::Var(v)) if !self.facts_off && s.facts.get(v).is_some_and(|i| i.types & (crate::facts::T_NULL | crate::facts::T_UNDEF) == 0) => false,
                     Abs::Dyn(e) => !rexpr_coercible(e),
                 };
                 if needs_guard {
                     // Commit the receiver-throw as the real `recv.key` read, before
-                    // the impure arguments that follow. At runtime this throws iff
-                    // the receiver is null/undefined (matching `recv.key`); for a
-                    // non-null receiver it is a harmless idempotent property read.
+                    // the impure arguments that follow: it throws iff the receiver
+                    // is null/undefined (matching `recv.key`).
                     self.forbid_residual_in_try(s, "a receiver coercibility check");
                     let recv = a.to_rexpr();
                     let dst = Js::coerce_var(pc);
                     out.push(Op::Eval { dst, expr: RExpr::Get(Box::new(recv), k.clone()) });
+                    // (A method call's `recv.key`, which follows: this read is
+                    // it, the method called, not read again: a getter runs
+                    // once, as in the original.)
+                    if matches!(a, Abs::Dyn(_)) && matches!(self.code.get(pc + 1), Some(Instr::Dup)) && matches!(self.code.get(pc + 2), Some(Instr::GetProp(g)) if g == k) {
+                        s.top_mut().ostack.push(Abs::Dyn(RExpr::Var(dst)));
+                        s.top_mut().pc += 2;
+                    }
                 }
                 self.advance(s)
             }
@@ -9209,6 +9223,18 @@ impl Js {
                             s.top_mut().ostack.push(c);
                             self.materialize(s, &hm, out);
                             s.top_mut().ostack.pop().unwrap()
+                        };
+                        // Likewise a read still pending (`o.k` on the operand
+                        // stack or in a slot) when an arm calls a function: the
+                        // arm whose call runs at runtime freezes it, the other
+                        // would keep it, and the two would not rejoin. Read
+                        // now, before either.
+                        let c = if self.if_arm_calls[pc] {
+                            s.top_mut().ostack.push(c);
+                            self.freeze_before_opaque_call(s, pc, out);
+                            s.top_mut().ostack.pop().unwrap()
+                        } else {
+                            c
                         };
                         let r = c.to_rexpr();
                         // (Evaluating the condition may throw inside a try: a
@@ -17172,8 +17198,12 @@ impl Js {
                 _ => false,
             }
         }
+        // (Nor the global object, while the program does not rebind
+        // `globalThis`: its properties may change.)
         self.freeze_readers(s, pc, out, &|e| {
-            matches!(e, RExpr::Get(..) | RExpr::Index(..) | RExpr::Global(..)) && !builtin_path(self, e)
+            matches!(e, RExpr::Get(..) | RExpr::Index(..) | RExpr::Global(..))
+                && !builtin_path(self, e)
+                && !matches!(e, RExpr::Global(g) if g == "globalThis" && self.pristine("globalThis"))
         });
     }
 
