@@ -3352,7 +3352,11 @@ pub struct Js {
     fn_memo: std::cell::RefCell<HashMap<usize, usize>>,
     /// The residual functions specialized for a closure's static captures
     /// (see `residual_fn_for_closure`), by function and those values.
-    fn_variant_memo: std::cell::RefCell<HashMap<(usize, Vec<Option<Abs>>), usize>>,
+    fn_variant_memo: std::cell::RefCell<HashMap<(usize, Vec<CapForm>), usize>>,
+    /// Functions whose closures pass final cells as cells after all: a pass
+    /// made one of them a residual function taking a cell's value and also
+    /// another form (two copies of its code). Persists across passes.
+    no_unbox_fids: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// Residual generator functions resuming a suspended generator activation,
     /// by (function, resume pc, operand stack depth); see `resume_fn_for`.
     resume_memo: std::cell::RefCell<HashMap<(usize, usize, usize), usize>>,
@@ -3529,6 +3533,21 @@ const PREPACK_INTRINSICS: &[&str] = &[
 /// The intrinsics whose call is an unknown value of the type they name.
 const TYPED_INTRINSICS: &[&str] = &["__abstract", "__abstractOrNull", "__abstractOrUndefined", "__abstractOrNullOrUndefined"];
 
+/// How a closure made once passes a capture to the residual function made
+/// for it (`Js::residual_fn_for_closure`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum CapForm {
+    /// As it is, a runtime value.
+    Passed,
+    /// Not at all: a static primitive (a binding never reassigned), which the
+    /// body knows.
+    Static(Abs),
+    /// A variable's final cell (its one write done: `ObjClass::FinalCell`),
+    /// passed as its value: the body has the cell, its value known when
+    /// static (`Some`: not passed) or the capture's runtime value (`None`).
+    FinalCell(Option<Abs>),
+}
+
 /// A generated residual function: `function __rf{id}(cap.., param..) { body }`.
 pub struct ResidualFn {
     /// The source function it specializes (`None` for a generator's resume
@@ -3543,6 +3562,11 @@ pub struct ResidualFn {
     /// reads only some (`ncaptured` counts those): a closure made of it
     /// passes only these. `None`: all.
     pub cap_keep: Option<Vec<bool>>,
+    /// Per capture of the source function: it is a variable's final cell
+    /// (`ObjClass::FinalCell`) passed as its value, not as the cell (see
+    /// `CapForm::FinalCell`). Its body reads the cell's value as the
+    /// capture itself.
+    pub unboxed: Vec<bool>,
     pub body: Program<Op, Cond>,
     /// The function's JS `name` (what `f.name` reads in the original).
     pub js_name: String,
@@ -4012,6 +4036,7 @@ impl Js {
             residual_fns: std::cell::RefCell::new(Vec::new()),
             fn_memo: std::cell::RefCell::new(HashMap::new()),
             fn_variant_memo: std::cell::RefCell::new(HashMap::new()),
+            no_unbox_fids: std::cell::RefCell::new(std::collections::HashSet::new()),
             resume_memo: std::cell::RefCell::new(HashMap::new()),
             halt_at: std::cell::RefCell::new(Vec::new()),
             residual_try_stack: std::cell::RefCell::new(Vec::new()),
@@ -4193,19 +4218,55 @@ impl Js {
         self.make_residual_fn(fid, rfid, &[])
     }
 
-    /// The residual function of a closure value: for one made once whose
-    /// captured values include static primitives (a captured binding never
-    /// reassigned: its copy is the value for good), one specialized with
-    /// them (its branches on them fold); otherwise `residual_fn_for`.
-    fn residual_fn_for_closure(&self, fid: usize, captured: &[Abs], once: bool) -> usize {
-        let statics: Vec<Option<Abs>> = captured
+    /// How a closure of `fid` made once (`once`) passes each of its
+    /// `captured` values (see `CapForm`). A final cell is passed as its value
+    /// only when that value reaches neither the closure (`addr`) nor one
+    /// being made (it is then made first, as a capture by value: see
+    /// `mat_contents`).
+    fn cap_forms(&self, fid: usize, addr: usize, captured: &[Abs], once: bool, heap: &Heap) -> Vec<CapForm> {
+        captured
             .iter()
-            .map(|c| matches!(c, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null).then(|| c.clone()))
-            .collect();
-        if !once || statics.iter().all(|s| s.is_none()) || env_flag!("PE_NO_CAPTURE_VARIANTS") {
+            .enumerate()
+            .map(|(i, c)| match c {
+                _ if !once => CapForm::Passed,
+                Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => CapForm::Static(c.clone()),
+                Abs::Ref(a)
+                    if self.fn_cell_captures[fid].get(i).copied().unwrap_or(false)
+                        && !self.no_unbox_fids.borrow().contains(&fid)
+                        && !env_flag!("PE_NO_UNBOX_CELLS") =>
+                {
+                    let Some(HeapObj::Object { props, class: ObjClass::FinalCell, .. }) = heap.get(a) else { return CapForm::Passed };
+                    let Some(PVal::Data(v)) = props.first().map(|p| &p.val) else { return CapForm::Passed };
+                    match v {
+                        Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => CapForm::FinalCell(Some(v.clone())),
+                        Abs::Ref(r) => {
+                            let mut reach = std::collections::HashSet::new();
+                            Js::reachable(heap, *r, &mut reach);
+                            let making = self.mat_in_progress.borrow();
+                            if reach.contains(&addr) || reach.iter().any(|x| making.contains(x)) {
+                                CapForm::Passed
+                            } else {
+                                CapForm::FinalCell(None)
+                            }
+                        }
+                        Abs::Dyn(_) => CapForm::FinalCell(None),
+                    }
+                }
+                _ => CapForm::Passed,
+            })
+            .collect()
+    }
+
+    /// The residual function of a closure value: for one made once whose
+    /// captures include static primitives (a captured binding never
+    /// reassigned: its copy is the value for good) or final cells, one
+    /// specialized with them (`forms`: its branches on them fold);
+    /// otherwise `residual_fn_for`.
+    fn residual_fn_for_closure(&self, fid: usize, forms: &[CapForm]) -> usize {
+        if forms.iter().all(|f| *f == CapForm::Passed) || env_flag!("PE_NO_CAPTURE_VARIANTS") {
             return self.residual_fn_for(fid);
         }
-        let key = (fid, statics.clone());
+        let key = (fid, forms.to_vec());
         if let Some(&r) = self.fn_variant_memo.borrow().get(&key) {
             return r;
         }
@@ -4216,13 +4277,38 @@ impl Js {
         }
         let rfid = self.residual_fns.borrow().len();
         self.fn_variant_memo.borrow_mut().insert(key, rfid);
-        self.make_residual_fn(fid, rfid, &statics)
+        self.make_residual_fn(fid, rfid, forms)
     }
 
-    /// Make residual function `rfid` for source `fid`, the captures with a
-    /// value in `statics` bound to it (the rest, and the parameters, to the
-    /// function's parameter variables).
-    fn make_residual_fn(&self, fid: usize, rfid: usize, statics: &[Option<Abs>]) -> usize {
+    /// The form each capture of a closure is passed in to its residual
+    /// function `rfid` (`CapForm::Passed` for all, but those it takes as
+    /// final cells' values).
+    fn passes_unboxed(&self, rfid: usize, i: usize) -> bool {
+        self.residual_fns.borrow()[rfid].unboxed.get(i).copied().unwrap_or(false)
+    }
+
+    /// What a closure passes for its capture `c` (the `i`th) to residual
+    /// function `rfid`: the capture, or the value of the final cell it is.
+    fn passed_capture(&self, rfid: usize, i: usize, c: &Abs, heap: &Heap) -> Abs {
+        if !self.passes_unboxed(rfid, i) {
+            return c.clone();
+        }
+        match c {
+            Abs::Ref(a) => match heap.get(a) {
+                Some(HeapObj::Object { props, class: ObjClass::FinalCell, .. }) => match props.first().map(|p| &p.val) {
+                    Some(PVal::Data(v)) => v.clone(),
+                    _ => unreachable!("a final cell holds a data property `value`"),
+                },
+                o => unreachable!("an unboxed capture is a final cell: {o:?}"),
+            },
+            _ => unreachable!("an unboxed capture is a final cell: {c:?}"),
+        }
+    }
+
+    /// Make residual function `rfid` for source `fid`, the captures as
+    /// `forms` says (the rest, and the parameters, bound to the function's
+    /// parameter variables).
+    fn make_residual_fn(&self, fid: usize, rfid: usize, forms: &[CapForm]) -> usize {
         // Reserve the slot so a (mutually) recursive closure can reference itself.
         let mut param_vars: Vec<usize> = (0..self.ncaptured[fid]).map(|i| residual_cap_var_id(rfid, i)).collect();
         param_vars.extend((0..self.nparams[fid]).map(|j| residual_param_var_id(rfid, j)));
@@ -4233,6 +4319,7 @@ impl Js {
             param_vars,
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
             cap_keep: None,
+            unboxed: forms.iter().map(|f| matches!(f, CapForm::FinalCell(_))).collect(),
             js_name: self.names[fid].clone(),
             js_length: self.lengths[fid],
             kind: self.fn_kinds[fid],
@@ -4249,9 +4336,17 @@ impl Js {
         let ncap = self.ncaptured[fid];
         let nparams = self.nparams[fid];
         let mut locals = vec![Abs::Undef; self.nslots[fid]];
+        // (A final cell passed as its value is a cell of the body's own, made
+        // before it runs: see `CapForm::FinalCell`.)
+        let mut cells: Vec<(usize, Abs)> = Vec::new();
         for i in 0..ncap {
-            locals[i] = match statics.get(i) {
-                Some(Some(v)) => v.clone(),
+            locals[i] = match forms.get(i) {
+                Some(CapForm::Static(v)) => v.clone(),
+                Some(CapForm::FinalCell(known)) => {
+                    let v = known.clone().unwrap_or_else(|| Abs::Dyn(RExpr::Var(Js::residual_cap_var(rfid, i))));
+                    cells.push((i, v));
+                    Abs::Undef
+                }
                 _ => {
                     // (A capture that is a variable's cell: see
                     // `FuncDef::cell_captures`.)
@@ -4311,6 +4406,14 @@ impl Js {
         // The body runs at runtime, at any point: what the top-level
         // functions' objects hold then is not known here.
         self.alloc_fn_objects(&mut start, false);
+        for (i, v) in cells {
+            let cell = start.alloc(HeapObj::Object {
+                props: vec![Prop { key: "value".to_string(), val: PVal::Data(v), attrs: DEFAULT_ATTRS }],
+                proto: Abs::Undef,
+                class: ObjClass::FinalCell,
+            });
+            start.frames[0].locals[i] = Abs::Ref(cell);
+        }
         // The body is an independent program: specialize it in a clean context.
         // `residual_fn_for` can be reached *while* the caller is mid-probe or
         // mid-residual-try (e.g. `f.call(x)` inside a `try`), and the inherited
@@ -4389,6 +4492,7 @@ impl Js {
             param_vars: param_vars.clone(),
             body: Program { blocks: Vec::new(), entry: BlockId(0) },
             cap_keep: None,
+            unboxed: Vec::new(),
             js_name: self.names[fid].clone(),
             js_length: 0,
             kind: FnKind::Generator,
@@ -4836,6 +4940,25 @@ impl Js {
                     let conflict: Vec<String> = assumed.intersection(&w.names).cloned().collect();
                     if !conflict.is_empty() {
                         self.unpristine.borrow_mut().extend(conflict);
+                        added = true;
+                    }
+                }
+            }
+            // A function made both as one taking final cells' values and in
+            // another form: its closures pass cells, and specialize again.
+            {
+                let fns = self.residual_fns.borrow();
+                let mut forms: HashMap<usize, (usize, bool)> = HashMap::new();
+                for rf in fns.iter() {
+                    if let Some(f) = rf.fid {
+                        let e = forms.entry(f).or_insert((0, false));
+                        e.0 += 1;
+                        e.1 |= rf.unboxed.iter().any(|u| *u);
+                    }
+                }
+                let mut no = self.no_unbox_fids.borrow_mut();
+                for (f, (n, unboxed)) in forms {
+                    if n >= 2 && unboxed && no.insert(f) {
                         added = true;
                     }
                 }
@@ -14786,11 +14909,12 @@ impl Js {
             }
             o @ HeapObj::Closure { fid, captured, once, .. } => {
                 let (o, fid, captured, once) = (o.clone(), *fid, captured.clone(), *once);
-                let rfid = self.residual_fn_for_closure(fid, &captured, once);
+                let forms = self.cap_forms(fid, addr, &captured, once, heap);
+                let rfid = self.residual_fn_for_closure(fid, &forms);
                 let keep = self.caps_kept(rfid, captured.len());
-                let caps: Vec<RExpr> =
-                    captured.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| self.mat_inline(c, heap, out, seen)).collect();
-                let captured: Vec<Abs> = captured.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c.clone()).collect();
+                let captured: Vec<Abs> =
+                    captured.iter().enumerate().zip(&keep).filter(|(_, k)| **k).map(|((i, c), _)| self.passed_capture(rfid, i, c, heap)).collect();
+                let caps: Vec<RExpr> = captured.iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
                 self.residual_fns.borrow_mut()[rfid].used_as_value = true;
                 self.materialized_fids.borrow_mut().insert(fid);
                 if self.pushed_fns.binary_search(&fid).is_ok() && captured.is_empty() {
@@ -15306,9 +15430,11 @@ impl Js {
                     return;
                 }
                 // (Only the captures its residual function reads.)
-                let rfid = self.residual_fn_for_closure(fid, &captured, once);
+                let forms = self.cap_forms(fid, addr, &captured, once, heap);
+                let rfid = self.residual_fn_for_closure(fid, &forms);
                 let keep = self.caps_kept(rfid, captured.len());
-                let captured: Vec<Abs> = captured.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c.clone()).collect();
+                let captured: Vec<Abs> =
+                    captured.iter().enumerate().zip(&keep).filter(|(_, k)| **k).map(|((i, c), _)| self.passed_capture(rfid, i, c, heap)).collect();
                 // An ordinary function's own prototype is taken from it (see
                 // below): reserved before its captures, which may reach it,
                 // are materialized (unless an object they reach inherits from

@@ -336,6 +336,11 @@ struct FnCtx {
     /// a closure made before their initialization): once a `let`/`const`
     /// of one is initialized, its cell is final (`Stmt::FinalCell`).
     final_cells: HashSet<String>,
+    /// Of `boxed_set`, the `var`s and function declarations written exactly
+    /// once (`scope::FnInfo::once_written_vars`; a declaration no code
+    /// assigns, the only one of its name): after that write, the cell is
+    /// final (`Stmt::FinalCell`).
+    once_cells: HashSet<String>,
     /// Of `boxed_set`, the names that are PARAMETERS. Their `{value}` cell is
     /// initialized from the incoming argument (`p = {value: p}`), not from
     /// `undefined` like a hoisted local.
@@ -498,6 +503,7 @@ impl FnCtx {
             outer_assigned: HashSet::new(),
             initialized: HashSet::new(),
             final_cells: HashSet::new(),
+            once_cells: HashSet::new(),
             boxed_params: HashSet::new(),
             hoisted_fns: HashSet::new(),
             is_async: false,
@@ -585,7 +591,14 @@ impl FnCtx {
     }
     /// `var name = value` (or a `var` pattern's name): a write of the
     /// function-scoped binding, or of the global for a script's top level.
+    ///
+    /// The initializer assigns the name as an assignment would: inside a
+    /// `catch (name)` clause, the catch parameter (the one binding a `var`
+    /// may be declared under: any other is an early error).
     fn var_write(&mut self, name: &str, value: Expr) -> Stmt {
+        if let Some(b) = self.scopes[1..].iter().rev().find_map(|s| s.get(name).copied()) {
+            return b.write(value);
+        }
         if self.script_globals.contains(name) && !self.scopes[0].contains_key(name) {
             return Stmt::SetGlobal(name.to_string(), value);
         }
@@ -828,6 +841,25 @@ impl Compiler {
         ctx.boxed_set = boxed_locals(&info, &param_names, &fn_decl_names(stmts));
         ctx.boxed_set.retain(|n| !ctx.dead.contains(n));
         ctx.final_cells = ctx.boxed_set.iter().filter(|n| !info.assigned.contains(*n)).cloned().collect();
+        // (Not where an `eval` could write a variable by its name.)
+        ctx.once_cells = HashSet::new();
+        if !read_names(params, stmts).contains("eval") {
+            let decls = fn_decl_names(stmts);
+            for n in &ctx.boxed_set {
+                if param_names.contains(&n.as_str()) || info.assigned.contains(n) || info.catch_bound(n) {
+                    continue;
+                }
+                let is_fn = decls.iter().filter(|d| *d == n).count();
+                let once = if is_fn > 0 {
+                    is_fn == 1 && !info.var_initialized.contains(n) && !info.lexical.contains(n)
+                } else {
+                    info.once_written_vars.contains(n)
+                };
+                if once {
+                    ctx.once_cells.insert(n.clone());
+                }
+            }
+        }
         // Sloppy code with simple parameters: `arguments[i]` and parameter
         // `i` are one variable while the call passed that argument. That is
         // only observable when a parameter is assigned or `arguments` is
@@ -2399,6 +2431,9 @@ impl Compiler {
                 .resolve_binding(&name)
                 .expect("fn-decl slot declared by hoist_fn_decls");
             out.push(b.write(closure));
+            if b.boxed && b.mapped.is_none() && ctx.once_cells.contains(&name) {
+                out.push(Stmt::FinalCell(b.slot));
+            }
         }
         Ok(out)
     }
@@ -3053,6 +3088,11 @@ impl Compiler {
                 // initializer assigns (a bare `var x;` after a write is a no-op).
                 if let Some(e) = init {
                     out.push(ctx.var_write(name, e));
+                    if ctx.once_cells.contains(name) {
+                        if let Some(b) = ctx.scopes[0].get(name).copied().filter(|b| b.boxed && b.mapped.is_none()) {
+                            out.push(Stmt::FinalCell(b.slot));
+                        }
+                    }
                 } else if !ctx.script_globals.contains(name) {
                     ctx.declare_var(name);
                 }

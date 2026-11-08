@@ -258,8 +258,22 @@ pub fn program_to_js(
         let forced = src.is_some_and(|src| src.rerun);
         // A closure used only as a value can be its original source instead.
         // (Not one passed only some of its captures: its source takes them all.)
+        // (A capture passed as its final cell's value is, in the source, a
+        // variable read as is: nothing writes it again.)
         let from_source = if rf.used_as_value && rf.ncaptured > 0 && !flat_refs.contains(&rfid) && rf.cap_keep.is_none() {
-            src.and_then(|src| crate::source_mode::factory(rfid, &rf.js_name, src))
+            src.and_then(|src| {
+                if !rf.unboxed.iter().any(|u| *u) {
+                    return crate::source_mode::factory(rfid, &rf.js_name, src);
+                }
+                assert_eq!(src.captures.len(), rf.unboxed.len(), "a function's source names each of its captures");
+                let mut src = src.clone();
+                for ((_, boxed), u) in src.captures.iter_mut().zip(&rf.unboxed) {
+                    if *u {
+                        *boxed = false;
+                    }
+                }
+                crate::source_mode::factory(rfid, &rf.js_name, &src)
+            })
         } else {
             None
         };

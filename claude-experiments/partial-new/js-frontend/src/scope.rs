@@ -53,9 +53,23 @@ pub struct FnInfo {
     /// Names a nested function inside their own initializer refers to
     /// (`const o = { m() { return o; } }`): captured before initialization.
     pub init_captured: BTreeSet<String>,
+    /// The function's own `var` names written exactly once: one initializer
+    /// (`var x = e`), not in a loop, no loop head binding them, and no
+    /// assignment anywhere (see `assigned`). Once that initializer has run,
+    /// the binding keeps its value.
+    pub once_written_vars: BTreeSet<String>,
+    /// The function's own `var` names with at least one initializer.
+    pub var_initialized: BTreeSet<String>,
+    /// Names a `catch` clause of the function binds.
+    pub catch_names: BTreeSet<String>,
 }
 
 impl FnInfo {
+    /// A `catch` clause of the function binds `name`.
+    pub fn catch_bound(&self, name: &str) -> bool {
+        self.catch_names.contains(name)
+    }
+
     pub fn captured(&self, name: &str) -> bool {
         self.nested_free.contains(name)
     }
@@ -102,6 +116,14 @@ struct Collector {
     top_lexical: BTreeSet<String>,
     lexical: BTreeSet<String>,
     init_captured: BTreeSet<String>,
+    /// Per own `var` name: how many initializers (`var x = e`) it has.
+    var_inits: std::collections::BTreeMap<String, usize>,
+    /// Own `var` names written repeatedly by a declaration: initialized in
+    /// a loop, or bound by a `for (var x in/of ...)` head.
+    var_rewritten: BTreeSet<String>,
+    /// Names a `catch` clause binds (a `var` of the same name inside it
+    /// initializes the catch parameter, not the `var`).
+    catch_names: BTreeSet<String>,
     uses_this: bool,
     /// Nesting depth of blocks inside the body (0 = the body itself).
     block_depth: usize,
@@ -121,7 +143,20 @@ impl Collector {
         if self.is_arrow && self.uses_this {
             free.insert(LEXICAL_THIS.to_string());
         }
+        let once_written_vars = self
+            .var_inits
+            .iter()
+            .filter(|(n, k)| {
+                **k == 1 && !self.var_rewritten.contains(*n) && !self.assigned.contains(*n) && !self.catch_names.contains(*n) && !self.lexical.contains(*n)
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        let var_initialized = self.var_inits.keys().cloned().collect();
+        let catch_names = self.catch_names.clone();
         FnInfo {
+            catch_names,
+            once_written_vars,
+            var_initialized,
             free,
             bound: self.binds,
             nested_free: self.nested_free,
@@ -289,6 +324,16 @@ impl Visit for Collector {
             }
             self.binds.extend(names.iter().cloned());
             visit_pat_exprs(&d.name, self);
+            if matches!(v.kind, ast::VarDeclKind::Var) {
+                if d.init.is_some() {
+                    for n in &names {
+                        *self.var_inits.entry(n.clone()).or_insert(0) += 1;
+                    }
+                }
+                if self.loop_depth > 0 {
+                    self.var_rewritten.extend(names.iter().cloned());
+                }
+            }
             if let Some(init) = &d.init {
                 // A `var` initialized after a closure capturing it was made
                 // (earlier in the body), or in a loop (where a closure made
@@ -390,6 +435,7 @@ impl Visit for Collector {
 
     fn visit_catch_clause(&mut self, c: &ast::CatchClause) {
         if let Some(p) = &c.param {
+            self.catch_names.extend(pat_names(p));
             self.bind_pat(p);
             visit_pat_exprs(p, self);
         }
