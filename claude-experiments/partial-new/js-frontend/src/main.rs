@@ -9,6 +9,11 @@
 
 use std::process::ExitCode;
 
+// (The specializer allocates much and frees much: mimalloc does that
+// several times faster than the system allocator.)
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     let mut raw: Vec<String> = std::env::args().collect();
     let emit_js = raw.iter().any(|a| a == "--js");
@@ -61,6 +66,12 @@ fn main() -> ExitCode {
     let typescript = ts_flag || path.ends_with(".ts");
     if emit_js && (entry != "main" || typescript) {
         let opts = js_frontend::LowerOpts { closed_script, typescript, trust_types, react };
+        // (`PE_REPEAT=n`: the whole compilation run n times more first, its
+        // output dropped: one process to profile.)
+        let repeat: usize = std::env::var("PE_REPEAT").ok().map(|n| n.parse().expect("PE_REPEAT is a count")).unwrap_or(0);
+        for _ in 0..repeat {
+            let _ = js_frontend::to_js_with(&src, &entry, short_names, prepack_intrinsics, &opts);
+        }
         match js_frontend::to_js_with(&src, &entry, short_names, prepack_intrinsics, &opts) {
             Ok(js) => {
                 println!("--- residual as JavaScript ---");

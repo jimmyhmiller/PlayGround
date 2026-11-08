@@ -99,15 +99,15 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
     let trust_types = opts.typescript && opts.trust_types;
     let module = if opts.typescript { crate::parse_ts(src)? } else { crate::parse_program(src)? };
     reject_unsupported(&module)?;
-    let script_strict = {
-        let stmts: Vec<ast::Stmt> =
-            module.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s.clone()) } else { None }).collect();
-        has_use_strict(&stmts)
-    };
+    let script_strict = has_use_strict(module.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(s) = i { Some(s) } else { None }));
     let react_roots = opts.react.then(|| react_root_names(&module));
-    let mut c = Compiler { trust_types, react_roots: react_roots.clone(), ..Compiler::default() };
-    let (module_body, explicit_main) = c.collect_fns(&module, script_strict, entry)?;
-    if explicit_main && (!module_body.is_empty() || entry != "main") {
+    if module.body.iter().any(|i| matches!(i, ast::ModuleItem::ModuleDecl(_))) {
+        return Err("ES module imports/exports are not supported".into());
+    }
+    // (An entry function the script declares; other top-level code.)
+    let explicit_main = module.body.iter().any(|i| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) if &*f.ident.sym == entry));
+    let top_code = module.body.iter().any(|i| !matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(_)) | ast::Stmt::Empty(_))));
+    if explicit_main && (top_code || entry != "main") {
         // A whole script: its top-level code runs first, then `main(input)`.
         // (Also a script of nothing but a named entry: its residual entry
         // keeps that name.)
@@ -115,10 +115,10 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
         // and nested functions), ending in `return main(input)`.
         let mut c = Compiler { closed_script, trust_types, react_roots, ..Compiler::default() };
         let mut stmts: Vec<ast::Stmt> = Vec::new();
-        for item in &module.body {
+        for item in module.body {
             match item {
-                ast::ModuleItem::Stmt(st) => stmts.push(st.clone()),
-                ast::ModuleItem::ModuleDecl(_) => return Err("ES module imports/exports are not supported".into()),
+                ast::ModuleItem::Stmt(st) => stmts.push(st),
+                ast::ModuleItem::ModuleDecl(_) => unreachable!("module declarations are refused above"),
             }
         }
         let ident = |n: &str| ast::Ident::new_no_ctxt(n.into(), Default::default());
@@ -142,6 +142,8 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
         c.lower_declared()?;
         return Ok(c.finish_with_sources());
     }
+    let mut c = Compiler { trust_types, react_roots, ..Compiler::default() };
+    let (module_body, explicit_main) = c.collect_fns(module, script_strict, entry)?;
     if explicit_main {
     } else if !module_body.is_empty() {
         // Synthesize `main` from the program's top-level statements (a name
@@ -391,7 +393,7 @@ const REACT_MODEL: &str = include_str!("react_model.js");
 const REACT_EXTENDS_COMPONENT: &str = "__pe_react_extends_component";
 
 /// Does this body begin with a `"use strict"` directive?
-fn has_use_strict(stmts: &[ast::Stmt]) -> bool {
+fn has_use_strict<'a>(stmts: impl IntoIterator<Item = &'a ast::Stmt>) -> bool {
     for s in stmts {
         match s {
             ast::Stmt::Expr(e) => match &*e.expr {
@@ -841,10 +843,10 @@ impl Compiler {
     /// Register top-level function declarations and gather the remaining
     /// top-level statements (the module body: `var`s, IIFEs, expression
     /// statements) into `module_body` for a synthetic `main`.
-    fn collect_fns(&mut self, module: &ast::Module, script_strict: bool, entry: &str) -> R<(Vec<ast::Stmt>, bool)> {
+    fn collect_fns(&mut self, module: ast::Module, script_strict: bool, entry: &str) -> R<(Vec<ast::Stmt>, bool)> {
         let mut module_body: Vec<ast::Stmt> = Vec::new();
         let mut explicit_main = false;
-        for item in &module.body {
+        for item in module.body {
             match item {
                 ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) => {
                     let name = f.ident.sym.to_string();
@@ -852,7 +854,7 @@ impl Compiler {
                         explicit_main = true;
                     }
                     let strict = script_strict || f.function.body.as_ref().is_some_and(|b| has_use_strict(&b.stmts));
-                    let decl = DeclFn { name: name.clone(), strict, function: Some((*f.function).clone()), module_body: None };
+                    let decl = DeclFn { name: name.clone(), strict, function: Some(*f.function), module_body: None };
                     // (A script's later declaration of a name replaces an
                     // earlier one.)
                     match self.name_to_fid.get(&name) {
@@ -864,7 +866,7 @@ impl Compiler {
                     }
                 }
                 ast::ModuleItem::Stmt(ast::Stmt::Empty(_)) => {}
-                ast::ModuleItem::Stmt(s) => module_body.push(s.clone()),
+                ast::ModuleItem::Stmt(s) => module_body.push(s),
                 ast::ModuleItem::ModuleDecl(_) => {
                     return Err("ES module imports/exports are not supported".into());
                 }
@@ -894,12 +896,12 @@ impl Compiler {
     /// program's names refer to them, the residual's globals they are not.
     fn add_model(&mut self, src: &str) -> R<()> {
         let module = crate::parse(src)?;
-        for item in &module.body {
+        for item in module.body {
             if let ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) = item {
                 let name = f.ident.sym.to_string();
                 let fid = self.decls.len();
                 self.name_to_fid.insert(name.clone(), fid);
-                self.decls.push(DeclFn { name, strict: true, function: Some((*f.function).clone()), module_body: None });
+                self.decls.push(DeclFn { name, strict: true, function: Some(*f.function), module_body: None });
             }
         }
         Ok(())
@@ -912,7 +914,12 @@ impl Compiler {
             let length = self.decls[i].function.as_ref().map_or(0, |f| {
                 expected_argument_count(&f.params.iter().map(|p| p.pat.clone()).collect::<Vec<_>>())
             });
-            let (nslots, nparams, (arguments_slot, mapped_arguments), body) = match self.decls[i].function.clone() {
+            // (Each declaration is lowered once: its syntax is taken, not
+            // copied.)
+            let is_generator = self.decls[i].function.as_ref().is_some_and(|f| f.is_generator);
+            let is_async = self.decls[i].function.as_ref().is_some_and(|f| f.is_async);
+            let is_main = self.decls[i].module_body.is_some();
+            let (nslots, nparams, (arguments_slot, mapped_arguments), body) = match self.decls[i].function.take() {
                 Some(func) => {
                     // (A direct `eval` that reruns the call at runtime: the
                     // function is then emitted as its source, which may
@@ -936,7 +943,7 @@ impl Compiler {
                     r?
                 }
                 None => {
-                    let stmts = self.decls[i].module_body.clone().unwrap();
+                    let stmts = self.decls[i].module_body.take().expect("a declaration is a function or the script's body");
                     self.lower_module_main(&stmts)?
                 }
             };
@@ -949,19 +956,15 @@ impl Compiler {
                 slot_names: vec![],
                 arguments_slot,
                 mapped_arguments,
-                script_globals: if self.decls[i].module_body.is_some() { std::mem::take(&mut self.script_decls) } else { vec![] },
-                script_entry: if self.decls[i].module_body.is_some() { self.script_entry.clone() } else { None },
+                script_globals: if is_main { std::mem::take(&mut self.script_decls) } else { vec![] },
+                script_entry: if is_main { self.script_entry.clone() } else { None },
                 class_source: None,
                 this_forward: None,
                 cell_captures: vec![],
                 proto_methods: vec![],
                 this_reads: None,
-                kind: if self.decls[i].function.as_ref().is_some_and(|f| f.is_generator) {
-                    FnKind::Generator
-                } else {
-                    FnKind::Normal
-                },
-                is_async: self.decls[i].function.as_ref().is_some_and(|f| f.is_async),
+                kind: if is_generator { FnKind::Generator } else { FnKind::Normal },
+                is_async,
                 strict: self.decls[i].strict,
                 body,
             });
@@ -2941,7 +2944,7 @@ impl Compiler {
         ctx.dead = enclosing.dead.clone();
         ctx.outer_assigned = enclosing.outer_assigned.iter().chain(enclosing.assigned.iter().flatten()).cloned().collect();
         let own_directive = match &body {
-            ArrowBody::Block(st) => has_use_strict(st),
+            ArrowBody::Block(st) => has_use_strict(*st),
             ArrowBody::BlockOwned(st) => has_use_strict(st),
             _ => false,
         };
