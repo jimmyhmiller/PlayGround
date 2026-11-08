@@ -10,7 +10,7 @@ use std::fmt;
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct BlockId(pub usize);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Terminator<Cond> {
     /// Placeholder while a block is under construction. Reaching this at run
     /// time is a hard bug, not a silent fallthrough.
@@ -20,13 +20,13 @@ pub enum Terminator<Cond> {
     Cond { cond: Cond, t: BlockId, f: BlockId },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Block<Op, Cond> {
     pub ops: Vec<Op>,
     pub term: Terminator<Cond>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Program<Op, Cond> {
     pub blocks: Vec<Block<Op, Cond>>,
     pub entry: BlockId,
