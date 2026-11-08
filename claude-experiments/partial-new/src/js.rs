@@ -4434,21 +4434,6 @@ impl Js {
         crate::inline::trim_holes_before_length(body);
     }
 
-    /// About how many bytes residual function `r` is output as
-    /// (`program_bytes`): its body cleaned up (unless `PE_NO_CLEANUP`), in
-    /// its factory (`function __mkN(captures) { return function name(params)
-    /// { ... }; }`).
-    fn output_bytes(&self, r: usize) -> usize {
-        let fns = self.residual_fns.borrow();
-        let rf = &fns[r];
-        let wrapper = 48 + rf.js_name.len() + 3 * (rf.ncaptured + rf.nparams);
-        if env_flag!("PE_NO_CLEANUP") {
-            return wrapper + program_bytes(&rf.body);
-        }
-        let mut body = rf.body.clone();
-        self.clean_up(&mut body, &Js::residual_fn_keep(rf));
-        wrapper + program_bytes(&body)
-    }
 
     /// Stable residual var for a residual function's i-th captured param / j-th
     /// real param. Disjoint id bands so distinct residual functions don't clash.
@@ -4488,27 +4473,6 @@ impl Js {
         self.make_residual_fn(fid, rfid, &[])
     }
 
-    /// The output size (`output_bytes`) of the residual function a closure
-    /// of `fid` passing its captures as `forms` has: the one it has, else
-    /// one made to be measured and forgotten (nothing made then is kept: a
-    /// function's residual made early would be its only form, see
-    /// `residual_fn_for_closure`).
-    fn residual_bytes(&self, fid: usize, forms: &[CapForm]) -> usize {
-        let generic = forms.iter().all(|f| *f == CapForm::PASSED) || env_flag!("PE_NO_CAPTURE_VARIANTS");
-        let existing = if generic { self.fn_memo.borrow().get(&fid).copied() } else { self.fn_variant_memo.borrow().get(&(fid, forms.to_vec())).copied() };
-        if let Some(r) = existing {
-            return self.output_bytes(r);
-        }
-        let len = self.residual_fns.borrow().len();
-        let (memo, variants, roots) = (self.fn_memo.borrow().clone(), self.fn_variant_memo.borrow().clone(), self.react_root_memo.borrow().clone());
-        let r = self.residual_fn_for_closure(fid, forms);
-        let w = self.output_bytes(r);
-        self.residual_fns.borrow_mut().truncate(len);
-        *self.fn_memo.borrow_mut() = memo;
-        *self.fn_variant_memo.borrow_mut() = variants;
-        *self.react_root_memo.borrow_mut() = roots;
-        w
-    }
 
     /// How a closure of `fid` made once (`once`) at `addr` passes each of
     /// its `captured` values (see `CapForm`). A final cell is passed as its
@@ -17023,6 +16987,60 @@ impl Js {
         let heap = s.heap.clone();
         let (root, made) = self.materialize_value_made(&Abs::Ref(addr), &heap, out);
         self.react_note_escape(&heap, &made);
+        // (A host model's handle whose knowledge runtime code may change,
+        // reached: its runtime value from now on, see
+        // `react::handle_forgets_on_escape`.)
+        if self.react.is_some() {
+            let mut reach = std::collections::HashSet::new();
+            Js::reachable(&heap, addr, &mut reach);
+            reach.insert(addr);
+            let forget: HashMap<usize, RExpr> = reach
+                .iter()
+                .filter_map(|a| match heap.get(a) {
+                    Some(HeapObj::Builtin { kind, data }) if react::handle_forgets_on_escape(kind) => Some((*a, react::handle_value(data))),
+                    _ => None,
+                })
+                .collect();
+            if !forget.is_empty() {
+                let swap = |v: &mut Abs| {
+                    if let Abs::Ref(a) = v {
+                        if let Some(e) = forget.get(a) {
+                            *v = Abs::Dyn(e.clone());
+                        }
+                    }
+                };
+                for f in &mut s.frames {
+                    f.values_mut().for_each(swap);
+                }
+                s.fns = s
+                    .fns
+                    .iter()
+                    .map(|(fid, v)| {
+                        let mut v = v.clone();
+                        swap(&mut v);
+                        (*fid, v)
+                    })
+                    .collect();
+                s.globals = s
+                    .globals
+                    .iter()
+                    .map(|(k, (v, d))| {
+                        let mut v = v.clone();
+                        swap(&mut v);
+                        (k.clone(), (v, *d))
+                    })
+                    .collect();
+                s.heap = s
+                    .heap
+                    .iter()
+                    .map(|(a, h)| {
+                        let mut h = h.clone();
+                        h.children_mut().into_iter().for_each(swap);
+                        (*a, h)
+                    })
+                    .collect();
+            }
+        }
         // What runtime code can reach now is what was made of it: the
         // objects materialized (a runtime function of known code and a module
         // handle are their runtime values already; a capture its function is
@@ -19337,80 +19355,8 @@ fn reachable_residual_fns(prog: &Program<Op, Cond>, fns: &[ResidualFn]) -> std::
     live
 }
 
-/// About how many bytes of JavaScript a residual program is output as
-/// (variables named by a letter or two, as the output's are): to compare two
-/// forms of one function (see `Js::react_root_sizes`).
-fn program_bytes(prog: &Program<Op, Cond>) -> usize {
-    let mut n = 0;
-    for b in &prog.blocks {
-        for op in &b.ops {
-            n += op_bytes(op);
-        }
-        if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &b.term {
-            // `if (e) { ... }`
-            n += 10 + rexpr_bytes(e);
-        }
-    }
-    n
-}
 
-/// `program_bytes` of one statement.
-fn op_bytes(op: &Op) -> usize {
-    const VAR: usize = 2;
-    let fields = |fs: &[(String, RExpr)]| 2 + fs.iter().map(|(k, v)| k.len() + 2 + rexpr_bytes(v) + 2).sum::<usize>();
-    match op {
-        Op::Assign { expr, .. } | Op::Eval { expr, .. } => VAR + 4 + rexpr_bytes(expr),
-        Op::Return(e) => 8 + rexpr_bytes(e),
-        Op::Throw(e) => 7 + rexpr_bytes(e),
-        Op::Effect(e) => 2 + rexpr_bytes(e),
-        Op::AssignGlobal { name, expr } => name.len() + 4 + rexpr_bytes(expr),
-        Op::NewObject { fields: fs, .. } => VAR + 4 + fields(fs),
-        Op::NewArray { elems, .. } => VAR + 4 + 2 + elems.iter().map(|e| rexpr_bytes(e) + 2).sum::<usize>(),
-        Op::PushOp { arr, val } => rexpr_bytes(arr) + 9 + rexpr_bytes(val),
-        Op::SetProp { obj, key, val } => rexpr_bytes(obj) + 1 + key.len() + 4 + rexpr_bytes(val),
-        Op::SetIndex { arr, index, val } => rexpr_bytes(arr) + rexpr_bytes(index) + 6 + rexpr_bytes(val),
-        Op::DeleteProp { obj, key } => 8 + rexpr_bytes(obj) + key.len(),
-        Op::DeleteIndex { arr, index } => 10 + rexpr_bytes(arr) + rexpr_bytes(index),
-        Op::Try { body, catch_body, finally_body, .. } => {
-            20 + program_bytes(body) + program_bytes(catch_body) + finally_body.as_ref().map_or(0, |f| 12 + program_bytes(f))
-        }
-    }
-}
 
-/// `program_bytes` of one expression.
-fn rexpr_bytes(e: &RExpr) -> usize {
-    const VAR: usize = 2;
-    let list = |xs: &[RExpr]| xs.iter().map(|x| rexpr_bytes(x) + 2).sum::<usize>();
-    match e {
-        RExpr::Num(x) => x.to_js_string().len(),
-        RExpr::Str(s) => s.len() + 2,
-        RExpr::Bool(b) => if *b { 4 } else { 5 },
-        RExpr::Undef => 6,
-        RExpr::Null | RExpr::This => 4,
-        RExpr::Var(_) => VAR,
-        RExpr::Global(g) => g.len(),
-        RExpr::BigInt(d) => d.len() + 1,
-        RExpr::RegexLit(p, f) => p.len() + f.len() + 2,
-        RExpr::Hole => 0,
-        RExpr::Verbatim(t, _) => t.len(),
-        RExpr::NewFn { .. } => 8,
-        RExpr::Bin(_, a, b) => rexpr_bytes(a) + 4 + rexpr_bytes(b),
-        RExpr::Index(a, b) => rexpr_bytes(a) + 2 + rexpr_bytes(b),
-        RExpr::Opaque(op, xs) => op.len() + 2 + list(xs),
-        RExpr::Get(o, k) | RExpr::OwnMember { obj: o, key: k, .. } => rexpr_bytes(o) + 1 + k.len(),
-        RExpr::Call(c, xs) => rexpr_bytes(c) + 2 + list(xs),
-        RExpr::New(c, xs) => 4 + rexpr_bytes(c) + 2 + list(xs),
-        RExpr::FnRef { caps, .. } => 7 + list(caps),
-        RExpr::BoundMethod { func, recv } => rexpr_bytes(func) + rexpr_bytes(recv),
-        RExpr::ArrayLit(xs) => 2 + list(xs),
-        RExpr::ObjectLit(fs) => 2 + fs.iter().map(|(k, v)| k.len() + 2 + rexpr_bytes(v) + 2).sum::<usize>(),
-        RExpr::Yield(x) => 8 + rexpr_bytes(x),
-        RExpr::Await(x) => 8 + rexpr_bytes(x),
-        RExpr::Delete(x) => 7 + rexpr_bytes(x),
-        // (Its source's text is the codegen's: what it is passed, here.)
-        RExpr::ClassSrc { parent, caps, .. } => parent.as_ref().map_or(0, |p| rexpr_bytes(p)) + list(caps),
-    }
-}
 
 /// The variables `op` assigns, including inside a residual `try`'s parts.
 fn op_defs_deep(op: &Op, out: &mut Vec<usize>) {

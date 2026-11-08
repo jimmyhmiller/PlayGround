@@ -153,12 +153,6 @@ pub(super) struct React {
     refused: RefCell<std::collections::HashSet<usize>>,
     /// The model's functions, by name.
     model: HashMap<&'static str, usize>,
-    /// Component renders the model bodies made so far have inlined.
-    inlined: std::cell::Cell<usize>,
-    /// The components the root body being made renders in place (their
-    /// source functions), with what writing their static properties is
-    /// (see `react_root_sizes`).
-    rendered: RefCell<HashMap<usize, usize>>,
     /// The components a root's body renders as elements, never in place
     /// (by root, component; see `inlinable`).
     never: RefCell<std::collections::HashSet<(usize, usize)>>,
@@ -225,28 +219,6 @@ pub(super) struct HoistElem {
     spread: bool,
 }
 
-impl HoistElem {
-    /// About how many bytes making it is (`m.createElement(type, {props},
-    /// children)`: see `program_bytes`).
-    fn bytes(&self) -> usize {
-        20 + self.host.as_ref().map_or(10, |h| h.len() + 2)
-            + self.key.as_ref().map_or(0, |k| k.len() + 9)
-            + self.props.iter().map(|(k, v)| k.len() + 4 + v.bytes()).sum::<usize>()
-            + self.children.iter().map(|c| c.bytes() + 2).sum::<usize>()
-    }
-}
-
-impl HVal {
-    fn bytes(&self) -> usize {
-        match self {
-            HVal::Const(e) => rexpr_bytes(e),
-            HVal::Given(_) => 2,
-            HVal::Elem(e) => e.bytes(),
-            HVal::Array(xs) => 2 + xs.iter().map(|x| x.bytes() + 2).sum::<usize>(),
-        }
-    }
-}
-
 #[derive(Clone, PartialEq, Debug)]
 enum HVal {
     Const(RExpr),
@@ -272,8 +244,6 @@ impl React {
             model.insert(n, fid);
         }
         React { roots: RefCell::new(Default::default()), refused: RefCell::new(Default::default()), model,
-            inlined: std::cell::Cell::new(0),
-            rendered: RefCell::new(Default::default()),
             never: RefCell::new(Default::default()),
             root: std::cell::Cell::new(None),
             grew: std::cell::Cell::new(false),
@@ -311,6 +281,13 @@ impl React {
         self.first_render.borrow_mut().clear();
         self.again.set(false);
     }
+}
+
+/// Whether what is known of a handle of kind `kind` beyond its runtime
+/// value is lost when runtime code may reach it (see `Js::escape`): a
+/// forwardRef's (that it holds no `defaultProps`, which code may write).
+pub(super) fn handle_forgets_on_escape(kind: &str) -> bool {
+    kind == FORWARD_REF
 }
 
 /// The parts of a handle of kind `kind` that are values (passed into a
@@ -697,10 +674,8 @@ impl Js {
                 }),
                 CONSUMABLE => {
                     let r = Js::renderable(&s.heap, args.first().unwrap_or(&Abs::Undef));
-                    if r {
-                        react.inlined.set(react.inlined.get() + 1);
-                    } else if let Some(id) = args.get(1).and_then(|e| self.consumer_context(s, e)) {
-                        // (Not rendered in place here: nowhere in this root.)
+                    // (Not rendered in place here: nowhere in this root.)
+                    if let Some(id) = args.get(1).and_then(|e| self.consumer_context(s, e)).filter(|_| !r) {
                         if react.never_consumed.borrow_mut().insert((react_root(self), id)) {
                             react.grew.set(true);
                         }
@@ -752,21 +727,14 @@ impl Js {
                     if env_flag!("REACT_DEBUG") {
                         eprintln!("[REACT] renderable={r} of {:?}: {:?}", args.get(1).and_then(|e| self.element_component(s, e)).map(|f| &self.names[f]), args.first());
                     }
-                    if r {
-                        react.inlined.set(react.inlined.get() + 1);
-                        // (A forwardRef's function stays in the output, where
-                        // `React.forwardRef` is given it: no code it replaces.)
-                        let forwards = args.get(1).is_some_and(|e| matches!(e, Abs::Ref(n) if matches!(s.heap.get(n), Some(HeapObj::Builtin { data, .. }) if data.len() > E_TYPE && self.forward_ref(s, &data[E_TYPE]).is_some())));
-                        if let Some(f) = args.get(1).and_then(|e| self.element_component(s, e)).filter(|_| !forwards) {
-                            let statics = args.get(1).and_then(|e| self.element_type_object(s, e)).map_or(0, |o| Js::statics_bytes(&o));
-                            react.rendered.borrow_mut().insert(f, statics);
-                        }
-                    } else if let Some(f) = args.get(1).and_then(|e| self.element_component(s, e)) {
+                    if let Some(f) = args.get(1).and_then(|e| self.element_component(s, e)).filter(|_| !r) {
+                        {
                         // (Not rendered in place here: nowhere in this root,
                         // and its body is made again.)
                         let root = react.root.get().expect("a component renders in place only in a root's body");
                         if react.never.borrow_mut().insert((root, f)) {
                             react.grew.set(true);
+                        }
                         }
                     }
                     Abs::Bool(r)
@@ -1018,16 +986,6 @@ impl Js {
         Js::context_of(s, e, CONSUMER)
     }
 
-    /// What the function object an element's type is holds, when known.
-    fn element_type_object(&self, s: &State, e: &Abs) -> Option<crate::facts::FnObject> {
-        let Abs::Ref(e) = e else { return None };
-        let Some(HeapObj::Builtin { data, .. }) = s.heap.get(e) else { return None };
-        match &data[E_TYPE] {
-            Abs::Ref(a) => Some(self.fn_object(*a, &s.heap)),
-            Abs::Dyn(RExpr::Var(v)) => s.facts.get(v)?.callee.as_ref().map(|k| k.object.clone()),
-            _ => None,
-        }
-    }
 
     /// An element (`data`) whose children React renders as they are: of a
     /// host component (a string type) or `React.Fragment`.
@@ -2209,8 +2167,6 @@ impl Js {
             react.building_ntake.set(self.ncaptured[fid] + Js::import_paths(forms).len());
             react.root.set(Some(fid));
             react.grew.set(false);
-            react.rendered.borrow_mut().clear();
-            let before = react.inlined.get();
             // (React's props: `key` and `ref` read `undefined` on them.)
             let undef = Info::of_const(&RExpr::Undef).expect("undefined is a constant");
             let props_info = Info {
@@ -2226,26 +2182,11 @@ impl Js {
             if made && react.grew.get() {
                 continue;
             }
-            // (A body that rendered no component in place is no better than
-            // the root's own: the root is then made as any closure. Nor is
-            // one whose output would be larger than that of the code it
-            // replaces: the root's own body and, once each, the components it
-            // renders in place, with their making and statics; it would copy
-            // what it renders more than once: see `react_root_sizes`.)
-            let refusal = if !made {
-                Some("its model body was not made".to_string())
-            } else if react.inlined.get() == before && !class_root && !react.first_render.borrow().contains(&fid) {
-                // (A class root's function component is smaller than its
-                // class even so, and a tree rendered once loses what a first
-                // render does not use: the size rule decides.)
-                Some("nothing rendered in place".to_string())
-            } else {
-                let (model, plain) = self.react_root_sizes(fid, forms, rfid);
-                (model > plain).then(|| format!("its output is about {model} bytes, more than the {plain} of the code it replaces"))
-            };
-            if let Some(why) = refusal {
+            // (A body is kept whenever it was made: what it renders in place
+            // is computed here, whatever the output's size.)
+            if !made {
                 if env_flag!("REACT_DEBUG") {
-                    eprintln!("[REACT] root {}: refused ({why})", self.names[fid]);
+                    eprintln!("[REACT] root {}: refused (its model body was not made)", self.names[fid]);
                 }
                 react.refused.borrow_mut().insert(fid);
                 return None;
@@ -2260,60 +2201,4 @@ impl Js {
         }
     }
 
-    /// About how many bytes of output the model body `rfid` of root `fid`
-    /// (captures as `forms`) stands for, with the static elements it is
-    /// given (`output_bytes`), and the code it replaces: the root's own
-    /// residual function, and each component it rendered in place once: its
-    /// residual function knowing nothing of its captures (a simple class's
-    /// methods'), its making and its static properties.
-    ///
-    /// (Only as far as it takes to tell which is larger: the code replaced
-    /// is summed until it is at least the model body's, the rest then left
-    /// unmeasured; `plain` is then that partial sum.)
-    fn react_root_sizes(&self, fid: usize, forms: &[CapForm], rfid: usize) -> (usize, usize) {
-        let react = self.react.as_ref().expect("--react");
-        let hoisted: usize = react.hoists.borrow().get(&rfid).map_or(0, |hs| hs.iter().map(HoistElem::bytes).sum());
-        let model = self.output_bytes(rfid) + hoisted;
-        let mut plain = self.residual_bytes(fid, forms);
-        let mut rendered: Vec<(usize, usize)> = react.rendered.borrow().iter().map(|(f, b)| (*f, *b)).collect();
-        // (In a fixed order: which are measured must not vary.)
-        rendered.sort_unstable();
-        for (f, statics) in rendered {
-            if plain >= model {
-                break;
-            }
-            // (A class's methods; and its constructor, when it uses `this`:
-            // one a first render mounts.)
-            let fns: Vec<usize> = if matches!(self.fn_kinds[f], FnKind::ClassCtor { .. }) {
-                let simple = self.this_reads[f].as_ref().is_some_and(|r| r.is_empty());
-                self.proto_methods[f].iter().map(|(_, m)| *m).chain((!simple).then_some(f)).collect()
-            } else {
-                vec![f]
-            };
-            for g in fns {
-                plain += self.residual_bytes(g, &vec![CapForm::PASSED; self.ncaptured[g]]);
-            }
-            // (`x = __mkN(captures);`, and its statics.)
-            plain += 12 + 3 * self.ncaptured[f] + statics;
-        }
-        (model, plain)
-    }
-
-    /// About how many bytes writing the static properties of the function
-    /// `object` is (`x.k = v;` each: see `program_bytes`).
-    fn statics_bytes(object: &crate::facts::FnObject) -> usize {
-        use crate::facts::FnObjectValue;
-        object
-            .props
-            .iter()
-            .map(|(k, v)| {
-                let value = match v {
-                    Some(FnObjectValue::Prim(e)) => rexpr_bytes(e),
-                    Some(FnObjectValue::Record(fs)) => 2 + fs.iter().map(|(k, e)| k.len() + 4 + rexpr_bytes(e)).sum::<usize>(),
-                    None => 16,
-                };
-                k.len() + 7 + value
-            })
-            .sum()
-    }
 }
