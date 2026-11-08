@@ -3499,6 +3499,8 @@ pub struct Js {
     /// `heap_field_changes`). Interned so every iteration's state names the field
     /// the same way and the loop memo-ties.
     heap_field_ids: std::cell::RefCell<HashMap<(usize, usize), usize>>,
+    /// Residual functions' parameter variables (see `residual_var`).
+    residual_var_ids: std::cell::RefCell<HashMap<(u8, usize, usize), usize>>,
     /// Residual temps named by a (tag, a, b) key, e.g. a property descriptor
     /// built while materializing object `a`'s property `b`. See `aux_var`.
     aux_ids: std::cell::RefCell<HashMap<(u8, usize, usize), usize>>,
@@ -3623,6 +3625,56 @@ enum Shape {
     /// A module handle (see `HeapObj::Builtin`'s `Module`), passed in: the
     /// module `require(name)` gave.
     Module(String),
+    /// The value taken at `index` (the closure's own captures, then the
+    /// values `Js::import_paths` locates), met again: not passed again (a
+    /// module handle's name in `module`).
+    Alias { index: usize, module: Option<String> },
+}
+
+/// The values a residual function is given so far, by identity (see
+/// `Shape::Alias`): a heap object, or a runtime variable.
+struct Taker {
+    next: usize,
+    ids: HashMap<TakeKey, (usize, Option<String>)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TakeKey {
+    Addr(usize),
+    Var(usize),
+}
+
+impl Taker {
+    fn key(v: &Abs) -> Option<TakeKey> {
+        match v {
+            Abs::Ref(a) => Some(TakeKey::Addr(*a)),
+            Abs::Dyn(RExpr::Var(x)) => Some(TakeKey::Var(*x)),
+            _ => None,
+        }
+    }
+
+    /// `v` given at the next index (`module`: a module handle's name).
+    fn take(&mut self, v: &Abs, heap: &Heap) {
+        let module = match v {
+            Abs::Ref(a) => match heap.get(a) {
+                Some(HeapObj::Builtin { kind, data }) if kind == react::MODULE => match &data[0] {
+                    Abs::Str(n) => Some(n.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(k) = Taker::key(v) {
+            self.ids.entry(k).or_insert((self.next, module));
+        }
+        self.next += 1;
+    }
+
+    fn alias(&self, v: &Abs) -> Option<Shape> {
+        let (index, module) = self.ids.get(&Taker::key(v)?)?.clone();
+        Some(Shape::Alias { index, module })
+    }
 }
 
 impl CapForm {
@@ -4179,6 +4231,7 @@ impl Js {
             creation_pc: std::cell::RefCell::new(HashMap::new()),
             heap_field_ids: std::cell::RefCell::new(HashMap::new()),
             aux_ids: std::cell::RefCell::new(HashMap::new()),
+            residual_var_ids: std::cell::RefCell::new(HashMap::new()),
             clobber_ids: std::cell::RefCell::new(HashMap::new()),
             block_hist: std::cell::RefCell::new(HashMap::new()),
             branched_contexts: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -4345,11 +4398,27 @@ impl Js {
 
     /// Stable residual var for a residual function's i-th captured param / j-th
     /// real param. Disjoint id bands so distinct residual functions don't clash.
-    fn residual_cap_var(rfid: usize, i: usize) -> usize {
-        residual_cap_var_id(rfid, i)
+    fn residual_cap_var(&self, rfid: usize, i: usize) -> usize {
+        self.residual_var(0, rfid, i)
     }
-    fn residual_param_var(rfid: usize, j: usize) -> usize {
-        residual_param_var_id(rfid, j)
+    fn residual_param_var(&self, rfid: usize, j: usize) -> usize {
+        self.residual_var(1, rfid, j)
+    }
+
+    /// The variable of a residual function's explicit `arguments` parameter
+    /// (see `ResidualFn::args_var`).
+    fn residual_args_var(&self, rfid: usize) -> usize {
+        self.residual_var(2, rfid, 0)
+    }
+
+    /// A residual function's parameter variable, interned by `(kind,
+    /// rfid, i)` (0: its `i`-th taken value, 1: its `i`-th parameter, 2: its
+    /// `arguments`, 3: a root's own value, see `react`): one id each, apart
+    /// from every other band.
+    fn residual_var(&self, kind: u8, rfid: usize, i: usize) -> usize {
+        let mut ids = self.residual_var_ids.borrow_mut();
+        let n = ids.len();
+        *ids.entry((kind, rfid, i)).or_insert(3_650_000_000 + n)
     }
 
     /// Get-or-generate the residual function for source `fid`. Captures are
@@ -4397,10 +4466,9 @@ impl Js {
             return vec![CapForm::PASSED; captured.len()];
         }
         let plain = self.no_unbox_fids.borrow().contains(&fid) || env_flag!("PE_NO_UNBOX_CELLS");
-        // (What the residual function may take: its band of capture
-        // variables, less the last, `arguments`.)
-        // (A root's model body has its root in the last: see `react`.)
-        let mut budget = if plain || self.arguments_slot[fid].is_some() { 0 } else { 61usize.saturating_sub(captured.len()) };
+        // (What the residual function may take besides its captures: see
+        // `MAX_TAKEN`.)
+        let mut budget = if plain || self.arguments_slot[fid].is_some() { 0 } else { MAX_TAKEN.saturating_sub(captured.len()) };
         let reaches_made = |v: &Abs| match v {
             Abs::Ref(r) => {
                 let mut reach = std::collections::HashSet::new();
@@ -4410,18 +4478,31 @@ impl Js {
             }
             _ => false,
         };
+        // (How each is passed: its final cell's value, or as it is.)
+        let unboxed: Vec<Option<Abs>> = captured
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let cell = self.fn_cell_captures[fid].get(i).copied().unwrap_or(false);
+                Js::final_cell_value(heap, c).filter(|v| cell && !plain && !reaches_made(v))
+            })
+            .collect();
+        // (The values it is given, its captures first: one met again in
+        // what it knows is not given again, see `Shape::Alias`.)
+        let mut taker = Taker { next: 0, ids: HashMap::new() };
+        for (c, u) in captured.iter().zip(&unboxed) {
+            taker.take(u.as_ref().unwrap_or(c), heap);
+        }
         let mut forms = Vec::with_capacity(captured.len());
         for (i, c) in captured.iter().enumerate() {
             let cell = self.fn_cell_captures[fid].get(i).copied().unwrap_or(false);
-            let form = match (cell, Js::final_cell_value(heap, c)) {
-                (true, Some(v)) if !plain && !reaches_made(&v) => CapForm::FinalCell(self.shape_of(&v, heap, &mut budget, &mut Vec::new())),
-                (true, _) => CapForm::PASSED,
+            let form = match (cell, &unboxed[i]) {
+                (true, Some(v)) => CapForm::FinalCell(self.shape_of(v, heap, &mut budget, &mut Vec::new(), &mut taker)),
+                (true, None) => CapForm::PASSED,
                 (false, _) if reaches_made(c) => CapForm::PASSED,
-                (false, _) => match self.shape_of(c, heap, &mut budget, &mut Vec::new()) {
-                    // (A capture that is no cell and no primitive is passed
-                    // in any case; what is known of a function needs room.)
-                    sh => CapForm::Value(sh),
-                },
+                // (A capture that is no cell and no primitive is passed in
+                // any case; what is known of a function needs room.)
+                (false, _) => CapForm::Value(self.shape_of(c, heap, &mut budget, &mut Vec::new(), &mut taker)),
             };
             forms.push(form);
         }
@@ -4441,8 +4522,8 @@ impl Js {
     /// What a residual function's body may know of `v` (see `Shape`), each
     /// value it is then passed besides counted against `budget`. `path`: the
     /// functions whose captures lead here (a function among them is a
-    /// runtime value here).
-    fn shape_of(&self, v: &Abs, heap: &Heap, budget: &mut usize, path: &mut Vec<usize>) -> Shape {
+    /// runtime value here). `taker`: what it is given so far (`v` among it).
+    fn shape_of(&self, v: &Abs, heap: &Heap, budget: &mut usize, path: &mut Vec<usize>, taker: &mut Taker) -> Shape {
         match v {
             Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => Shape::Static(v.clone()),
             Abs::Ref(a) if matches!(heap.get(a), Some(HeapObj::Builtin { kind, .. }) if kind == react::MODULE) => {
@@ -4453,25 +4534,47 @@ impl Js {
             Abs::Ref(a) if !path.contains(a) => {
                 let Some(HeapObj::Closure { fid, captured, .. }) = heap.get(a) else { return Shape::Runtime };
                 let object = self.fn_object(*a, heap);
-                // (Its captures' values are passed: room for them.)
-                let need = captured.iter().filter(|c| !matches!(c, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null)).count();
-                if *budget < need {
-                    return Shape::Runtime;
-                }
-                *budget -= need;
                 let (fid, captured) = (*fid, captured.clone());
-                path.push(*a);
-                let caps = captured
+                // (What each capture passes: its final cell's value, or as
+                // it is.)
+                let given: Vec<(bool, Abs)> = captured
                     .iter()
                     .enumerate()
                     .map(|(j, c)| {
                         let cell = self.fn_cell_captures[fid].get(j).copied().unwrap_or(false);
                         match (cell, Js::final_cell_value(heap, c)) {
-                            (true, Some(w)) => CapForm::FinalCell(self.shape_of(&w, heap, budget, path)),
-                            _ => CapForm::Value(self.shape_of(c, heap, budget, path)),
+                            (true, Some(w)) => (true, w),
+                            _ => (false, c.clone()),
                         }
                     })
                     .collect();
+                // (Its captures' values are passed, but those given already:
+                // room for them.)
+                let prim = |c: &Abs| matches!(c, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null);
+                let need = given.iter().filter(|(_, c)| !prim(c) && taker.alias(c).is_none()).count();
+                if *budget < need {
+                    return Shape::Runtime;
+                }
+                *budget -= need;
+                path.push(*a);
+                let mut caps = Vec::with_capacity(given.len());
+                for (cell, c) in &given {
+                    let sh = if prim(c) {
+                        Shape::Static(c.clone())
+                    } else if let Some(al) = taker.alias(c) {
+                        // (Given already: by an earlier capture of this
+                        // function's, the room reserved is not needed.)
+                        al
+                    } else {
+                        taker.take(c, heap);
+                        self.shape_of(c, heap, budget, path, taker)
+                    };
+                    caps.push(if *cell { CapForm::FinalCell(sh) } else { CapForm::Value(sh) });
+                }
+                // (Room reserved for a capture given meanwhile, as another's
+                // capture, is left.)
+                let used = caps.iter().filter(|f| !matches!(f, CapForm::Value(Shape::Static(_) | Shape::Alias { .. }) | CapForm::FinalCell(Shape::Static(_) | Shape::Alias { .. }))).count();
+                *budget += need.saturating_sub(used);
                 // (A class's methods, as its definition gave its prototype.)
                 let mut methods = Vec::new();
                 if let Some(HeapObj::Closure { props, .. }) = heap.get(a) {
@@ -4485,11 +4588,16 @@ impl Js {
                             _ => None,
                         });
                         if let Some(m) = m {
+                            if let Some(al) = taker.alias(&m) {
+                                methods.push((name.clone(), al));
+                                continue;
+                            }
                             if *budget == 0 {
                                 break;
                             }
                             *budget -= 1;
-                            methods.push((name.clone(), self.shape_of(&m, heap, budget, path)));
+                            taker.take(&m, heap);
+                            methods.push((name.clone(), self.shape_of(&m, heap, budget, path, taker)));
                         }
                     }
                 }
@@ -4553,7 +4661,7 @@ impl Js {
                 };
                 let mut p = at.clone();
                 p.steps.push(PathStep::Cap(j, cell));
-                if !matches!(sh, Shape::Static(_)) {
+                if !matches!(sh, Shape::Static(_) | Shape::Alias { .. }) {
                     out.push(p.clone());
                 }
                 walk(sh, &p, out);
@@ -4561,7 +4669,9 @@ impl Js {
             for (name, sh) in methods {
                 let mut p = at.clone();
                 p.steps.push(PathStep::Method(name.clone()));
-                out.push(p.clone());
+                if !matches!(sh, Shape::Alias { .. }) {
+                    out.push(p.clone());
+                }
                 walk(sh, &p, out);
             }
         }
@@ -4667,12 +4777,12 @@ impl Js {
             // (A capture that is a variable's cell: see
             // `FuncDef::cell_captures`.)
             if matches!(forms.get(i), None | Some(CapForm::Value(Shape::Runtime))) && self.fn_cell_captures[fid].get(i).copied().unwrap_or(false) {
-                self.cell_vars.borrow_mut().insert(Js::residual_cap_var(rfid, i));
+                self.cell_vars.borrow_mut().insert(self.residual_cap_var(rfid, i));
             }
             start.frames[0].locals[i] = v;
         }
         for j in 0..nparams {
-            start.frames[0].locals[ncap + j] = Abs::Dyn(RExpr::Var(Js::residual_param_var(rfid, j)));
+            start.frames[0].locals[ncap + j] = Abs::Dyn(RExpr::Var(self.residual_param_var(rfid, j)));
         }
         let body = self.specialize_body(rfid, start, self.fn_strict[fid]);
         self.drop_unread_captures(fid, rfid, ntake, nparams, &body);
@@ -4687,9 +4797,9 @@ impl Js {
     /// reference it.)
     fn push_residual_fn(&self, fid: usize, source: Option<usize>, rfid: usize, forms: &[CapForm], ntake: usize, nparams: usize) {
         let ncap = self.ncaptured[fid];
-        assert!(ntake < 62, "a residual function taking 62 or more captured values is not supported");
-        let mut param_vars: Vec<usize> = (0..ntake).map(|i| residual_cap_var_id(rfid, i)).collect();
-        param_vars.extend((0..nparams).map(|j| residual_param_var_id(rfid, j)));
+        assert!(ntake <= MAX_TAKEN, "a residual function taking more than {MAX_TAKEN} values ({ntake})");
+        let mut param_vars: Vec<usize> = (0..ntake).map(|i| self.residual_cap_var(rfid, i)).collect();
+        param_vars.extend((0..nparams).map(|j| self.residual_param_var(rfid, j)));
         self.residual_fns.borrow_mut().push(ResidualFn {
             fid: source,
             ncaptured: ntake,
@@ -4721,17 +4831,17 @@ impl Js {
     fn taken_values(&self, rfid: usize, forms: &[CapForm], ncap: usize) -> (crate::facts::Facts, Vec<Taken>) {
         let imports = Js::import_paths(forms);
         let import_var: HashMap<ImportPath, usize> =
-            imports.iter().enumerate().map(|(k, p)| (p.clone(), Js::residual_cap_var(rfid, ncap + k))).collect();
+            imports.iter().enumerate().map(|(k, p)| (p.clone(), self.residual_cap_var(rfid, ncap + k))).collect();
         let mut facts = crate::facts::Facts::new();
         let mut caps = Vec::with_capacity(ncap);
         for i in 0..ncap {
-            let var = Js::residual_cap_var(rfid, i);
+            let var = self.residual_cap_var(rfid, i);
             let form = forms.get(i).cloned().unwrap_or(CapForm::PASSED);
             let (sh, cell) = match &form {
                 CapForm::Value(sh) => (sh, false),
                 CapForm::FinalCell(sh) => (sh, true),
             };
-            self.known_fn_facts(sh, &ImportPath { top: i, top_cell: cell, steps: Vec::new() }, &import_var, &mut facts, var);
+            self.known_fn_facts(sh, &ImportPath { top: i, top_cell: cell, steps: Vec::new() }, &import_var, &mut facts, var, rfid);
             caps.push(Taken { cell, value: Js::known_val(sh, var) });
         }
         (facts, caps)
@@ -4741,14 +4851,14 @@ impl Js {
     fn known_val(sh: &Shape, var: usize) -> crate::facts::KnownVal {
         match sh {
             Shape::Static(v) => crate::facts::KnownVal::Expr(v.to_rexpr()),
-            Shape::Module(name) => crate::facts::KnownVal::Module(name.clone(), RExpr::Var(var)),
-            Shape::Runtime | Shape::Fn { .. } => crate::facts::KnownVal::Expr(RExpr::Var(var)),
+            Shape::Module(name) | Shape::Alias { module: Some(name), .. } => crate::facts::KnownVal::Module(name.clone(), RExpr::Var(var)),
+            Shape::Runtime | Shape::Fn { .. } | Shape::Alias { module: None, .. } => crate::facts::KnownVal::Expr(RExpr::Var(var)),
         }
     }
 
     /// Facts of `var` (and the variables of what it captured, at `at`) when
     /// `shape` is a function of known code.
-    fn known_fn_facts(&self, shape: &Shape, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, facts: &mut crate::facts::Facts, var: usize) {
+    fn known_fn_facts(&self, shape: &Shape, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, facts: &mut crate::facts::Facts, var: usize, rfid: usize) {
         let Shape::Fn { fid, caps, object, methods } = shape else { return };
         let mut kcaps = Vec::with_capacity(caps.len());
         for (j, f) in caps.iter().enumerate() {
@@ -4760,17 +4870,21 @@ impl Js {
             p.steps.push(PathStep::Cap(j, cell));
             let w = match sh {
                 Shape::Static(_) => 0,
+                Shape::Alias { index, .. } => self.residual_cap_var(rfid, *index),
                 _ => import_var[&p],
             };
-            self.known_fn_facts(sh, &p, import_var, facts, w);
+            self.known_fn_facts(sh, &p, import_var, facts, w, rfid);
             kcaps.push(crate::facts::KnownCap { cell, value: Js::known_val(sh, w) });
         }
         let mut kmethods = Vec::with_capacity(methods.len());
         for (name, sh) in methods {
             let mut p = at.clone();
             p.steps.push(PathStep::Method(name.clone()));
-            let w = import_var[&p];
-            self.known_fn_facts(sh, &p, import_var, facts, w);
+            let w = match sh {
+                Shape::Alias { index, .. } => self.residual_cap_var(rfid, *index),
+                _ => import_var[&p],
+            };
+            self.known_fn_facts(sh, &p, import_var, facts, w, rfid);
             kmethods.push((name.clone(), Js::known_val(sh, w)));
         }
         let kf = crate::facts::KnownFn { fid: *fid, caps: kcaps, object: object.clone(), methods: kmethods };
@@ -4885,15 +4999,15 @@ impl Js {
     fn drop_unread_captures(&self, fid: usize, rfid: usize, ntake: usize, nparams: usize, body: &Program<Op, Cond>) {
         if ntake > 0 && self.args_var(fid, rfid).is_none() && !self.referenced_building.borrow().contains(&rfid) && !env_flag!("PE_KEEP_CAPTURES") {
             let used = crate::inline::used_vars(body);
-            let keep: Vec<bool> = (0..ntake).map(|i| used.contains(&Js::residual_cap_var(rfid, i))).collect();
+            let keep: Vec<bool> = (0..ntake).map(|i| used.contains(&self.residual_cap_var(rfid, i))).collect();
             if keep.iter().any(|k| !k) {
                 let mut rfs = self.residual_fns.borrow_mut();
                 let rf = &mut rfs[rfid];
                 rf.ncaptured = keep.iter().filter(|k| **k).count();
                 rf.param_vars = (0..ntake)
                     .filter(|i| keep[*i])
-                    .map(|i| residual_cap_var_id(rfid, i))
-                    .chain((0..nparams).map(|j| residual_param_var_id(rfid, j)))
+                    .map(|i| self.residual_cap_var(rfid, i))
+                    .chain((0..nparams).map(|j| self.residual_param_var(rfid, j)))
                     .collect();
                 rf.cap_keep = Some(keep);
             }
@@ -4919,11 +5033,11 @@ impl Js {
         facts.insert(me, Info { types: crate::facts::T_FUNC, truthy: Some(true), callee: Some(std::rc::Rc::new(kf)), ..Info::top() });
         // (What the model's contract says of its parameters.)
         for (j, info) in param_facts {
-            facts.insert(Js::residual_param_var(rfid, *j), info.clone());
+            facts.insert(self.residual_param_var(rfid, *j), info.clone());
         }
         let mut start = self.body_start(model, rfid, facts, nparams);
         for j in 0..nparams {
-            start.frames[0].locals[self.ncaptured[model] + j] = Abs::Dyn(RExpr::Var(Js::residual_param_var(rfid, j)));
+            start.frames[0].locals[self.ncaptured[model] + j] = Abs::Dyn(RExpr::Var(self.residual_param_var(rfid, j)));
         }
         let body = self.specialize_body(rfid, start, self.fn_strict[fid]);
         if crate::inline::used_vars(&body).contains(&me) {
@@ -4939,7 +5053,7 @@ impl Js {
             let rf = &mut rfs[rfid];
             let at = rf.ncaptured;
             for k in 0..nh {
-                rf.param_vars.insert(at + k, residual_cap_var_id(rfid, ntake + k));
+                rf.param_vars.insert(at + k, self.residual_cap_var(rfid, ntake + k));
             }
             rf.ncaptured += nh;
             rf.hoisted = nh;
@@ -5185,7 +5299,7 @@ impl Js {
             return None;
         }
         assert!(self.ncaptured[fid] < 63, "a function capturing 63 or more variables is not supported");
-        Some(residual_args_var_id(rfid))
+        Some(self.residual_args_var(rfid))
     }
 
     /// A fresh arguments object for a call of `fid` with `args` (CreateMappedArgumentsObject /
@@ -19123,19 +19237,12 @@ pub fn render_fnref(rfid: usize, caps: &[String]) -> String {
     }
 }
 
-/// The residual variable name for a residual function's i-th capture param.
-pub fn residual_cap_var_id(rfid: usize, i: usize) -> usize {
-    900_000 + rfid * 64 + i
-}
-/// The residual variable for a residual function's explicit `arguments`
-/// parameter (see `ResidualFn::args_var`): the last id of its capture band.
-pub fn residual_args_var_id(rfid: usize) -> usize {
-    residual_cap_var_id(rfid, 63)
-}
-/// The residual variable name for a residual function's j-th real param.
-pub fn residual_param_var_id(rfid: usize, j: usize) -> usize {
-    800_000 + rfid * 64 + j
-}
+
+/// The most values a residual function is given besides its parameters (its
+/// captures, then what it knows of them: see `Js::cap_forms`), each a
+/// parameter of its factory: far below what an engine allows a function
+/// (65535 in V8), and more than a program's functions capture.
+const MAX_TAKEN: usize = 4096;
 
 /// Sentinel residual-variable id for a residualized function's `arguments`.
 /// A residual function is emitted as a real JS function, so its body can read

@@ -9,8 +9,9 @@
 //!   element (`{$$typeof, type, key, ref, props}`), its `props` the config's
 //!   own properties but `key`/`ref`, its children, and the type's
 //!   `defaultProps` where a prop is `undefined`;
-//! - rendering an element of a function component with neither key nor ref
-//!   renders what calling it with its props returns (React calls it with no
+//! - rendering an element of a function component with no ref (and no key,
+//!   or a known one) renders what calling it with its props returns (React
+//!   reconciles it by its key or place; React calls it with no
 //!   `this`), and nothing changes a component's function object, its props,
 //!   or an element after the module code has run;
 //! - rendering an element of a simple class (a class extending `Component`
@@ -194,8 +195,10 @@ enum HVal {
 
 /// The variable a root's model body has the root function's runtime value
 /// in (see `Js::react_root_fn`); its use refuses the model body.
-fn root_self_var(rfid: usize) -> usize {
-    residual_cap_var_id(rfid, 62)
+impl Js {
+    fn root_self_var(&self, rfid: usize) -> usize {
+        self.residual_var(3, rfid, 0)
+    }
 }
 
 impl React {
@@ -537,7 +540,14 @@ impl Js {
                 INLINABLE => {
                     let r = self.inlinable(s, args.first());
                     if env_flag!("REACT_DEBUG") {
-                        eprintln!("[REACT] inlinable={r} type={:?}", args.first().and_then(|e| self.element_component(s, e)).map(|f| &self.names[f]));
+                        let ty = match args.first() {
+                            Some(Abs::Ref(e)) => match s.heap.get(e) {
+                                Some(HeapObj::Builtin { data, .. }) if data.len() > E_TYPE => format!("{:?}", data[E_TYPE]),
+                                _ => "?".into(),
+                            },
+                            other => format!("{other:?}"),
+                        };
+                        eprintln!("[REACT] inlinable={r} type={:?} ({ty})", args.first().and_then(|e| self.element_component(s, e)).map(|f| &self.names[f]));
                     }
                     Abs::Bool(r)
                 }
@@ -567,7 +577,16 @@ impl Js {
                         unreachable!("__pe_react_keyed(rendered, element, slot)")
                     };
                     let f = self.element_component(s, node).expect("__pe_react_keyed of an element rendered in place");
-                    let here = format!("pe{f}@{}", slot.to_js_string());
+                    // (Where the element is, to React: its key when it has
+                    // one, else its place among its siblings; apart, as
+                    // React keeps an element's key apart from a place.)
+                    let Abs::Ref(n) = node else { unreachable!("__pe_react_keyed of an element") };
+                    let HeapObj::Builtin { data: nd, .. } = &s.heap[n] else { unreachable!("__pe_react_keyed of an element") };
+                    let here = match &nd[E_KEY] {
+                        Abs::Str(k) => format!("pe{f}#{k}"),
+                        Abs::Num(k) => format!("pe{f}#{}", k.to_js_string()),
+                        _ => format!("pe{f}@{}", slot.to_js_string()),
+                    };
                     match v {
                         Abs::Ref(e) if Js::is_element(&s.heap, Some(v)) => {
                             let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!() };
@@ -689,11 +708,12 @@ impl Js {
     /// (not a class, generator or async function, not reading `arguments`,
     /// of one parameter at most: React's legacy context is not modeled)
     /// whose object holds only what it was made with, and the element has no
-    /// key and no ref.
+    /// ref and no key or a known one.
     fn inlinable(&self, s: &State, e: Option<&Abs>) -> bool {
         let Some(Abs::Ref(e)) = e else { return false };
         let Some(HeapObj::Builtin { kind, data }) = s.heap.get(e) else { return false };
-        if kind != ELEMENT || data[E_KEY] != Abs::Null || data[E_REF] != Abs::Null {
+        // (A key known: what it renders is keyed by it, see `KEYED`.)
+        if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)) || data[E_REF] != Abs::Null {
             return false;
         }
         let Some(fid) = self.plain_function(s, &data[E_TYPE]).map(|(f, _)| f).or_else(|| self.simple_class(s, &data[E_TYPE]).map(|c| c.fid)) else {
@@ -992,7 +1012,7 @@ impl Js {
     /// `Js::react_root_fn`).
     fn call_root(&self, s: &mut State, args: &[Abs], this: Abs, pc: usize, out: &mut Vec<Op>, ret: RetMode) -> Step<Js> {
         let rfid = self.react_building.get().expect("__pe_react_root runs only in a root's model body");
-        let me = Abs::Dyn(RExpr::Var(root_self_var(rfid)));
+        let me = Abs::Dyn(RExpr::Var(self.root_self_var(rfid)));
         let callee = self.known_callee(s, me);
         s.top_mut().ostack.push(callee);
         s.top_mut().ostack.extend(args.iter().cloned());
@@ -1019,14 +1039,14 @@ impl Js {
             Some(k) => k,
             None => {
                 // (Room for it: see `Js::cap_forms`'s budget.)
-                if ntake + list.len() >= 61 {
+                if ntake + list.len() >= MAX_TAKEN {
                     return None;
                 }
                 list.push(h);
                 list.len() - 1
             }
         };
-        Some(RExpr::Var(Js::residual_cap_var(rfid, ntake + k)))
+        Some(RExpr::Var(self.residual_cap_var(rfid, ntake + k)))
     }
 
     fn hoist_elem(&self, heap: &Heap, addr: usize, rfid: usize, ntake: usize, depth: usize) -> Option<HoistElem> {
@@ -1036,7 +1056,7 @@ impl Js {
         }
         let given = |v: &Abs| -> Option<usize> {
             let Abs::Dyn(RExpr::Var(x)) = v else { return None };
-            (0..ntake).find(|i| Js::residual_cap_var(rfid, *i) == *x)
+            (0..ntake).find(|i| self.residual_cap_var(rfid, *i) == *x)
         };
         let Abs::Ref(m) = &data[E_MODULE] else { return None };
         let Some(HeapObj::Builtin { data: md, .. }) = heap.get(m) else { return None };
@@ -1079,7 +1099,7 @@ impl Js {
     fn hoist_val(&self, heap: &Heap, v: &Abs, rfid: usize, ntake: usize, depth: usize) -> Option<HVal> {
         match v {
             Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Null | Abs::Undef => Some(HVal::Const(v.to_rexpr())),
-            Abs::Dyn(RExpr::Var(x)) => (0..ntake).find(|i| Js::residual_cap_var(rfid, *i) == *x).map(HVal::Given),
+            Abs::Dyn(RExpr::Var(x)) => (0..ntake).find(|i| self.residual_cap_var(rfid, *i) == *x).map(HVal::Given),
             Abs::Ref(a) => match heap.get(a)? {
                 HeapObj::Builtin { kind, .. } if kind == ELEMENT => Some(HVal::Elem(Box::new(self.hoist_elem(heap, *a, rfid, ntake, depth)?))),
                 HeapObj::Array(arr) if arr.holes.is_empty() && arr.props.is_empty() && depth <= 32 => {
@@ -1348,7 +1368,7 @@ impl Js {
                 ..Info::top()
             };
             let param_facts: Vec<(usize, Info)> = if method { Vec::new() } else { vec![(0, props_info)] };
-            let made = self.make_model_body_fn(fid, rfid, forms, render, root_self_var(rfid), &param_facts);
+            let made = self.make_model_body_fn(fid, rfid, forms, render, self.root_self_var(rfid), &param_facts);
             self.react_building.set(None);
             react.root.set(None);
             if made && react.grew.get() {
