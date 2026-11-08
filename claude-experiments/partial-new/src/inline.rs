@@ -355,7 +355,19 @@ fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
         RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => {
             xs.iter_mut().for_each(|x| substitute(x, t, value))
         }
-        RExpr::Call(c, xs) | RExpr::New(c, xs) => {
+        RExpr::Call(c, xs) => {
+            // A temporary holding a member's value, called: the call has no
+            // `this`, which `recv.m(...)` would give it; `(0, recv.m)(...)`
+            // does not.
+            if matches!(&**c, RExpr::Var(v) if *v == t) && matches!(value, Some(RExpr::Get(..) | RExpr::Index(..) | RExpr::OwnMember { .. })) {
+                let member = value.take().expect("a single-use temporary is read once");
+                **c = RExpr::Opaque(",".into(), vec![RExpr::Num(crate::jsnum::JsNum::int(0)), member]);
+            } else {
+                substitute(c, t, value);
+            }
+            xs.iter_mut().for_each(|x| substitute(x, t, value));
+        }
+        RExpr::New(c, xs) => {
             substitute(c, t, value);
             xs.iter_mut().for_each(|x| substitute(x, t, value));
         }
