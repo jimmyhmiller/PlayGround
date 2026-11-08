@@ -12,7 +12,7 @@
 //! generalization) and `imp` (a partially-static store that needs the whistle).
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 
 use crate::residual::{Block, BlockId, Program, Terminator};
 
@@ -56,6 +56,29 @@ pub trait Client {
         false
     }
 
+    /// What `whistle` needs of `cand` alone, computed once for every `seen`
+    /// it is weighed against (`whistle_given`). Default: nothing.
+    type CandFacts;
+    fn cand_facts(&self, cand: &Self::State) -> Self::CandFacts;
+    /// A class of states for the whistle: two states in different classes
+    /// (both `Some`) never fire it against each other, so `cand` is weighed
+    /// only against the states of its own class and those of none. `None`
+    /// (the default): weighed against all.
+    fn whistle_class(&self, _s: &Self::State) -> Option<u64> {
+        None
+    }
+    /// `whistle_class(cand)`, given `cand_facts(cand)` (`None` when `cand`
+    /// may fire against a state of any class).
+    fn cand_class(&self, cand: &Self::State, _facts: &Self::CandFacts) -> Option<u64> {
+        self.whistle_class(cand)
+    }
+    /// `whistle(seen, cand)`, given `cand_facts(cand)`, for a `seen` known
+    /// to differ from `cand` (the engine asks only about such: `cand`'s key
+    /// is not memoized, every `seen`'s is).
+    fn whistle_given(&self, seen: &Self::State, cand: &Self::State, _facts: &Self::CandFacts) -> bool {
+        self.whistle(seen, cand)
+    }
+
     /// Produce a state more general than `from` (typically by turning some
     /// static values dynamic), pushing into `out` whatever residual ops bridge
     /// the runtime state from `from` to the generalized state (materializing the
@@ -89,9 +112,12 @@ pub enum Step<C: Client + ?Sized> {
 /// All the mutable bookkeeping for one specialization run.
 struct Ctx<C: Client> {
     blocks: Vec<Block<C::Op, C::Cond>>,
-    memo: HashMap<C::Key, BlockId>,
+    memo: HashMap<Hashed<C::Key>, BlockId>,
     /// States already specialized, grouped by point, for the whistle.
     seen: HashMap<C::Point, Vec<C::State>>,
+    /// Per point: the indices into `seen` of each whistle class, and of the
+    /// states of none (see `Client::whistle_class`), ascending.
+    classes: HashMap<C::Point, (HashMap<u64, Vec<usize>>, Vec<usize>)>,
     work: Vec<(BlockId, C::State)>,
     /// Blocks rewritten by upward generalization into `bridge; br general`. Their
     /// original specialization is discarded: a pending work item for one is
@@ -105,6 +131,7 @@ pub fn specialize<C: Client>(client: &C, init: C::State) -> Program<C::Op, C::Co
         blocks: Vec::new(),
         memo: HashMap::new(),
         seen: HashMap::new(),
+        classes: HashMap::new(),
         work: Vec::new(),
         replaced: HashSet::new(),
     };
@@ -152,11 +179,45 @@ pub fn specialize<C: Client>(client: &C, init: C::State) -> Program<C::Op, C::Co
     }
 }
 
+/// A memo key with its hash computed once (a key can be large: rehashing
+/// the memo would otherwise hash every key again).
+struct Hashed<K> {
+    hash: u64,
+    key: K,
+}
+
+impl<K: Hash> Hashed<K> {
+    fn new(key: K) -> Self {
+        let mut h = crate::js::FxHasher::default();
+        key.hash(&mut h);
+        Hashed { hash: h.finish(), key }
+    }
+}
+
+impl<K: Eq> PartialEq for Hashed<K> {
+    fn eq(&self, o: &Self) -> bool {
+        self.hash == o.hash && self.key == o.key
+    }
+}
+
+impl<K: Eq> Eq for Hashed<K> {}
+
+impl<K> Hash for Hashed<K> {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        h.write_u64(self.hash);
+    }
+}
+
 /// Look up a specialization context, or allocate a fresh block for it. This
 /// single memo lookup is what turns source loops into residual loops and makes
 /// specialization terminate.
 fn create_or_get<C: Client>(client: &C, st: C::State, cx: &mut Ctx<C>) -> BlockId {
-    let k = client.key(&st);
+    let k = Hashed::new(client.key(&st));
+    create_or_get_keyed(client, st, k, cx)
+}
+
+/// `create_or_get`, with `st`'s key already computed.
+fn create_or_get_keyed<C: Client>(client: &C, st: C::State, k: Hashed<C::Key>, cx: &mut Ctx<C>) -> BlockId {
     if let Some(&b) = cx.memo.get(&k) {
         return b;
     }
@@ -166,7 +227,15 @@ fn create_or_get<C: Client>(client: &C, st: C::State, cx: &mut Ctx<C>) -> BlockI
         term: Terminator::Unset,
     });
     cx.memo.insert(k, id);
-    cx.seen.entry(client.point(&st)).or_default().push(st.clone());
+    let p = client.point(&st);
+    let list = cx.seen.entry(p.clone()).or_default();
+    let i = list.len();
+    list.push(st.clone());
+    let (by_class, unclassed) = cx.classes.entry(p).or_default();
+    match client.whistle_class(&st) {
+        Some(c) => by_class.entry(c).or_default().push(i),
+        None => unclassed.push(i),
+    }
     cx.work.push((id, st));
     id
 }
@@ -181,18 +250,43 @@ fn resolve_jump<C: Client>(
     cx: &mut Ctx<C>,
 ) -> BlockId {
     loop {
-        let k = client.key(&target);
+        let k = Hashed::new(client.key(&target));
         if let Some(&b) = cx.memo.get(&k) {
             return b;
         }
 
         let p = client.point(&target);
         let force = cx.seen.get(&p).map_or(0, |v| v.len()) >= UNROLL_BOUND;
-        let candidate = cx.seen.get(&p).and_then(|v| {
-            v.iter()
-                .rev()
-                .find(|s| force || client.whistle(s, &target))
-                .cloned()
+        let facts = client.cand_facts(&target);
+        let class = if force { None } else { client.cand_class(&target, &facts) };
+        let candidate = cx.seen.get(&p).and_then(|v| match class {
+            None => v.iter().rev().find(|s| force || client.whistle_given(s, &target, &facts)).cloned(),
+            // (Only its class and the unclassed, most recent first.)
+            Some(c) => {
+                let (by_class, unclassed) = &cx.classes[&p];
+                let same = by_class.get(&c).map(Vec::as_slice).unwrap_or(&[]);
+                let (mut i, mut j) = (same.len(), unclassed.len());
+                loop {
+                    let next = match (i.checked_sub(1).map(|x| same[x]), j.checked_sub(1).map(|x| unclassed[x])) {
+                        (Some(a), Some(b)) if a > b => {
+                            i -= 1;
+                            a
+                        }
+                        (_, Some(b)) => {
+                            j -= 1;
+                            b
+                        }
+                        (Some(a), None) => {
+                            i -= 1;
+                            a
+                        }
+                        (None, None) => break None,
+                    };
+                    if client.whistle_given(&v[next], &target, &facts) {
+                        break Some(v[next].clone());
+                    }
+                }
+            }
         });
 
         match candidate {
@@ -201,7 +295,7 @@ fn resolve_jump<C: Client>(
                 // Generalization must make progress (a strictly more general
                 // key), otherwise we would loop forever resolving the same key.
                 let gk = client.key(&general);
-                if gk == k {
+                if gk == k.key {
                     // `target` is already the general state (a forward join
                     // whose other path is the more specific one): `seen` may
                     // still generalize up to it.
@@ -211,7 +305,7 @@ fn resolve_jump<C: Client>(
                 generalize_upward(client, &seen_state, &target, &general, &gk, cx);
                 target = general;
             }
-            None => return create_or_get(client, target, cx),
+            None => return create_or_get_keyed(client, target, k, cx),
         }
     }
 }
@@ -236,7 +330,7 @@ fn generalize_upward<C: Client>(
     general_key: &C::Key,
     cx: &mut Ctx<C>,
 ) {
-    let Some(&seen_bid) = cx.memo.get(&client.key(seen)) else { return };
+    let Some(&seen_bid) = cx.memo.get(&Hashed::new(client.key(seen))) else { return };
     if cx.replaced.contains(&seen_bid) {
         return;
     }

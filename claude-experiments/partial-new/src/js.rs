@@ -22,6 +22,15 @@
 //!     array index; dynamic-depth recursion (use `fun`).
 
 use crate::jsnum::JsNum;
+/// Whether the environment variable `name` is set (looked up once per use:
+/// the specializer checks its debugging switches on every step).
+macro_rules! env_flag {
+    ($name:literal) => {{
+        static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *FLAG.get_or_init(|| std::env::var_os($name).is_some())
+    }};
+}
+
 use std::collections::HashMap;
 
 use crate::engine::{Client, Step};
@@ -806,7 +815,7 @@ enum HeapObj {
     /// `data` carries any captured static state. Built-ins fold at
     /// specialization time when their inputs are static; they have no residual
     /// form, so one reaching a runtime (escape) context is a hard error.
-    Builtin { kind: String, data: Vec<Abs> },
+    Builtin { kind: String, data: BData },
     /// A generator object: its suspended activation (`None` while running or
     /// once completed) and state (`GEN_START`, `GEN_SUSPENDED`, `GEN_RUNNING`,
     /// `GEN_DONE`). Its prototype is `%GeneratorPrototype%`.
@@ -908,6 +917,205 @@ fn stack_operands(i: &Instr) -> usize {
     }
 }
 
+/// A built-in value's state (`HeapObj::Builtin::data`): a persistent
+/// vector, shared between the states that hold it (a write copies a small
+/// piece of it, not a buffer's thousands of elements), with its hash and
+/// whether it holds a heap reference kept up to date by `set` and `push`
+/// (other changes have them recomputed once).
+#[derive(Clone)]
+struct BData {
+    v: im::Vector<Abs>,
+    /// The sum of each element's hash mixed with its index, and how many
+    /// elements are references and runtime values, when `tallied`.
+    sum: u64,
+    refs: usize,
+    dyns: usize,
+    tallied: std::cell::Cell<bool>,
+    cache: std::cell::Cell<Option<(u64, usize, usize)>>,
+}
+
+/// An element's part of a `BData`'s hash.
+fn bdata_part(i: usize, x: &Abs) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = FxHasher::default();
+    h.write_usize(i);
+    x.hash(&mut h);
+    h.finish().wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+impl BData {
+    fn new(v: Vec<Abs>) -> BData {
+        let mut d = BData { v: im::Vector::new(), sum: 0, refs: 0, dyns: 0, tallied: std::cell::Cell::new(true), cache: std::cell::Cell::new(None) };
+        for x in v {
+            d.push(x);
+        }
+        d
+    }
+    /// `(sum, refs, dyns)`, recounted when a change was not tallied.
+    fn tally(&self) -> (u64, usize, usize) {
+        if self.tallied.get() {
+            return (self.sum, self.refs, self.dyns);
+        }
+        if let Some(t) = self.cache.get() {
+            return t;
+        }
+        let mut t = (0u64, 0usize, 0usize);
+        for (i, x) in self.v.iter().enumerate() {
+            t.0 = t.0.wrapping_add(bdata_part(i, x));
+            t.1 += matches!(x, Abs::Ref(_)) as usize;
+            t.2 += matches!(x, Abs::Dyn(_)) as usize;
+        }
+        self.cache.set(Some(t));
+        t
+    }
+    /// Make the tally current again before a tallied change.
+    fn retally(&mut self) {
+        if !self.tallied.get() {
+            let (s, r, d) = self.tally();
+            self.sum = s;
+            self.refs = r;
+            self.dyns = d;
+            self.tallied.set(true);
+            self.cache.set(None);
+        }
+    }
+    /// Whether any element is a runtime value.
+    fn has_dyns(&self) -> bool {
+        self.tally().2 > 0
+    }
+    fn len(&self) -> usize {
+        self.v.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.v.is_empty()
+    }
+    fn iter(&self) -> im::vector::Iter<'_, Abs> {
+        self.v.iter()
+    }
+    /// Its elements `r` as a vector.
+    fn slice(&self, r: std::ops::Range<usize>) -> Vec<Abs> {
+        self.v.iter().skip(r.start).take(r.end - r.start).cloned().collect()
+    }
+    fn to_vec(&self) -> Vec<Abs> {
+        self.v.iter().cloned().collect()
+    }
+    fn first(&self) -> Option<&Abs> {
+        self.v.front()
+    }
+    /// Element `i` becomes `x` (tallied).
+    fn set(&mut self, i: usize, x: Abs) {
+        self.retally();
+        let old = &self.v[i];
+        self.sum = self.sum.wrapping_sub(bdata_part(i, old)).wrapping_add(bdata_part(i, &x));
+        self.refs = self.refs - matches!(old, Abs::Ref(_)) as usize + matches!(x, Abs::Ref(_)) as usize;
+        self.dyns = self.dyns - matches!(old, Abs::Dyn(_)) as usize + matches!(x, Abs::Dyn(_)) as usize;
+        self.v.set(i, x);
+    }
+    fn push(&mut self, x: Abs) {
+        self.retally();
+        self.sum = self.sum.wrapping_add(bdata_part(self.v.len(), &x));
+        self.refs += matches!(x, Abs::Ref(_)) as usize;
+        self.dyns += matches!(x, Abs::Dyn(_)) as usize;
+        self.v.push_back(x);
+    }
+    /// Mutable access to every element (not tallied: recounted on need).
+    fn iter_mut(&mut self) -> im::vector::IterMut<'_, Abs> {
+        self.tallied.set(false);
+        self.cache.set(None);
+        self.v.iter_mut()
+    }
+    /// `chunks(n)` as vectors.
+    fn chunks(&self, n: usize) -> Vec<Vec<Abs>> {
+        self.to_vec().chunks(n).map(|c| c.to_vec()).collect()
+    }
+    /// Whether any element is a heap reference.
+    fn has_refs(&self) -> bool {
+        self.tally().1 > 0
+    }
+}
+
+impl std::ops::Index<usize> for BData {
+    type Output = Abs;
+    fn index(&self, i: usize) -> &Abs {
+        &self.v[i]
+    }
+}
+
+impl std::ops::IndexMut<usize> for BData {
+    /// (Not tallied: recounted on need. `set` is.)
+    fn index_mut(&mut self, i: usize) -> &mut Abs {
+        self.tallied.set(false);
+        self.cache.set(None);
+        &mut self.v[i]
+    }
+}
+
+impl<'a> IntoIterator for &'a BData {
+    type Item = &'a Abs;
+    type IntoIter = im::vector::Iter<'a, Abs>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.v.iter()
+    }
+}
+
+/// A fast non-cryptographic hasher (the multiply-rotate one rustc uses) for
+/// the specializer's own tables: states are hashed constantly.
+#[derive(Default)]
+pub struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.write_u64(x as u64);
+    }
+    fn write_u32(&mut self, x: u32) {
+        self.write_u64(x as u64);
+    }
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+
+impl From<Vec<Abs>> for BData {
+    fn from(v: Vec<Abs>) -> BData {
+        BData::new(v)
+    }
+}
+
+impl PartialEq for BData {
+    fn eq(&self, o: &BData) -> bool {
+        self.v.ptr_eq(&o.v) || (self.v.len() == o.v.len() && self.tally() == o.tally() && self.v == o.v)
+    }
+}
+
+impl Eq for BData {}
+
+impl std::hash::Hash for BData {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_usize(self.v.len());
+        h.write_u64(self.tally().0);
+    }
+}
+
+impl std::fmt::Debug for BData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.v.iter()).finish()
+    }
+}
+
 /// What kind of ordinary object this is, where that is observable: an
 /// arguments object reports `[object Arguments]`, iterates like an array,
 /// and is rebuilt by a function returning its `arguments`.
@@ -970,7 +1178,7 @@ fn class_objects(heap: &Heap, c: usize) -> Option<Vec<(usize, HeapObj)>> {
 }
 
 /// A loop's context (see `Js::loop_ctx`).
-type LoopCtx = (usize, bool, Vec<Skel>);
+type LoopCtx = (usize, bool, std::rc::Rc<[Skel]>);
 
 /// How much data a static loop may build before it is a runtime loop (see
 /// `Js::loop_diverges`).
@@ -992,6 +1200,18 @@ fn heap_growth(seen: &Heap, cand: &Heap) -> usize {
         };
     }
     n
+}
+
+/// The data `heap_growth` counts in `heap`: its arrays' elements and its
+/// objects' properties (a bound on the growth of any heap into it).
+fn heap_data(heap: &Heap) -> usize {
+    heap.iter()
+        .map(|(_, o)| match o {
+            HeapObj::Array(a) => a.len(),
+            HeapObj::Object { props, .. } => props.len(),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Drop the pending joins `s`'s control has left (see `PendingJoin`).
@@ -1107,12 +1327,26 @@ impl HeapObj {
         }
         out
     }
+    /// Whether it holds no runtime value (`Abs::Dyn`): a built-in's
+    /// elements counted, not listed.
+    fn holds_no_dyn(&self) -> bool {
+        matches!(self, HeapObj::Builtin { data, .. } if !data.has_dyns())
+    }
     /// The heap addresses this object references directly.
     fn child_refs(&self) -> Vec<usize> {
+        if let HeapObj::Builtin { data, .. } = self {
+            if !data.has_refs() {
+                return Vec::new();
+            }
+        }
         self.children().into_iter().filter_map(as_ref_addr).collect()
     }
     /// The same object with every child value mapped through `f`.
     fn map_children(&self, f: &dyn Fn(&Abs) -> Abs) -> HeapObj {
+        // (Unchanged: shares what it holds.)
+        if self.children().into_iter().all(|c| f(c) == *c) {
+            return self.clone();
+        }
         let mut o = self.clone();
         for c in o.children_mut() {
             *c = f(c);
@@ -1161,7 +1395,70 @@ impl HeapObj {
 /// Addresses come from a monotonic counter and are NEVER reused, so reclaiming
 /// an object can never alias its address (and hence its `escape_var` residual
 /// name) to a later, different object.
-type Heap = im::OrdMap<usize, HeapObj>;
+/// The abstract heap: a persistent map from address to object, each object
+/// shared between the states (and memo keys) that hold it until one changes
+/// it (a path copy then copies small entries, not whole objects).
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+struct Heap {
+    m: im::OrdMap<usize, std::rc::Rc<HeapObj>>,
+}
+
+impl Heap {
+    fn new() -> Heap {
+        Heap::default()
+    }
+    fn get(&self, k: &usize) -> Option<&HeapObj> {
+        self.m.get(k).map(|r| &**r)
+    }
+    fn get_mut(&mut self, k: &usize) -> Option<&mut HeapObj> {
+        self.m.get_mut(k).map(std::rc::Rc::make_mut)
+    }
+    fn insert(&mut self, k: usize, v: HeapObj) -> Option<HeapObj> {
+        self.m.insert(k, std::rc::Rc::new(v)).map(|r| std::rc::Rc::unwrap_or_clone(r))
+    }
+    /// Insert an object another heap holds, sharing it.
+    fn insert_shared(&mut self, k: usize, v: std::rc::Rc<HeapObj>) {
+        self.m.insert(k, v);
+    }
+    /// The shared object at `k`.
+    fn get_shared(&self, k: &usize) -> Option<&std::rc::Rc<HeapObj>> {
+        self.m.get(k)
+    }
+    fn len(&self) -> usize {
+        self.m.len()
+    }
+    fn contains_key(&self, k: &usize) -> bool {
+        self.m.contains_key(k)
+    }
+    fn iter(&self) -> impl Iterator<Item = (&usize, &HeapObj)> + '_ {
+        self.m.iter().map(|(k, v)| (k, &**v))
+    }
+    fn keys(&self) -> impl Iterator<Item = &usize> + '_ {
+        self.m.keys()
+    }
+    fn values(&self) -> impl Iterator<Item = &HeapObj> + '_ {
+        self.m.values().map(|v| &**v)
+    }
+}
+
+impl std::ops::Index<&usize> for Heap {
+    type Output = HeapObj;
+    fn index(&self, k: &usize) -> &HeapObj {
+        &self.m[k]
+    }
+}
+
+impl FromIterator<(usize, HeapObj)> for Heap {
+    fn from_iter<I: IntoIterator<Item = (usize, HeapObj)>>(it: I) -> Heap {
+        Heap { m: it.into_iter().map(|(k, v)| (k, std::rc::Rc::new(v))).collect() }
+    }
+}
+
+impl std::fmt::Debug for Heap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Frame {
@@ -1194,7 +1491,7 @@ struct Frame {
     /// for the repetition test on recursive calls (see `do_call`). A snapshot,
     /// since the heap objects behind the arguments may be gone by then. Not
     /// part of the frame's identity.
-    entry_skel: Vec<Skel>,
+    entry_skel: std::rc::Rc<[Skel]>,
     /// The activation's `this`. `Dyn(This)` for the entry function and for a
     /// residual function's body (the runtime `this`).
     this: Abs,
@@ -1202,11 +1499,20 @@ struct Frame {
     ret: RetMode,
     /// `new.target`: the constructor `new` was applied to, in a constructor
     /// activation (and the parent constructors `super(...)` runs); otherwise
-    /// `undefined`.
-    new_target: Abs,
+    /// `undefined`. (Shared: rarely anything else, and frames are copied
+    /// with every state.)
+    new_target: std::rc::Rc<Abs>,
     /// In a running generator activation, its generator object (where a
     /// `yield` suspends it and a `return` completes it); otherwise `undefined`.
-    generator: Abs,
+    generator: std::rc::Rc<Abs>,
+}
+
+/// `undefined`, shared (a frame's `new.target` and generator mostly are).
+fn rc_undef() -> std::rc::Rc<Abs> {
+    thread_local! {
+        static UNDEF: std::rc::Rc<Abs> = std::rc::Rc::new(Abs::Undef);
+    }
+    UNDEF.with(|u| u.clone())
 }
 
 /// How a returning activation hands its value to the caller.
@@ -1231,16 +1537,16 @@ impl Frame {
             .iter()
             .chain(self.ostack.iter())
             .chain(std::iter::once(&self.this))
-            .chain(std::iter::once(&self.new_target))
-            .chain(std::iter::once(&self.generator))
+            .chain(std::iter::once(&*self.new_target))
+            .chain(std::iter::once(&*self.generator))
     }
     fn values_mut(&mut self) -> impl Iterator<Item = &mut Abs> {
         self.locals
             .iter_mut()
             .chain(self.ostack.iter_mut())
             .chain(std::iter::once(&mut self.this))
-            .chain(std::iter::once(&mut self.new_target))
-            .chain(std::iter::once(&mut self.generator))
+            .chain(std::iter::once(std::rc::Rc::make_mut(&mut self.new_target)))
+            .chain(std::iter::once(std::rc::Rc::make_mut(&mut self.generator)))
     }
 }
 impl PartialEq for Frame {
@@ -1453,7 +1759,7 @@ impl State {
                 let stride = collection_stride(kind);
                 for i in (0..data.len()).step_by(stride) {
                     if matches!(&data[i], Abs::Ref(k) if !live.contains(k)) {
-                        data[i + stride - 1] = Abs::Bool(false);
+                        data.set(i + stride - 1, Abs::Bool(false));
                     }
                 }
             }
@@ -1477,6 +1783,9 @@ impl State {
             add(v);
         }
         for (_, o) in self.heap.iter() {
+            if o.holds_no_dyn() {
+                continue;
+            }
             for c in o.children() {
                 add(c);
             }
@@ -1503,7 +1812,11 @@ impl State {
             }
         }
         for (_, o) in self.heap.iter() {
-            w += o.children().into_iter().map(abs_weight).sum::<u64>();
+            w += match o {
+                // (Each value not a runtime one weighs 1.)
+                HeapObj::Builtin { data, .. } if !data.has_dyns() => data.len() as u64,
+                o => o.children().into_iter().map(abs_weight).sum::<u64>(),
+            };
         }
         w
     }
@@ -1525,6 +1838,70 @@ fn abs_weight(a: &Abs) -> u64 {
 /// is dropped). Conservative over-approximation is safe: emitting a discarded
 /// expression that turns out not to throw is a harmless extra read.
 pub fn may_throw(e: &RExpr) -> bool {
+    may_throw_typed(e).0
+}
+
+/// `rexpr_typeof` of an operator's result from its operands' types.
+fn typeof_from(e: &RExpr, ta: Option<&'static str>, tb: Option<&'static str>) -> Option<&'static str> {
+    match e {
+        RExpr::Bin(op, ..) => match op {
+            Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne => Some("boolean"),
+            _ => match (op, ta, tb) {
+                (Bop::Add, Some("string"), _) | (Bop::Add, _, Some("string")) => Some("string"),
+                (Bop::UShr, _, _) => (ta == Some("number") && tb == Some("number")).then_some("number"),
+                (_, Some("bigint"), Some("bigint")) => Some("bigint"),
+                (_, Some("number"), Some("number")) => Some("number"),
+                _ => None,
+            },
+        },
+        RExpr::Opaque(op, xs) => match (op.as_str(), xs.len()) {
+            ("typeof", _) => Some("string"),
+            ("!", 1) => Some("boolean"),
+            ("/" | "%" | "**", 2) => match (ta, tb) {
+                (Some("bigint"), Some("bigint")) => Some("bigint"),
+                (Some("number"), Some("number")) => Some("number"),
+                _ => None,
+            },
+            ("tonumeric" | "inc" | "dec" | "-" | "~", 1) => match ta {
+                t @ Some("bigint" | "number") => t,
+                _ => None,
+            },
+            _ => None,
+        },
+        e => rexpr_typeof(e),
+    }
+}
+
+/// `(may_throw(e), rexpr_typeof(e))` in one pass (each operand's type is
+/// computed once: these trees can be long chains).
+fn may_throw_typed(e: &RExpr) -> (bool, Option<&'static str>) {
+    match e {
+        RExpr::Bin(op, a, b) => {
+            let ((xa, ta), (xb, tb)) = (may_throw_typed(a), may_throw_typed(b));
+            let mixes = !matches!(op, Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge | Bop::Eq | Bop::Ne)
+                && match op {
+                    Bop::Add if ta == Some("string") || tb == Some("string") => false,
+                    Bop::UShr => ta == Some("bigint") || tb == Some("bigint"),
+                    _ => types_mix_bigint(ta, tb),
+                };
+            (xa || xb || mixes, typeof_from(e, ta, tb))
+        }
+        RExpr::Opaque(op, args) => {
+            let typed: Vec<(bool, Option<&'static str>)> = args.iter().map(may_throw_typed).collect();
+            let t = |i: usize| typed.get(i).and_then(|x| x.1);
+            let by_types = match (op.as_str(), args.len()) {
+                ("/" | "%" | "**", 2) => types_mix_bigint(t(0), t(1)),
+                (">>>", 2) => t(0) == Some("bigint") || t(1) == Some("bigint"),
+                _ => false,
+            };
+            (op == "in" || op == "instanceof" || typed.iter().any(|x| x.0) || by_types, typeof_from(e, t(0), t(1)))
+        }
+        e => (may_throw_shallow(e), rexpr_typeof(e)),
+    }
+}
+
+/// `may_throw` of an expression other than an operator.
+fn may_throw_shallow(e: &RExpr) -> bool {
     match e {
         // Reading a global: an undeclared name throws, and the global
         // object can hold a getter; a standard built-in is assumed present.
@@ -1533,8 +1910,7 @@ pub fn may_throw(e: &RExpr) -> bool {
             !crate::pristine::BUILTIN_GLOBALS.contains(&head.as_str()) && !matches!(head.as_str(), "globalThis" | "new")
         }
         RExpr::Get(..) | RExpr::Index(..) | RExpr::Call(..) | RExpr::New(..) => true,
-        RExpr::Bin(_, a, b) => may_throw(a) || may_throw(b) || throws_by_types(e),
-        RExpr::Opaque(op, args) => op == "in" || op == "instanceof" || args.iter().any(may_throw) || throws_by_types(e),
+        RExpr::Bin(..) | RExpr::Opaque(..) => unreachable!("an operator is weighed by may_throw_typed"),
         RExpr::FnRef { caps, .. } => caps.iter().any(may_throw),
         RExpr::BoundMethod { func, recv } => may_throw(func) || may_throw(recv),
         RExpr::Yield(_) | RExpr::Await(_) | RExpr::Delete(_) => true,
@@ -2914,6 +3290,10 @@ pub struct Js {
     /// Residual temps known to hold objects (results of `new`,
     /// `Object.create`): a coercion of one can run user code (`valueOf`).
     object_temps: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// A straight-line probe is running (`prelude_unfolds`), and it met a
+    /// conditional transfer: its paths then stop.
+    straight_probe: std::cell::Cell<bool>,
+    straight_failed: std::cell::Cell<bool>,
     /// Residual variables holding a variable's `{value}` cell (a residual
     /// function's capture of one): reading their `value` runs nothing.
     cell_vars: std::cell::RefCell<std::collections::HashSet<usize>>,
@@ -3062,7 +3442,7 @@ pub struct Js {
     /// Inlining contexts (function, static skeleton of its arguments) in which
     /// a dynamic branch was taken, in this specialization. A later call in the
     /// same context shares a residual function (see `do_call`).
-    branched_contexts: std::cell::RefCell<std::collections::HashSet<(usize, Vec<Skel>)>>,
+    branched_contexts: std::cell::RefCell<std::collections::HashSet<(usize, std::rc::Rc<[Skel]>)>>,
     /// Per heap address, how many DISTINCT `materialize` calls reconstructed it
     /// (a fresh `NewArray`/`NewObject` each). Filled during specialization. An
     /// address reconstructed by >= 2 materialize calls is realized as that many
@@ -3418,7 +3798,7 @@ impl Js {
                 gg.sort_unstable();
                 gg.dedup();
                 loop_guard_globals[pc] = gg;
-                if std::env::var_os("GUARD_DEBUG").is_some() {
+                if env_flag!("GUARD_DEBUG") {
                     eprintln!("[GUARD] loop_head pc={} guards={:?} window={:?}", pc, g,
                         (pc..(pc+16).min(code.len())).map(|j| (j, &code[j])).collect::<Vec<_>>());
                 }
@@ -3569,7 +3949,7 @@ impl Js {
             is_async: program.iter().map(|f| f.is_async).collect(),
             unpristine: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             // (`PE_NO_PRISTINE`: assume nothing about built-ins, for debugging.)
-            all_unpristine: std::cell::Cell::new(std::env::var_os("PE_NO_PRISTINE").is_some()),
+            all_unpristine: std::cell::Cell::new(env_flag!("PE_NO_PRISTINE")),
             assumed_pristine: std::cell::RefCell::new(std::collections::BTreeSet::new()),
             fresh_freezes: std::cell::Cell::new(0),
             pushed_fns,
@@ -3604,6 +3984,8 @@ impl Js {
             object_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             maybe_primitive_escapes: std::cell::RefCell::new(std::collections::HashSet::new()),
             cell_vars: std::cell::RefCell::new(std::collections::HashSet::new()),
+            straight_probe: std::cell::Cell::new(false),
+            straight_failed: std::cell::Cell::new(false),
             building_fns: std::cell::RefCell::new(std::collections::HashSet::new()),
             referenced_building: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_cell_captures: program.iter().map(|f| f.cell_captures.clone()).collect(),
@@ -3633,8 +4015,8 @@ impl Js {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(SPEC_WEIGHT_BUDGET),
             intrinsics: Vec::new(),
-            facts_off: std::env::var_os("PE_NO_FACTS").is_some(),
-            choices_off: std::env::var_os("PE_NO_CHOICES").is_some(),
+            facts_off: env_flag!("PE_NO_FACTS"),
+            choices_off: env_flag!("PE_NO_CHOICES"),
             declared_types: std::cell::RefCell::new(HashMap::new()),
             pending_fixed: std::cell::RefCell::new(HashMap::new()),
             pending_info: std::cell::RefCell::new(HashMap::new()),
@@ -3648,7 +4030,7 @@ impl Js {
             branched_contexts: std::cell::RefCell::new(std::collections::HashSet::new()),
             dup_counts: std::cell::RefCell::new(HashMap::new()),
             escape_at_creation: std::cell::RefCell::new(std::collections::HashSet::new()),
-            force_escape_all: std::cell::Cell::new(std::env::var_os("FORCE_ESCAPE_ALL").is_some()),
+            force_escape_all: std::cell::Cell::new(env_flag!("FORCE_ESCAPE_ALL")),
         }
     }
 
@@ -3728,7 +4110,7 @@ impl Js {
     /// and every residual function.
     /// (`PE_NO_CLEANUP` skips it, to debug the raw residual.)
     pub fn coalesce(&self, main: &mut Program<Op, Cond>) {
-        if std::env::var_os("PE_NO_CLEANUP").is_some() {
+        if env_flag!("PE_NO_CLEANUP") {
             return;
         }
         let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -3810,7 +4192,7 @@ impl Js {
             .iter()
             .map(|c| matches!(c, Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null).then(|| c.clone()))
             .collect();
-        if !once || statics.iter().all(|s| s.is_none()) || std::env::var_os("PE_NO_CAPTURE_VARIANTS").is_some() {
+        if !once || statics.iter().all(|s| s.is_none()) || env_flag!("PE_NO_CAPTURE_VARIANTS") {
             return self.residual_fn_for(fid);
         }
         let key = (fid, statics.clone());
@@ -3893,7 +4275,7 @@ impl Js {
                 branched: false,
                 yields: 0,
                 // A residual function's parameters are all dynamic.
-                entry_skel: vec![Skel::Dyn; nparams + self.ncaptured[fid]],
+                entry_skel: vec![Skel::Dyn; nparams + self.ncaptured[fid]].into(),
                 // A derived constructor has no `this` until its `super(...)`.
                 this: if matches!(self.fn_kinds[fid], FnKind::ClassCtor { derived: true }) {
                     Abs::Undef
@@ -3902,8 +4284,8 @@ impl Js {
                 },
                 ret: RetMode::Value,
                 // The runtime `new.target` meta-property.
-                new_target: Abs::Dyn(RExpr::Global("new.target".to_string())),
-                generator: Abs::Undef,
+                new_target: std::rc::Rc::new(Abs::Dyn(RExpr::Global("new.target".to_string()))),
+                generator: rc_undef(),
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -3932,7 +4314,7 @@ impl Js {
         let saved_try_stack = std::mem::take(&mut *self.residual_try_stack.borrow_mut());
         let saved_resid = self.in_residual_body.replace(true);
         self.building_fns.borrow_mut().insert(rfid);
-        let body = crate::engine::specialize(self, start);
+        let body = self.specialize_nested(start);
         self.building_fns.borrow_mut().remove(&rfid);
         self.in_residual_body.set(saved_resid);
         self.probing.set(saved_probing);
@@ -3942,7 +4324,7 @@ impl Js {
         *self.residual_try_stack.borrow_mut() = saved_try_stack;
         // The captures its body never reads are not passed to it (unless a
         // closure of it was made while it was being built, with them all).
-        if ncap > 0 && self.args_var(fid, rfid).is_none() && !self.referenced_building.borrow().contains(&rfid) && std::env::var_os("PE_KEEP_CAPTURES").is_none() {
+        if ncap > 0 && self.args_var(fid, rfid).is_none() && !self.referenced_building.borrow().contains(&rfid) && !env_flag!("PE_KEEP_CAPTURES") {
             let used = crate::inline::used_vars(&body);
             let keep: Vec<bool> = (0..ncap).map(|i| used.contains(&Js::residual_cap_var(rfid, i))).collect();
             if keep.iter().any(|k| !k) {
@@ -4021,11 +4403,11 @@ impl Js {
                 dyn_ctl: false,
                 branched: false,
                 yields: 0,
-                entry_skel: vec![Skel::Dyn; nslots + nostack],
+                entry_skel: vec![Skel::Dyn; nslots + nostack].into(),
                 this: Abs::Dyn(RExpr::This),
                 ret: RetMode::Value,
-                new_target: Abs::Undef,
-                generator: Abs::Undef,
+                new_target: rc_undef(),
+                generator: rc_undef(),
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -4044,7 +4426,7 @@ impl Js {
         let saved_halt = std::mem::take(&mut *self.halt_at.borrow_mut());
         let saved_try_stack = std::mem::take(&mut *self.residual_try_stack.borrow_mut());
         let saved_resid = self.in_residual_body.replace(true);
-        let mut body = crate::engine::specialize(self, start);
+        let mut body = self.specialize_nested(start);
         self.in_residual_body.set(saved_resid);
         self.probing.set(saved_probing);
         self.try_taint.set(saved_taint);
@@ -4197,7 +4579,7 @@ impl Js {
             attrs: WRITABLE | CONFIGURABLE,
         });
         if strict {
-            let t = Abs::Ref(s.alloc(HeapObj::Builtin { kind: "%ThrowTypeError%".into(), data: vec![] }));
+            let t = Abs::Ref(s.alloc(HeapObj::Builtin { kind: "%ThrowTypeError%".into(), data: vec![].into() }));
             props.push(Prop { key: "callee".into(), val: PVal::Accessor { get: t.clone(), set: t }, attrs: 0 });
         } else {
             props.push(Prop { key: "callee".into(), val: PVal::Data(callee.clone()), attrs: WRITABLE | CONFIGURABLE });
@@ -4308,11 +4690,11 @@ impl Js {
                 dyn_ctl: false,
                 branched: false,
                 yields: 0,
-                entry_skel: Vec::new(),
+                entry_skel: Vec::new().into(),
                 this: Abs::Dyn(RExpr::This),
                 ret: RetMode::Value,
-                new_target: Abs::Undef,
-                generator: Abs::Undef,
+                new_target: rc_undef(),
+                generator: rc_undef(),
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -4343,6 +4725,21 @@ impl Js {
         }
     }
 
+    /// (Sizes of the specializer's values, for `SIZE_DEBUG`.)
+    pub fn print_sizes() {
+        eprintln!(
+            "[SIZE] Abs={} RExpr={} HeapObj={} BData={} Frame={} State={} Prop={} imVector={}",
+            std::mem::size_of::<Abs>(),
+            std::mem::size_of::<RExpr>(),
+            std::mem::size_of::<HeapObj>(),
+            std::mem::size_of::<BData>(),
+            std::mem::size_of::<Frame>(),
+            std::mem::size_of::<State>(),
+            std::mem::size_of::<Prop>(),
+            std::mem::size_of::<im::Vector<Abs>>()
+        );
+    }
+
     pub fn input_var(&self) -> usize {
         0
     }
@@ -4368,6 +4765,9 @@ impl Js {
     /// cannot break correctness; the loop runs to a fixpoint because escaping one
     /// object can reveal another that only duplicated behind it.
     pub fn specialize_program(&self) -> Program<Op, Cond> {
+        if env_flag!("SIZE_DEBUG") {
+            Js::print_sizes();
+        }
         // A hard cap so a pathological non-converging program fails loudly rather
         // than looping forever; in practice one or two passes suffice.
         const MAX_PASSES: usize = 16;
@@ -4393,7 +4793,7 @@ impl Js {
                     }
                 }
             }
-            if std::env::var_os("DUP_DEBUG").is_some() {
+            if env_flag!("DUP_DEBUG") {
                 let counts = self.dup_counts.borrow();
                 let mx = counts.values().copied().max().unwrap_or(0);
                 let ndup = counts.values().filter(|&&c| c >= 2).count();
@@ -4416,7 +4816,7 @@ impl Js {
                 // calls, relying on these: see `pure_builtin_call`.)
                 assumed.insert("Date".to_string());
                 assumed.insert("Math".to_string());
-                if std::env::var_os("PRISTINE_DEBUG").is_some() {
+                if env_flag!("PRISTINE_DEBUG") {
                     eprintln!("[PRISTINE] assumed={assumed:?} written={:?} wild={}", w.names, w.wild);
                 }
                 if w.wild && !assumed.is_empty() && !self.all_unpristine.get() {
@@ -5210,24 +5610,31 @@ pub fn throws_by_types(e: &RExpr) -> bool {
 /// whose type is not known, which can throw (a Symbol, a BigInt mixed with a
 /// Number) or run user code (an object's `valueOf`)?
 pub fn converts_unknown(e: &RExpr) -> bool {
-    let unknown = |x: &RExpr| !matches!(rexpr_typeof(x), Some("number" | "string" | "boolean" | "undefined"));
-    let here = match e {
-        RExpr::Bin(op, a, b) => !matches!(op, Bop::Eq | Bop::Ne) && (unknown(a) || unknown(b)),
-        RExpr::Opaque(op, args) => {
-            !matches!(op.as_str(), "!" | "typeof" | "void" | "?:" | "&&" | "||" | "??" | "," | "in" | "instanceof" | "==" | "!=")
-                && args.iter().any(|a| unknown(a))
-                || (matches!(op.as_str(), "==" | "!=") && args.iter().any(|a| unknown(a)) && !args.iter().any(|a| matches!(a, RExpr::Null | RExpr::Undef)))
-        }
-        _ => false,
-    };
-    if here {
-        return true;
-    }
+    converts_unknown_typed(e).0
+}
+
+/// `(converts_unknown(e), rexpr_typeof(e))` in one pass.
+fn converts_unknown_typed(e: &RExpr) -> (bool, Option<&'static str>) {
+    let unknown = |t: Option<&str>| !matches!(t, Some("number" | "string" | "boolean" | "undefined"));
     match e {
-        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => converts_unknown(a) || converts_unknown(b),
-        RExpr::Opaque(_, xs) | RExpr::ArrayLit(xs) => xs.iter().any(converts_unknown),
-        RExpr::Get(o, _) => converts_unknown(o),
-        _ => false,
+        RExpr::Bin(op, a, b) => {
+            let ((ca, ta), (cb, tb)) = (converts_unknown_typed(a), converts_unknown_typed(b));
+            let here = !matches!(op, Bop::Eq | Bop::Ne) && (unknown(ta) || unknown(tb));
+            (here || ca || cb, typeof_from(e, ta, tb))
+        }
+        RExpr::Opaque(op, args) => {
+            let typed: Vec<(bool, Option<&'static str>)> = args.iter().map(converts_unknown_typed).collect();
+            let any_unknown = typed.iter().any(|x| unknown(x.1));
+            let here = !matches!(op.as_str(), "!" | "typeof" | "void" | "?:" | "&&" | "||" | "??" | "," | "in" | "instanceof" | "==" | "!=")
+                && any_unknown
+                || (matches!(op.as_str(), "==" | "!=") && any_unknown && !args.iter().any(|a| matches!(a, RExpr::Null | RExpr::Undef)));
+            let t = |i: usize| typed.get(i).and_then(|x| x.1);
+            (here || typed.iter().any(|x| x.0), typeof_from(e, t(0), t(1)))
+        }
+        RExpr::Index(a, b) => (converts_unknown_typed(a).0 || converts_unknown_typed(b).0, None),
+        RExpr::ArrayLit(xs) => (xs.iter().any(|x| converts_unknown_typed(x).0), None),
+        RExpr::Get(o, _) => (converts_unknown_typed(o).0, None),
+        e => (false, rexpr_typeof(e)),
     }
 }
 
@@ -5646,7 +6053,7 @@ fn pure_growth(old: &HeapObj, new: &HeapObj) -> bool {
             pa == pb && ca == cb && b.len() > a.len() && a.iter().all(|p| b.contains(p))
         }
         (HeapObj::Builtin { kind: k1, data: a }, HeapObj::Builtin { kind: k2, data: b }) => {
-            k1 == k2 && b.len() > a.len() && b[..a.len()] == a[..]
+            k1 == k2 && b.len() > a.len() && b.slice(0..a.len()) == a.to_vec()
         }
         _ => false,
     }
@@ -5725,7 +6132,7 @@ fn state_reads_var(s: &State, id: usize) -> bool {
     s.frames.iter().any(|f| f.values().any(&reads))
         || s.fns.values().any(&reads)
         || s.globals.values().any(|(v, _)| reads(v))
-        || s.heap.values().any(|o| o.children().into_iter().any(&reads))
+        || s.heap.values().any(|o| !o.holds_no_dyn() && o.children().into_iter().any(&reads))
 }
 
 /// Backward liveness of local slots over each function's bytecode. Slots are
@@ -5866,7 +6273,62 @@ fn compute_recursive(entries: &[usize], code: &[Instr], nfuncs: usize) -> Vec<bo
     rec
 }
 
+/// What the whistle needs of a candidate state alone (see `whistle_given`).
+pub struct JsCandFacts {
+    /// `dynamically_controlled(cand)`.
+    dynamic: bool,
+    /// The data `heap_growth` counts in the candidate's heap: with less
+    /// than `LOOP_GROWTH_LIMIT`, no earlier heap grew by that much into it.
+    data: usize,
+}
+
 impl Client for Js {
+    type CandFacts = JsCandFacts;
+    fn cand_facts(&self, cand: &State) -> JsCandFacts {
+        JsCandFacts { dynamic: self.dynamically_controlled(cand), data: heap_data(&cand.heap) }
+    }
+    fn whistle_given(&self, seen: &State, cand: &State, facts: &JsCandFacts) -> bool {
+        self.whistle_with(seen, cand, facts, true)
+    }
+    /// The activation shape and the static values of the loop guards of its
+    /// function, for a state with no pending join, no handler and no
+    /// `yield` behind it whose guards are all static primitives (`None`
+    /// otherwise). Two such states that differ fire no whistle: a guard
+    /// with two static values is two bounded states (`loop_diverges`: no
+    /// growth, the guard rule), and two values that are not one cannot join
+    /// (`join_mergeable`). (`cand_class` leaves out a candidate that could
+    /// fire otherwise.)
+    fn whistle_class(&self, s: &State) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        if !s.pending_joins.is_empty() || !s.handlers.is_empty() || s.top().yields != 0 {
+            return None;
+        }
+        let f = s.top();
+        let guards = self.fn_guards.get(f.func)?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (s.frames.len(), f.func, f.pc, f.locals.len()).hash(&mut h);
+        for (slot, v) in f.locals.iter().enumerate() {
+            if !guards.get(slot).copied().unwrap_or(false) {
+                continue;
+            }
+            match v {
+                Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => (slot, v).hash(&mut h),
+                _ => return None,
+            }
+        }
+        Some(h.finish())
+    }
+    /// `whistle_class(cand)`, unless it fires against any state (a dynamic
+    /// loop), may have grown enough data since one, or may be a loop only
+    /// its counters change (see `loop_diverges`).
+    fn cand_class(&self, cand: &State, facts: &JsCandFacts) -> Option<u64> {
+        let counters = self.loop_counters.get(cand.top().pc).is_some_and(|c| !c.is_empty());
+        if facts.dynamic || facts.data >= LOOP_GROWTH_LIMIT || (cand.branched_since_head && counters) {
+            return None;
+        }
+        self.whistle_class(cand)
+    }
+
     type State = State;
     type Key = State;
     type Point = Vec<usize>;
@@ -5893,8 +6355,17 @@ impl Client for Js {
         // Facts follow the ops each step emits (an assigned variable's value
         // is its expression's) and the branch each arm took.
         let n0 = out.len();
+        // (A straight-line probe stops all its paths once one branched.)
+        if self.straight_probe.get() && self.straight_failed.get() {
+            return Step::Halt;
+        }
         self.guard_choices(s, out);
-        match self.step_inner(s, out, at_entry) {
+        let r = self.step_inner(s, out, at_entry);
+        if self.straight_probe.get() && matches!(r, Step::Branch { .. }) {
+            self.straight_failed.set(true);
+            return Step::Halt;
+        }
+        match r {
             Step::Continue => {
                 self.track_defs(s, &out[n0..]);
                 Step::Continue
@@ -5908,7 +6379,7 @@ impl Client for Js {
                 self.track_defs(&mut t, &out[n0..]);
                 self.track_defs(&mut f, &out[n0..]);
                 let Cond::Falsy(r) = &cond;
-                if !self.facts_off && std::env::var_os("PE_NO_LEARN").is_none() {
+                if !self.facts_off && !env_flag!("PE_NO_LEARN") {
                     crate::facts::learn(&mut t.facts, r, false, TYPED_INTRINSICS);
                     crate::facts::learn(&mut f.facts, r, true, TYPED_INTRINSICS);
                 }
@@ -5930,25 +6401,34 @@ impl Client for Js {
         // (A loop that went around a runtime `yield` since `seen` continues
         // only if the consumer resumes it: runtime control, like a dynamic
         // condition.)
-        let yielded = seen.frames.len() == cand.frames.len() && seen.top().yields != cand.top().yields;
-        let fired = seen != cand && (yielded || self.dynamically_controlled(cand) || self.loop_diverges(seen, cand) || self.join_mergeable(seen, cand));
-        if fired && std::env::var_os("FACTS_DEBUG").is_some() {
-            eprintln!("[FACTS] pc={} same_but_facts={} seen={:?}\n        cand={:?}", cand.top().pc, same_but_facts(seen, cand), seen.facts, cand.facts);
-        }
-        if fired && std::env::var_os("WHISTLE_DEBUG").is_some() {
-            eprintln!(
-                "[WHISTLE] pc={} dyn_ctl={} diverges={} instr={:?}",
-                cand.top().pc,
-                self.dynamically_controlled(cand),
-                self.loop_diverges(seen, cand),
-                self.code.get(cand.top().pc)
-            );
-        }
-        fired
+        let facts = self.cand_facts(cand);
+        self.whistle_with(seen, cand, &facts, false)
     }
 
     fn generalize(&self, seen: &State, from: &State, out: &mut Vec<Op>) -> State {
         self.generalize_inner(seen, from, out)
+    }
+}
+
+impl Js {
+    /// `whistle(seen, cand)`, given what it needs of `cand` alone (and,
+    /// with `differ`, that the two differ).
+    fn whistle_with(&self, seen: &State, cand: &State, facts: &JsCandFacts, differ: bool) -> bool {
+        let yielded = seen.frames.len() == cand.frames.len() && seen.top().yields != cand.top().yields;
+        let fired = (differ || seen != cand) && (yielded || facts.dynamic || self.loop_diverges(seen, cand, facts.data) || self.join_mergeable(seen, cand));
+        if fired && env_flag!("FACTS_DEBUG") {
+            eprintln!("[FACTS] pc={} same_but_facts={} seen={:?}\n        cand={:?}", cand.top().pc, same_but_facts(seen, cand), seen.facts, cand.facts);
+        }
+        if fired && env_flag!("WHISTLE_DEBUG") {
+            eprintln!(
+                "[WHISTLE] pc={} dyn_ctl={} diverges={} instr={:?}",
+                cand.top().pc,
+                self.dynamically_controlled(cand),
+                self.loop_diverges(seen, cand, facts.data),
+                self.code.get(cand.top().pc)
+            );
+        }
+        fired
     }
 }
 
@@ -5963,13 +6443,13 @@ impl Js {
         self.spec_steps.set(self.spec_steps.get() + 1);
         if at_entry {
             self.spec_blocks.set(self.spec_blocks.get() + 1);
-            if std::env::var_os("BUDGET_DEBUG").is_some() {
+            if env_flag!("BUDGET_DEBUG") {
                 *self.block_hist.borrow_mut().entry((s.top().func, s.top().pc)).or_insert(0) += 1;
             }
             let accum = self.spec_weight.get() + s.weight();
             self.spec_weight.set(accum);
             if accum > self.spec_budget {
-                if std::env::var_os("BUDGET_DEBUG").is_some() {
+                if env_flag!("BUDGET_DEBUG") {
                     let names: Vec<String> = s.frames.iter().map(|f| format!("{}{}", self.names[f.func], if f.dyn_ctl { "*" } else { "" })).collect();
                     eprintln!("[BUDGET] depth={} frames: {}", s.frames.len(), names.join(" > "));
                     for f in s.frames.iter().rev().take(6) {
@@ -6029,7 +6509,7 @@ impl Js {
                 return Step::Halt;
             }
         }
-        if std::env::var("JS_TRACE").is_ok() {
+        if env_flag!("JS_TRACE") {
             use std::sync::atomic::{AtomicU64, Ordering};
             static N: AtomicU64 = AtomicU64::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
@@ -6132,7 +6612,7 @@ impl Js {
 
                 let r = s.alloc(HeapObj::Builtin {
                     kind: "RegExp".into(),
-                    data: vec![Abs::Str(source.clone()), Abs::Str(flags.clone()), Abs::Num(JsNum::int(0))],
+                    data: vec![Abs::Str(source.clone()), Abs::Str(flags.clone()), Abs::Num(JsNum::int(0))].into(),
                 });
                 self.creation_pc.borrow_mut().insert(r, pc);
                 self.push(s, Abs::Ref(r))
@@ -6163,7 +6643,7 @@ impl Js {
                 let v = s.top_mut().ostack.pop().unwrap();
                 // In a residual generator function's own body: a runtime
                 // `yield` (the consumer runs, then resumes with a value).
-                if s.top().generator == Abs::Undef && s.frames.len() == 1 && self.in_residual_body.get() {
+                if s.top().generator == rc_undef() && s.frames.len() == 1 && self.in_residual_body.get() {
                     self.sync_globals(s, true, out);
                     self.forbid_residual_in_try(s, "a yield");
                     self.freeze_before_opaque_call(s, pc, out);
@@ -6176,7 +6656,7 @@ impl Js {
                     s.top_mut().yields += 1;
                     return self.push(s, Abs::Dyn(RExpr::Var(dst)));
                 }
-                let Abs::Ref(g) = s.top().generator.clone() else {
+                let Abs::Ref(g) = (*s.top().generator).clone() else {
                     panic!("`yield` outside a running generator activation");
                 };
                 let depth = s.frames.len();
@@ -6187,7 +6667,7 @@ impl Js {
                 // (resuming after the `yield`, where `next(v)` pushes `v`).
                 let mut f = s.frames.pop().unwrap();
                 f.pc += 1;
-                f.generator = Abs::Undef;
+                f.generator = rc_undef();
                 if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(&g) {
                     *frame = Some(Box::new(f));
                     *state = GEN_SUSPENDED;
@@ -6514,7 +6994,7 @@ impl Js {
                         && MODELED_OBJECT_PROTO_METHODS.contains(&k.as_str())
                         && self.pristine("Object")
                     {
-                        let b = s.alloc(HeapObj::Builtin { kind: format!("Object.prototype.{k}"), data: vec![] });
+                        let b = s.alloc(HeapObj::Builtin { kind: format!("Object.prototype.{k}"), data: vec![].into() });
                         return self.push(s, Abs::Ref(b));
                     }
                 }
@@ -6522,7 +7002,7 @@ impl Js {
                 if let Abs::Ref(a) = &o {
                     if let HeapObj::Builtin { kind, .. } = &s.heap[a] {
                         if intrinsic_method_expr(kind).is_some() && (k == "call" || k == "apply") && self.pristine("Function") {
-                            let b = s.alloc(HeapObj::Builtin { kind: format!("Function.prototype.{k}"), data: vec![] });
+                            let b = s.alloc(HeapObj::Builtin { kind: format!("Function.prototype.{k}"), data: vec![].into() });
                             return self.push(s, Abs::Ref(b));
                         }
                         // Any other property of an intrinsic function value
@@ -6550,7 +7030,7 @@ impl Js {
                         HeapObj::Choice { .. } | HeapObj::Log { .. } => true,
                         // A generator's `next`/`return`/`throw`.
                         HeapObj::Generator { .. } if matches!(k.as_str(), "next" | "return" | "throw") => {
-                            let b = s.alloc(HeapObj::Builtin { kind: format!("Generator.prototype.{k}"), data: vec![] });
+                            let b = s.alloc(HeapObj::Builtin { kind: format!("Generator.prototype.{k}"), data: vec![].into() });
                             return self.push(s, Abs::Ref(b));
                         }
                         HeapObj::Generator { .. } => match lookup_prop(&s.heap, addr, k) {
@@ -6574,7 +7054,7 @@ impl Js {
                             if matches!(k.as_str(), "pop" | "shift") && self.pristine("Array") {
                                 let baddr = s.alloc(HeapObj::Builtin {
                                     kind: format!("Array.{k}"),
-                                    data: vec![Abs::Ref(addr)],
+                                    data: vec![Abs::Ref(addr)].into(),
                                 });
                                 return self.push(s, Abs::Ref(baddr));
                             }
@@ -6593,7 +7073,7 @@ impl Js {
                             // without bound (a specializer running over an
                             // unknown program walks its static tables this way).
                             if self.array_prelude.contains_key(k.as_str()) && self.may_fold_builtins(s) && self.pristine("Array") {
-                                let baddr = s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{k}"), data: vec![] });
+                                let baddr = s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{k}"), data: vec![].into() });
                                 return self.push(s, Abs::Ref(baddr));
                             }
                             k != "length"
@@ -6619,7 +7099,7 @@ impl Js {
                                     return self.push(s, v);
                                 }
                                 if TYPED_ARRAY_METHODS.contains(&k.as_str()) && self.pristine(&ctor) {
-                                    let b = s.alloc(HeapObj::Builtin { kind: format!("TypedArray.prototype.{k}"), data: vec![] });
+                                    let b = s.alloc(HeapObj::Builtin { kind: format!("TypedArray.prototype.{k}"), data: vec![].into() });
                                     return self.push(s, Abs::Ref(b));
                                 }
                                 true
@@ -6658,7 +7138,7 @@ impl Js {
                                 return self.push(s, v);
                             }
                             if matches!(k.as_str(), "exec" | "test") {
-                                let b = s.alloc(HeapObj::Builtin { kind: format!("RegExp.prototype.{k}"), data: vec![] });
+                                let b = s.alloc(HeapObj::Builtin { kind: format!("RegExp.prototype.{k}"), data: vec![].into() });
                                 return self.push(s, Abs::Ref(b));
                             }
                             true
@@ -6667,7 +7147,7 @@ impl Js {
                         HeapObj::Builtin { kind, data } if is_collection(kind) => {
                             let stride = collection_stride(kind);
                             if k == "size" && !kind.starts_with("Weak") {
-                                let n = data.chunks(stride).filter(|c| c[stride - 1] == Abs::Bool(true)).count();
+                                let n = data.chunks(stride).iter().filter(|c| c[stride - 1] == Abs::Bool(true)).count();
                                 return self.push(s, Abs::Num(JsNum::int(n as i64)));
                             }
                             let methods: &[&str] = match kind.as_str() {
@@ -6677,7 +7157,7 @@ impl Js {
                                 _ => &["add", "has", "delete"],
                             };
                             if methods.contains(&k.as_str()) {
-                                let b = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.{k}"), data: vec![] });
+                                let b = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.{k}"), data: vec![].into() });
                                 return self.push(s, Abs::Ref(b));
                             }
                             true
@@ -6686,7 +7166,7 @@ impl Js {
                         // as `this`). Any other member is read at runtime.
                         HeapObj::Builtin { kind, .. } if is_iterator_kind(kind) => {
                             if k == "next" {
-                                let baddr = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.next"), data: vec![] });
+                                let baddr = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.next"), data: vec![].into() });
                                 return self.push(s, Abs::Ref(baddr));
                             }
                             true
@@ -6723,7 +7203,7 @@ impl Js {
                                     };
                                     match kind {
                                         Some(kind) => {
-                                            let b = s.alloc(HeapObj::Builtin { kind, data: vec![] });
+                                            let b = s.alloc(HeapObj::Builtin { kind, data: vec![].into() });
                                             return self.push(s, Abs::Ref(b));
                                         }
                                         None => true,
@@ -6777,7 +7257,7 @@ impl Js {
                     if k == "lastIndex" {
                         if let Some(HeapObj::Builtin { kind, data }) = s.heap.get_mut(addr) {
                             if kind == "RegExp" {
-                                data[2] = v;
+                                data.set(2, v);
                                 return self.advance(s);
                             }
                         }
@@ -6923,7 +7403,7 @@ impl Js {
                         if let Some(cv) = converted {
                             if let Some(k) = n.as_index().filter(|k| *k < len && JsNum::int(*k as i64) == *n) {
                                 if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&buf) {
-                                    data[1 + off + k] = cv;
+                                    data.set(1 + off + k, cv);
                                 }
                             }
                             return self.advance(s);
@@ -7419,18 +7899,18 @@ impl Js {
             }
             Instr::PushNewTarget => {
                 let v = s.top().new_target.clone();
-                self.push(s, v)
+                self.push(s, (*v).clone())
             }
             Instr::GetIter => {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let it = match &v {
                     // (An arguments object's `@@iterator` is `%Array.prototype.values%`.)
                     Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Array(_)) || ta_view(&s.heap, *a).is_some() || is_arguments_obj(&s.heap, *a) => {
-                        Some(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![v.clone(), Abs::Num(JsNum::int(0))] })
+                        Some(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![v.clone(), Abs::Num(JsNum::int(0))].into() })
                     }
                     Abs::Str(_) => Some(HeapObj::Builtin {
                         kind: "StringIterator".into(),
-                        data: vec![v.clone(), Abs::Num(JsNum::int(0)), Abs::Num(JsNum::int(0))],
+                        data: vec![v.clone(), Abs::Num(JsNum::int(0)), Abs::Num(JsNum::int(0))].into(),
                     }),
                     // A Map iterates its entries; a Set its values.
                     Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Builtin { kind, .. } if kind == "Map" || kind == "Set") => {
@@ -7440,7 +7920,7 @@ impl Js {
                         };
                         Some(HeapObj::Builtin {
                             kind: ik.into(),
-                            data: vec![v.clone(), Abs::Num(JsNum::int(0)), Abs::Str(mode.into()), Abs::Num(JsNum::int(0))],
+                            data: vec![v.clone(), Abs::Num(JsNum::int(0)), Abs::Str(mode.into()), Abs::Num(JsNum::int(0))].into(),
                         })
                     }
                     // An iterator (a generator too) is its own iterable.
@@ -7916,7 +8396,7 @@ impl Js {
                         if self.throws(&r) {
                             self.forbid_residual_in_try(s, "a may-throw branch condition");
                         }
-                        if std::env::var_os("DYNBR_DEBUG").is_some() {
+                        if env_flag!("DYNBR_DEBUG") {
                             eprintln!("[DYNBR] {} pc={} cond={:?}", self.names[s.top().func], pc, r);
                         }
                         // Every inlined activation on the stack has now branched
@@ -8017,7 +8497,7 @@ impl Js {
         let slots: Vec<usize> = (0..g.frames[fi].locals.len())
             .filter(|&slot| seen.frames[fi].locals[slot] != from.frames[fi].locals[slot])
             .collect();
-        if std::env::var_os("GENSTATE_DEBUG").is_some() {
+        if env_flag!("GENSTATE_DEBUG") {
             let gs = |st: &State| -> Vec<(usize, u8, Option<usize>)> {
                 st.heap
                     .iter()
@@ -8029,7 +8509,7 @@ impl Js {
             };
             eprintln!("[GENSTATE] pc={} seen={:?} from={:?}", from.frames[from.frames.len() - 1].pc, gs(seen), gs(from));
         }
-        if std::env::var_os("GEN_DEBUG").is_some() {
+        if env_flag!("GEN_DEBUG") {
             eprintln!(
                 "[GEN] pc={} chslots={:?} | from.locals={:?} ostack={} heap={} | seen.locals={:?} sheap={}",
                 from.frames[fi].pc,
@@ -8056,7 +8536,7 @@ impl Js {
                         .map(|a| (a, seen.heap.get(a)))
                         .collect::<Vec<_>>(),
                 );
-                if std::env::var_os("HEAP_DUMP").is_some() {
+                if env_flag!("HEAP_DUMP") {
                     let dump = |label: &str, st: &State| {
                         let fi3 = st.frames.len() - 1;
                         for (slot, v) in st.frames[fi3].locals.iter().enumerate() {
@@ -8081,7 +8561,7 @@ impl Js {
         } else {
             self.heap_field_changes(&seen.heap, &from.heap).map(|(c, _)| c).unwrap_or_default()
         };
-        if std::env::var_os("GEN_DEBUG").is_some() && !fields.is_empty() {
+        if env_flag!("GEN_DEBUG") && !fields.is_empty() {
             for &(addr, idx) in &fields {
                 let get = |h: &Heap| match h.get(&addr) {
                     Some(HeapObj::Array(xs)) => format!("{:?}", xs.get(idx)),
@@ -8105,12 +8585,12 @@ impl Js {
             g.gc();
             for addr in self.heap_shape_changes(&seen.heap, &g.heap) {
                 if g.heap.contains_key(&addr) {
-                    if std::env::var_os("GEN_DEBUG").is_some() {
+                    if env_flag!("GEN_DEBUG") {
                         eprintln!("[GEN-SHAPE] escape @{addr}");
                     }
                     let before = out.len();
                     self.escape(&mut g, addr, &mut std::collections::HashSet::new(), out);
-                    if std::env::var_os("GEN_DEBUG").is_some() {
+                    if env_flag!("GEN_DEBUG") {
                         eprintln!("[GEN-SHAPE] ops {:?} -> locals {:?}", &out[before..], g.frames[fi].locals);
                     }
                 }
@@ -8130,7 +8610,7 @@ impl Js {
     /// assigned variable holds its expression's value; one a residual `try`
     /// may have assigned is no longer known.
     fn track_defs(&self, st: &mut State, ops: &[Op]) {
-        if self.facts_off || std::env::var_os("PE_NO_TRACK").is_some() {
+        if self.facts_off || env_flag!("PE_NO_TRACK") {
             self.pending_fixed.borrow_mut().clear();
             self.pending_info.borrow_mut().clear();
             return;
@@ -8312,7 +8792,7 @@ impl Js {
     /// arm does anything else or takes more than a few steps.
     fn try_if_convert(&self, s: &State, c: &Abs, pc: usize, else_pc: usize, out: &mut Vec<Op>) -> Option<State> {
         const ARM_STEPS: usize = 64;
-        if self.facts_off || self.probing.get() || !s.handlers.is_empty() || std::env::var_os("PE_NO_IFCONV").is_some() {
+        if self.facts_off || self.probing.get() || !s.handlers.is_empty() || env_flag!("PE_NO_IFCONV") {
             return None;
         }
         let (end, _) = self.if_join.get(pc)?.as_ref()?;
@@ -8374,7 +8854,7 @@ impl Js {
                 if st.frames.len() != depth || !(at > pc && at < end) {
                     return false;
                 }
-                if std::env::var_os("IFCONV_TRACE").is_some() {
+                if env_flag!("IFCONV_TRACE") {
                     eprintln!("[IFCONV]   pc={at} depth={} {:?}", st.frames.len(), self.code.get(at));
                 }
                 match self.step(st, &mut ops, at_entry) {
@@ -8386,7 +8866,7 @@ impl Js {
                         at_entry = true;
                     }
                     other => {
-                        if std::env::var_os("IFCONV_DEBUG").is_some() {
+                        if env_flag!("IFCONV_DEBUG") {
                             let kind = match other {
                                 Step::Continue => "continue",
                                 Step::Jump(_) => "jump",
@@ -8402,7 +8882,7 @@ impl Js {
             false
         };
         let base = s.next_addr;
-        let dbg = std::env::var_os("IFCONV_DEBUG").is_some();
+        let dbg = env_flag!("IFCONV_DEBUG");
         let mut st_t = s.clone();
         st_t.top_mut().pc = pc + 1;
         crate::facts::learn(&mut st_t.facts, r, true, self.typed_intrinsics());
@@ -8706,7 +9186,7 @@ impl Js {
             let depth = s.frames.len();
             s.handlers.retain(|h| h.frame_depth < depth);
             let f = s.frames.pop().unwrap();
-            if let Abs::Ref(g) = &f.generator {
+            if let Abs::Ref(g) = &*f.generator {
                 // A generator's `return`: it completes with `{value, done: true}`.
                 if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(g) {
                     *frame = None;
@@ -8807,14 +9287,14 @@ impl Js {
                 esc.push(*a);
             }
         }
-        if std::env::var_os("CHOICE_DEBUG").is_some() && !esc.is_empty() {
+        if env_flag!("CHOICE_DEBUG") && !esc.is_empty() {
             eprintln!("[CHOICE] pc={pc} {instr:?}: escape {esc:?} stack={:?}", s.top().ostack);
         }
         let mut escaped = std::collections::HashSet::new();
         for a in esc {
             self.escape(s, a, &mut escaped, out);
         }
-        if std::env::var_os("CHOICE_DEBUG").is_some() {
+        if env_flag!("CHOICE_DEBUG") {
             eprintln!("[CHOICE]   after: stack={:?}", s.top().ostack);
         }
     }
@@ -8943,7 +9423,7 @@ impl Js {
     fn build_choice_read(&self, s: &mut State, r: ChoiceRead) -> Option<Abs> {
         match r {
             ChoiceRead::Val(v) => Some(v),
-            ChoiceRead::Method(m) => Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{m}"), data: vec![] }))),
+            ChoiceRead::Method(m) => Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{m}"), data: vec![].into() }))),
             ChoiceRead::Pick(c, x, y) => match (*x, *y) {
                 (ChoiceRead::Method(m1), ChoiceRead::Method(m2)) if m1 == m2 => self.build_choice_read(s, ChoiceRead::Method(m1)),
                 (ChoiceRead::Method(_), _) | (_, ChoiceRead::Method(_)) => None,
@@ -9818,7 +10298,7 @@ impl Js {
     /// Used to reject keeping an object static when it (transitively) aliases an
     /// object mutated in the loop (e.g. a closure that captured a mutated array).
     fn heap_touches(
-        heap: &im::OrdMap<usize, HeapObj>,
+        heap: &Heap,
         start: usize,
         targets: &std::collections::HashSet<usize>,
     ) -> bool {
@@ -9878,7 +10358,7 @@ impl Js {
         differs && seen.globals == cand.globals && seen.heap == cand.heap
     }
 
-    fn loop_diverges(&self, seen: &State, cand: &State) -> bool {
+    fn loop_diverges(&self, seen: &State, cand: &State, cand_data: usize) -> bool {
         // Cheap structural checks first; the O(heap) `heap ==` is done LAST.
         if seen.frames.len() != cand.frames.len() {
             return false;
@@ -9894,7 +10374,8 @@ impl Js {
         // when bounded, unrolling it spells the data out element by element
         // in the residual (a 1000-entry table as a 1000-element literal),
         // where the loop itself is a few lines. It runs at runtime.
-        if seen.frames[..fi] == cand.frames[..fi] && heap_growth(&seen.heap, &cand.heap) >= LOOP_GROWTH_LIMIT {
+        // (Growth is at most all the candidate's data: see `heap_data`.)
+        if cand_data >= LOOP_GROWTH_LIMIT && seen.frames[..fi] == cand.frames[..fi] && heap_growth(&seen.heap, &cand.heap) >= LOOP_GROWTH_LIMIT {
             return true;
         }
         if self.counter_only_loop(seen, cand) {
@@ -10722,10 +11203,10 @@ impl Js {
                     Some(v @ (Abs::Str(_) | Abs::Num(_) | Abs::Bool(_) | Abs::Undef | Abs::Null)) => self.to_string_static(s, v)?,
                     _ => return None,
                 };
-                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "StringObject".into(), data: vec![Abs::Str(text)] })))
+                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "StringObject".into(), data: vec![Abs::Str(text)].into() })))
             }
             "TextDecoder" => {
-                let addr = s.alloc(HeapObj::Builtin { kind: "TextDecoder".into(), data: vec![] });
+                let addr = s.alloc(HeapObj::Builtin { kind: "TextDecoder".into(), data: vec![].into() });
                 Some(Abs::Ref(addr))
             }
             // `new Uint8Array(arr | length)` -> a static byte array (modeled as a
@@ -10750,7 +11231,7 @@ impl Js {
                 };
                 let mut data = vec![Abs::Str(String::new())];
                 data.extend(std::iter::repeat_n(Abs::Num(JsNum::int(0)), n));
-                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data })))
+                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data: data.into() })))
             }
             // `new RegExp(pattern, flags)` with static strings (or a RegExp).
             "RegExp" => {
@@ -10770,7 +11251,7 @@ impl Js {
                 }
                 let (Abs::Str(sv), Abs::Str(fv)) = (&src, &flags) else { return None };
                 crate::jsregex::Re::new(sv, fv)?; // an invalid pattern throws at runtime
-                let addr = s.alloc(HeapObj::Builtin { kind: "RegExp".into(), data: vec![src, flags, Abs::Num(JsNum::int(0))] });
+                let addr = s.alloc(HeapObj::Builtin { kind: "RegExp".into(), data: vec![src, flags, Abs::Num(JsNum::int(0))].into() });
                 Some(Abs::Ref(addr))
             }
             // `new Map(entries)` / `new Set(values)` from nothing or a static
@@ -10815,7 +11296,7 @@ impl Js {
                     }
                 }
                 let kind = if weak { format!("Weak{name}") } else { name.to_string() };
-                let addr = s.alloc(HeapObj::Builtin { kind, data });
+                let addr = s.alloc(HeapObj::Builtin { kind, data: data.into() });
                 Some(Abs::Ref(addr))
             }
             _ => None,
@@ -10828,10 +11309,10 @@ impl Js {
         let n = elems.len();
         let mut data = vec![Abs::Str(ctor.to_string())];
         data.extend(elems);
-        let buf = s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data });
+        let buf = s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data: data.into() });
         let view = s.alloc(HeapObj::Builtin {
             kind: "TypedArray".into(),
-            data: vec![Abs::Str(ctor.to_string()), Abs::Ref(buf), Abs::Num(JsNum::int(0)), Abs::Num(JsNum::int(n as i64))],
+            data: vec![Abs::Str(ctor.to_string()), Abs::Ref(buf), Abs::Num(JsNum::int(0)), Abs::Num(JsNum::int(n as i64))].into(),
         });
         Abs::Ref(view)
     }
@@ -10854,7 +11335,7 @@ impl Js {
                     HeapObj::Builtin { kind, .. } if kind == "TypedArray" => {
                         let (_, buf, off, len) = ta_view(&s.heap, a)?;
                         let HeapObj::Builtin { data, .. } = &s.heap[&buf] else { return None };
-                        data[1 + off..1 + off + len].to_vec()
+                        data.slice(1 + off..1 + off + len)
                     }
                     HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
                         // A view of an existing buffer.
@@ -10869,7 +11350,7 @@ impl Js {
                             let n = bytes / bpe;
                             let mut nd = vec![Abs::Str(ctor.to_string())];
                             nd.extend(std::iter::repeat_n(Abs::Num(JsNum::int(0)), n));
-                            *s.heap.get_mut(&a).unwrap() = HeapObj::Builtin { kind: "ArrayBuffer".into(), data: nd };
+                            *s.heap.get_mut(&a).unwrap() = HeapObj::Builtin { kind: "ArrayBuffer".into(), data: nd.into() };
                             n
                         } else if ek == ctor {
                             bytes
@@ -10892,7 +11373,7 @@ impl Js {
                         };
                         let view = s.alloc(HeapObj::Builtin {
                             kind: "TypedArray".into(),
-                            data: vec![Abs::Str(ctor.to_string()), Abs::Ref(a), Abs::Num(JsNum::int(off as i64)), Abs::Num(JsNum::int(len as i64))],
+                            data: vec![Abs::Str(ctor.to_string()), Abs::Ref(a), Abs::Num(JsNum::int(off as i64)), Abs::Num(JsNum::int(len as i64))].into(),
                         });
                         return Some(Abs::Ref(view));
                     }
@@ -10929,11 +11410,11 @@ impl Js {
         };
         let elems = |s: &State| -> Vec<Abs> {
             let HeapObj::Builtin { data, .. } = &s.heap[&buf] else { unreachable!("a modeled view's buffer") };
-            data[1 + off..1 + off + len].to_vec()
+            data.slice(1 + off..1 + off + len)
         };
         let write = |s: &mut State, k: usize, v: Abs| {
             if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&buf) {
-                data[1 + off + k] = v;
+                data.set(1 + off + k, v);
             }
         };
         match m {
@@ -10943,7 +11424,7 @@ impl Js {
                 let n = e.saturating_sub(b);
                 let view = s.alloc(HeapObj::Builtin {
                     kind: "TypedArray".into(),
-                    data: vec![Abs::Str(ctor.clone()), Abs::Ref(buf), Abs::Num(JsNum::int((off + b) as i64)), Abs::Num(JsNum::int(n as i64))],
+                    data: vec![Abs::Str(ctor.clone()), Abs::Ref(buf), Abs::Num(JsNum::int((off + b) as i64)), Abs::Num(JsNum::int(n as i64))].into(),
                 });
                 self.creation_pc.borrow_mut().insert(view, pc);
                 Some(Abs::Ref(view))
@@ -10984,7 +11465,7 @@ impl Js {
                     HeapObj::Builtin { kind, .. } if kind == "TypedArray" => {
                         let (_, sb, so, sl) = ta_view(&s.heap, src)?;
                         let HeapObj::Builtin { data, .. } = &s.heap[&sb] else { return None };
-                        data[1 + so..1 + so + sl].to_vec()
+                        data.slice(1 + so..1 + so + sl)
                     }
                     _ => return None,
                 };
@@ -11364,7 +11845,7 @@ impl Js {
                     return None;
                 }
                 let HeapObj::Builtin { data, .. } = &s.heap[&buf] else { return None };
-                data[1 + off..1 + off + len].iter().map(|e| match e {
+                data.slice(1 + off..1 + off + len).iter().map(|e| match e {
                     Abs::Num(n) => n.as_index().and_then(|b| u8::try_from(b).ok()),
                     _ => None,
                 }).collect()
@@ -11710,7 +12191,7 @@ impl Js {
                             // Resume the activation; `next(v)` makes the paused
                             // `yield` evaluate to `v`, `throw(e)` throws there.
                             let mut f = *frame.expect("a suspended generator has its activation");
-                            f.generator = Abs::Ref(g);
+                            f.generator = std::rc::Rc::new(Abs::Ref(g));
                             f.ret = ret;
                             if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(&g) {
                                 *frame = None;
@@ -11869,7 +12350,7 @@ impl Js {
                 // Static inputs: fold to a constant. Otherwise residualize the
                 // built-in as a runtime call (e.g. `new TextDecoder().decode(x)`),
                 // so a dynamic argument is handled rather than rejected.
-                if let Some(v) = self.try_builtin_method(&kind, &data, &args, s) {
+                if let Some(v) = self.try_builtin_method(&kind, &data.to_vec(), &args, s) {
                     s.top_mut().pc += 1;
                     s.top_mut().ostack.push(v);
                     return Step::Continue;
@@ -12087,7 +12568,7 @@ impl Js {
                 // effect; only the throw-into-the-catch concern is waived.
                 let nonthrow = matches!(&callee, Abs::Dyn(e) if self.call_nonthrowing(s, e, &args));
                 let symbol_call = matches!(&callee, Abs::Dyn(e) if self.is_symbol_call(e, &args)) && this == Abs::Undef;
-                if std::env::var_os("CALL_DEBUG").is_some() && !s.handlers.is_empty() && !nonthrow {
+                if env_flag!("CALL_DEBUG") && !s.handlers.is_empty() && !nonthrow {
                     eprintln!("[CALL] pc={pc} nonthrow={nonthrow} callee={:?} nargs={}", callee, args.len());
                 }
                 if !nonthrow {
@@ -12215,12 +12696,12 @@ impl Js {
         // unbounded. A context whose inlining folded to straight-line code
         // keeps being inlined: there is nothing to share.
         let dynamic_recursion = dynamic_recursion
-            || (s.top().dyn_ctl && !context.is_empty() && self.branched_contexts.borrow().contains(&(fid, now.clone())))
+            || (s.top().dyn_ctl && !context.is_empty() && self.branched_contexts.borrow().contains(&(fid, std::rc::Rc::from(now.as_slice()))))
             // Static recursion deeper than the inliner goes (it may terminate
             // deeper, or never: either way the runtime does what the original
             // does) continues as a runtime call.
             || s.frames.len() >= MAX_DEPTH;
-        if dynamic_recursion && std::env::var_os("RESID_DEBUG").is_some() {
+        if dynamic_recursion && env_flag!("RESID_DEBUG") {
             eprintln!("[RESID] {} depth={}", self.names[fid], s.frames.len());
         }
         // An async function's body runs partly after the script (its awaits
@@ -12311,7 +12792,7 @@ impl Js {
                 locals[aslot] = Abs::Ref(addr);
             }
         }
-        let entry_skel = now;
+        let entry_skel: std::rc::Rc<[Skel]> = now.into();
         // Only the declared parameters bind to slots; any extra arguments are
         // reachable solely through `arguments` (and must not clobber locals or
         // the `arguments` slot).
@@ -12340,8 +12821,8 @@ impl Js {
                 entry_skel,
                 this,
                 ret: RetMode::Value,
-                new_target: Abs::Undef,
-                generator: Abs::Undef,
+                new_target: rc_undef(),
+                generator: rc_undef(),
             };
             let g = s.alloc(HeapObj::Generator { frame: Some(Box::new(frame)), state: GEN_START, func: fid });
             self.creation_pc.borrow_mut().insert(g, pc);
@@ -12359,8 +12840,8 @@ impl Js {
             entry_skel,
             this,
             ret,
-            new_target,
-            generator: Abs::Undef,
+            new_target: std::rc::Rc::new(new_target),
+            generator: rc_undef(),
         });
         Step::Continue
     }
@@ -12837,24 +13318,24 @@ impl Js {
         let HeapObj::Builtin { data, .. } = s.heap[&recv].clone() else { return None };
         let stride = collection_stride(kind);
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Abs::Undef);
-        let set_data = |s: &mut State, d: Vec<Abs>| {
+        let set_data = |s: &mut State, d: BData| {
             if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&recv) {
                 *data = d;
             }
         };
         match m {
-            "get" => Some(match collection_find(kind, &data, &arg(0))? {
+            "get" => Some(match collection_find(kind, &data.to_vec(), &arg(0))? {
                 Some(i) => data[i + 1].clone(),
                 None => Abs::Undef,
             }),
-            "has" => Some(Abs::Bool(collection_find(kind, &data, &arg(0))?.is_some())),
+            "has" => Some(Abs::Bool(collection_find(kind, &data.to_vec(), &arg(0))?.is_some())),
             "set" | "add" => {
                 let k = collection_key(arg(0));
                 let mut d = data.clone();
-                match collection_find(kind, &d, &k)? {
+                match collection_find(kind, &d.to_vec(), &k)? {
                     Some(i) => {
                         if kind == "Map" {
-                            d[i + 1] = arg(1);
+                            d.set(i + 1, arg(1));
                         }
                     }
                     None => {
@@ -12870,9 +13351,9 @@ impl Js {
             }
             "delete" => {
                 let mut d = data.clone();
-                match collection_find(kind, &d, &arg(0))? {
+                match collection_find(kind, &d.to_vec(), &arg(0))? {
                     Some(i) => {
-                        d[i + stride - 1] = Abs::Bool(false);
+                        d.set(i + stride - 1, Abs::Bool(false));
                         set_data(s, d);
                         Some(Abs::Bool(true))
                     }
@@ -12881,8 +13362,8 @@ impl Js {
             }
             "clear" => {
                 let mut d = data.clone();
-                for c in d.chunks_mut(stride) {
-                    c[stride - 1] = Abs::Bool(false);
+                for i in (0..d.len()).step_by(stride) {
+                    d.set(i + stride - 1, Abs::Bool(false));
                 }
                 set_data(s, d);
                 Some(Abs::Undef)
@@ -12891,7 +13372,7 @@ impl Js {
                 let ik = if kind == "Map" { "MapIterator" } else { "SetIterator" };
                 let it = s.alloc(HeapObj::Builtin {
                     kind: ik.into(),
-                    data: vec![Abs::Ref(recv), Abs::Num(JsNum::int(0)), Abs::Str(m.into()), Abs::Num(JsNum::int(0))],
+                    data: vec![Abs::Ref(recv), Abs::Num(JsNum::int(0)), Abs::Str(m.into()), Abs::Num(JsNum::int(0))].into(),
                 });
                 self.creation_pc.borrow_mut().insert(it, pc);
                 Some(Abs::Ref(it))
@@ -12916,7 +13397,7 @@ impl Js {
 
     fn set_last_index(&self, s: &mut State, re: usize, v: usize) {
         if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&re) {
-            data[2] = Abs::Num(JsNum::int(v as i64));
+            data.set(2, Abs::Num(JsNum::int(v as i64)));
         }
     }
 
@@ -13041,7 +13522,7 @@ impl Js {
                 }
                 let a = s.alloc(HeapObj::Array(ArrayObj::from(results)));
                 self.creation_pc.borrow_mut().insert(a, pc);
-                let it = s.alloc(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![Abs::Ref(a), Abs::Num(JsNum::int(0))] });
+                let it = s.alloc(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![Abs::Ref(a), Abs::Num(JsNum::int(0))].into() });
                 self.creation_pc.borrow_mut().insert(it, pc);
                 Some(Abs::Ref(it))
             }
@@ -13365,6 +13846,23 @@ impl Js {
         if a.frames.len() != b.frames.len() || a.frames.iter().zip(b.frames.iter()).any(|(fa, fb)| fa.func != fb.func || fa.pc != fb.pc) {
             return false;
         }
+        // (With the same pending joins, each way to merge below needs every
+        // local and stack value the same, or a modeled object in one where
+        // the other has it escaped: a cheap test first.)
+        let compat = |x: &Abs, y: &Abs| {
+            x == y
+                || matches!((x, y), (Abs::Ref(r), Abs::Dyn(RExpr::Var(v))) | (Abs::Dyn(RExpr::Var(v)), Abs::Ref(r)) if *v == Js::escape_var(*r))
+        };
+        if a.pending_joins == b.pending_joins
+            && a.frames.iter().zip(b.frames.iter()).any(|(fa, fb)| {
+                fa.locals.len() != fb.locals.len()
+                    || fa.ostack.len() != fb.ostack.len()
+                    || !fa.locals.iter().zip(fb.locals.iter()).all(|(x, y)| compat(x, y))
+                    || !fa.ostack.iter().zip(fb.ostack.iter()).all(|(x, y)| compat(x, y))
+            })
+        {
+            return false;
+        }
         // (Two paths that differ only in what they know merge by keeping
         // the facts both hold: see `generalize`.)
         if same_but_facts(a, b) {
@@ -13395,10 +13893,6 @@ impl Js {
         if a == b {
             return unjoined;
         }
-        let compat = |x: &Abs, y: &Abs| {
-            x == y
-                || matches!((x, y), (Abs::Ref(r), Abs::Dyn(RExpr::Var(v))) | (Abs::Dyn(RExpr::Var(v)), Abs::Ref(r)) if *v == Js::escape_var(*r))
-        };
         for (fa, fb) in a.frames.iter().zip(b.frames.iter()) {
             if fa.locals.len() != fb.locals.len() || fa.ostack.len() != fb.ostack.len() {
                 return false;
@@ -13429,7 +13923,7 @@ impl Js {
         *self.materialized_fids.borrow_mut() = saved_materialized;
         *self.shared_fn_objects.borrow_mut() = saved_shared;
         let (ca, cb) = (canonicalize_state(&ga), canonicalize_state(&gb));
-        if std::env::var_os("JOIN_DEBUG").is_some() && ca != cb {
+        if env_flag!("JOIN_DEBUG") && ca != cb {
             eprintln!("[JOIN-MISS]\n  A={:?}\n  B={:?}", ca, cb);
         }
         ca == cb
@@ -13630,7 +14124,7 @@ impl Js {
     /// `new.target.prototype`; a derived parent binds it with its own `super`.
     fn super_call(&self, s: &mut State, parent: Abs, args: Vec<Abs>, pc: usize, out: &mut Vec<Op>) -> Step<Js> {
         let nt = s.top().new_target.clone();
-        if let (Abs::Ref(paddr), Abs::Ref(ntaddr)) = (&parent, &nt) {
+        if let (Abs::Ref(paddr), Abs::Ref(ntaddr)) = (&parent, &*nt) {
             let (paddr, ntaddr) = (*paddr, *ntaddr);
             if let HeapObj::Closure { fid, known: true, .. } = &s.heap[&paddr] {
                 let kind = self.fn_kinds[*fid];
@@ -13639,7 +14133,7 @@ impl Js {
                     FnKind::ClassCtor { derived: true } => {
                         s.top_mut().ostack.push(parent.clone());
                         s.top_mut().ostack.extend(args);
-                        return self.do_call(s, nargs, pc, out, Abs::Undef, RetMode::SuperConstruct, nt);
+                        return self.do_call(s, nargs, pc, out, Abs::Undef, RetMode::SuperConstruct, (*nt).clone());
                     }
                     FnKind::Normal | FnKind::ClassCtor { derived: false } => {
                         self.ensure_prototype(s, ntaddr);
@@ -13659,7 +14153,7 @@ impl Js {
                         let nt = s.top().new_target.clone();
                         s.top_mut().ostack.push(parent.clone());
                         s.top_mut().ostack.extend(args);
-                        return self.do_call(s, nargs, pc, out, Abs::Ref(obj), RetMode::SuperConstruct, nt);
+                        return self.do_call(s, nargs, pc, out, Abs::Ref(obj), RetMode::SuperConstruct, (*nt).clone());
                     }
                     _ => {}
                 }
@@ -13716,19 +14210,19 @@ impl Js {
                         HeapObj::Builtin { kind, .. } if kind == "TypedArray" => {
                             let (_, buf, off, len) = ta_view(&s.heap, *arr)?;
                             let HeapObj::Builtin { data: bd, .. } = &s.heap[&buf] else { return None };
-                            bd[1 + off..1 + off + len].to_vec()
+                            bd.slice(1 + off..1 + off + len)
                         }
                         _ => return None,
                     };
                     if (i as usize) < xs.len() {
                         let v = xs[i as usize].clone();
                         if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&it) {
-                            data[1] = Abs::Num(JsNum::int(i + 1));
+                            data.set(1, Abs::Num(JsNum::int(i + 1)));
                         }
                         (v, false)
                     } else {
                         if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&it) {
-                            data[1] = Abs::Num(JsNum::int(-1)); // exhausted for good
+                            data.set(1, Abs::Num(JsNum::int(-1))); // exhausted for good
                         }
                         (Abs::Undef, true)
                     }
@@ -13751,8 +14245,8 @@ impl Js {
                 match found {
                     Some(c) => {
                         if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&it) {
-                            data[1] = Abs::Num(JsNum::int((i + c.len_utf16()) as i64));
-                            data[2] = Abs::Num(JsNum::int(n + 1));
+                            data.set(1, Abs::Num(JsNum::int((i + c.len_utf16()) as i64)));
+                            data.set(2, Abs::Num(JsNum::int(n + 1)));
                         }
                         (Abs::Str(c.to_string()), false)
                     }
@@ -13772,7 +14266,7 @@ impl Js {
                 }
                 if i >= cd.len() {
                     if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&it) {
-                        data[1] = Abs::Num(JsNum::int(i as i64));
+                        data.set(1, Abs::Num(JsNum::int(i as i64)));
                     }
                     (Abs::Undef, true)
                 } else {
@@ -13788,8 +14282,8 @@ impl Js {
                         }
                     };
                     if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&it) {
-                        data[1] = Abs::Num(JsNum::int((i + stride) as i64));
-                        data[3] = Abs::Num(JsNum::int(n + 1));
+                        data.set(1, Abs::Num(JsNum::int((i + stride) as i64)));
+                        data.set(3, Abs::Num(JsNum::int(n + 1)));
                     }
                     (value, false)
                 }
@@ -14305,14 +14799,14 @@ impl Js {
             HeapObj::Builtin { kind, data } if is_iterator_kind(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let data_r: Vec<RExpr> = data.iter().map(|d| self.mat_inline(d, heap, out, seen)).collect();
-                out.extend(self.iterator_rebuild(dst, addr, &kind, &data, &data_r));
+                out.extend(self.iterator_rebuild(dst, addr, &kind, &data.to_vec(), &data_r));
             }
             // `new Map([[k, v], ...])` / `new Set([v, ...])` of the live entries.
             HeapObj::Builtin { kind, data } if is_collection(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let stride = collection_stride(&kind);
                 let mut items = Vec::new();
-                for (j, c) in data.chunks(stride).enumerate() {
+                for (j, c) in data.chunks(stride).iter().enumerate() {
                     if c[stride - 1] != Abs::Bool(true) {
                         continue;
                     }
@@ -14345,7 +14839,7 @@ impl Js {
                 out.push(Op::Assign { var: dst, expr: RExpr::Get(Box::new(RExpr::Var(proto)), "next".into()) });
             }
             HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
-                let expr = typed_buffer_expr(data);
+                let expr = typed_buffer_expr(&data.to_vec());
                 out.push(Op::Eval { dst, expr });
             }
             HeapObj::Builtin { kind, data } if kind == "TypedArray" => {
@@ -14358,7 +14852,7 @@ impl Js {
                     // its elements, and the buffer is its `.buffer`.
                     Abs::Ref(buf) if !seen.contains_key(buf) && off == 0 && matches!(&heap[buf], HeapObj::Builtin { data: bd, .. } if bd.len() - 1 == len) => {
                         let HeapObj::Builtin { data: bd, .. } = &heap[buf] else { unreachable!() };
-                        out.push(Op::Eval { dst, expr: typed_array_literal(ctor, &bd[1..]) });
+                        out.push(Op::Eval { dst, expr: typed_array_literal(ctor, &bd.slice(1..bd.len())) });
                         let bvar = Js::escape_var(*buf);
                         seen.insert(*buf, bvar);
                         out.push(Op::Eval { dst: bvar, expr: RExpr::Get(Box::new(RExpr::Var(dst)), "buffer".into()) });
@@ -14455,7 +14949,7 @@ impl Js {
         seen: &mut HashMap<usize, usize>,
     ) -> bool {
         let Some(objs) = self.class_snapshots.borrow().get(&addr).cloned() else {
-            if std::env::var_os("CLASS_DEBUG").is_some() {
+            if env_flag!("CLASS_DEBUG") {
                 eprintln!("[CLASS] fid {fid} @{addr}: no snapshot");
             }
             return false;
@@ -14478,7 +14972,7 @@ impl Js {
         };
         let pending = self.pending_proto.get();
         if !objs.iter().all(|(a, ob)| same(ob, heap.get(a))) || objs.iter().skip(1).any(|(a, _)| seen.contains_key(a) && pending != Some(*a)) {
-            if std::env::var_os("CLASS_DEBUG").is_some() {
+            if env_flag!("CLASS_DEBUG") {
                 for (a, ob) in &objs {
                     if !same(ob, heap.get(a)) {
                         eprintln!("[CLASS] fid {fid}: @{a} changed: {:?}\n   now {:?}", ob, heap.get(a));
@@ -14835,14 +15329,14 @@ impl Js {
             HeapObj::Builtin { kind, data } if is_iterator_kind(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let data_r: Vec<RExpr> = data.iter().map(|d| self.mat_value(d, heap, shells, fills, seen)).collect();
-                fills.extend(self.iterator_rebuild(dst, addr, &kind, &data, &data_r));
+                fills.extend(self.iterator_rebuild(dst, addr, &kind, &data.to_vec(), &data_r));
             }
             // An empty `new Map()` / `new Set()` shell, filled entry by entry.
             HeapObj::Builtin { kind, data } if is_collection(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let stride = collection_stride(&kind);
                 shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(kind.clone())), vec![]) });
-                for (j, c) in data.chunks(stride).enumerate() {
+                for (j, c) in data.chunks(stride).iter().enumerate() {
                     if c[stride - 1] != Abs::Bool(true) {
                         continue;
                     }
@@ -14859,7 +15353,7 @@ impl Js {
                 }
             }
             HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
-                let expr = typed_buffer_expr(data);
+                let expr = typed_buffer_expr(&data.to_vec());
                 shells.push(Op::Eval { dst, expr });
             }
             HeapObj::Builtin { kind, data } if kind == "StringObject" => {
@@ -14875,7 +15369,7 @@ impl Js {
                     // its elements, and the buffer is its `.buffer`.
                     Abs::Ref(buf) if !seen.contains_key(buf) && off == 0 && matches!(&heap[buf], HeapObj::Builtin { data: bd, .. } if bd.len() - 1 == len) => {
                         let HeapObj::Builtin { data: bd, .. } = &heap[buf] else { unreachable!() };
-                        shells.push(Op::Eval { dst, expr: typed_array_literal(ctor, &bd[1..]) });
+                        shells.push(Op::Eval { dst, expr: typed_array_literal(ctor, &bd.slice(1..bd.len())) });
                         let bvar = Js::escape_var(*buf);
                         seen.insert(*buf, bvar);
                         shells.push(Op::Eval { dst: bvar, expr: RExpr::Get(Box::new(RExpr::Var(dst)), "buffer".into()) });
@@ -14977,7 +15471,7 @@ impl Js {
         if escaped.contains(&addr) || s.escaped.contains(&addr) {
             return RExpr::Var(Js::escape_var(addr));
         }
-        if std::env::var_os("ESCAPE_DEBUG").is_some() {
+        if env_flag!("ESCAPE_DEBUG") {
             let pc = s.top().pc;
             let mut reach = std::collections::HashSet::new();
             Js::reachable(&s.heap, addr, &mut reach);
@@ -15244,7 +15738,7 @@ impl Js {
             }
         }
         for (&addr, obj) in s.heap.iter() {
-            if !live.contains(&addr) {
+            if !live.contains(&addr) || obj.holds_no_dyn() {
                 continue;
             }
             let cells: Vec<&Abs> = obj.children();
@@ -15442,7 +15936,7 @@ impl Js {
         }
         let addrs: Vec<usize> = s.heap.keys().copied().collect();
         for a in addrs {
-            let needs = s.heap[&a].children().into_iter().any(|v| matches!(v, Abs::Dyn(e) if !rexpr_is_atom(e) && rexpr_contains(e, reads)));
+            let needs = !s.heap[&a].holds_no_dyn() && s.heap[&a].children().into_iter().any(|v| matches!(v, Abs::Dyn(e) if !rexpr_is_atom(e) && rexpr_contains(e, reads)));
             if needs {
                 let obj = s.heap.get_mut(&a).unwrap();
                 for v in obj.children_mut() {
@@ -15561,7 +16055,7 @@ impl Js {
                 Instr::JmpIfFalsy(_) => {
                     let cond = probe.top().ostack.last().cloned();
                     let dyn_ = cond.as_ref().map(|v| v.is_dynamic()).unwrap_or(true);
-                    if dyn_ && std::env::var_os("LOOP_DEBUG").is_some() {
+                    if dyn_ && env_flag!("LOOP_DEBUG") {
                         eprintln!("[LOOP] head_pc={} cond={:?}", s.top().pc, cond);
                     }
                     return dyn_;
@@ -15650,7 +16144,7 @@ impl Js {
                     mutated_ids.insert(*id);
                 }
             }
-            let disable_inv = std::env::var_os("DISABLE_INV").is_some();
+            let disable_inv = env_flag!("DISABLE_INV");
             // What the loop can reach at all: the objects reachable from the
             // slots it reads, the stack, `this`, the globals and the
             // function objects. An object held only in slots it never reads
@@ -15668,7 +16162,7 @@ impl Js {
                     .map(|(_, v)| v)
                     .chain(f.ostack.iter())
                     .chain(std::iter::once(&f.this))
-                    .chain(std::iter::once(&f.new_target))
+                    .chain(std::iter::once(&*f.new_target))
                     .chain(ns.globals.values().map(|(v, _)| v))
                     .chain(ns.fns.values());
                 for v in roots {
@@ -15685,7 +16179,7 @@ impl Js {
                             _ => unreachable!(),
                         };
                         if !Self::heap_touches(&ns.heap, id, &mutated_ids) {
-                            if std::env::var_os("INV_DEBUG").is_some() {
+                            if env_flag!("INV_DEBUG") {
                                 eprintln!(
                                     "[INV] keep slot {} (id {}) static @loop {} kind={}",
                                     slot,
@@ -15715,7 +16209,7 @@ impl Js {
                 }
             }
             slots.sort_unstable();
-            if std::env::var_os("MAT_DEBUG").is_some() {
+            if env_flag!("MAT_DEBUG") {
                 let fi2 = ns.frames.len() - 1;
                 eprintln!(
                     "[MAT] loophead pc={} heap={} materialize slots={:?} | refslots={:?}",
@@ -16036,7 +16530,7 @@ impl Js {
     fn forbid_residual_in_try(&self, s: &State, _what: &str) {
         if !s.handlers.is_empty() {
             if self.probing.get() {
-                if std::env::var_os("TRY_DEBUG").is_some() && !self.try_taint.get() {
+                if env_flag!("TRY_DEBUG") && !self.try_taint.get() {
                     eprintln!("[TRY] taint pc={} what={_what}", s.top().pc);
                 }
                 self.try_taint.set(true);
@@ -16087,14 +16581,36 @@ impl Js {
         let saved_probing = self.probing.replace(true);
         let saved_taint = self.try_taint.replace(false);
         self.halt_at.borrow_mut().push(resume);
+        // (It stops at the first conditional transfer: one decides it.)
+        let saved_straight = (self.straight_probe.replace(true), self.straight_failed.replace(false));
         let prog = crate::engine::specialize(self, probe);
+        let failed = self.straight_failed.get();
+        self.straight_probe.set(saved_straight.0);
+        self.straight_failed.set(saved_straight.1);
         self.halt_at.borrow_mut().pop();
         self.probing.set(saved_probing);
         self.try_taint.set(saved_taint);
+        if failed {
+            return false;
+        }
         // (Unrolled loop heads are chained blocks: straight-line code is a
         // program without a conditional transfer.)
         let straight = prog.blocks.iter().all(|b| !matches!(b.term, Terminator::Cond { .. }));
+        if env_flag!("PRELUDE_DEBUG") {
+            eprintln!("[PRELUDE] {} blocks={} straight={straight} new_fns={}", self.names[fid], prog.blocks.len(), self.residual_fns.borrow().len() - fns_before);
+        }
         straight && self.residual_fns.borrow().len() == fns_before
+    }
+
+    /// A specialization inside this one (a residual function's body, a
+    /// probe of a `try`): a whole program of its own, which no enclosing
+    /// straight-line probe stops (see `prelude_unfolds`).
+    fn specialize_nested(&self, start: State) -> Program<Op, Cond> {
+        let saved = (self.straight_probe.replace(false), self.straight_failed.replace(false));
+        let prog = crate::engine::specialize(self, start);
+        self.straight_probe.set(saved.0);
+        self.straight_failed.set(saved.1);
+        prog
     }
 
     fn sole_frame_state(&self, s: &State, pc: usize) -> State {
@@ -16136,7 +16652,7 @@ impl Js {
         let saved_probing = self.probing.replace(true);
         let saved_taint = self.try_taint.replace(false);
         self.halt_at.borrow_mut().push(end);
-        let _ = crate::engine::specialize(self, probe);
+        let _ = self.specialize_nested(probe);
         self.halt_at.borrow_mut().pop();
         let folds = !self.try_taint.get();
         self.probing.set(saved_probing);
@@ -16184,7 +16700,7 @@ impl Js {
         let body_pc = s.top().pc + 1;
         let body_state = self.sole_frame_state(s, body_pc);
         self.halt_at.borrow_mut().push(body_end);
-        let body = crate::engine::specialize(self, body_state);
+        let body = self.specialize_nested(body_state);
         self.halt_at.borrow_mut().pop();
         // Catch: the exception is a runtime value bound to a residual variable.
         let ev = Js::exc_var(catch_pc);
@@ -16193,7 +16709,7 @@ impl Js {
             catch_state.frames[0].locals[slot] = Abs::Dyn(RExpr::Var(ev));
         }
         self.halt_at.borrow_mut().push(end);
-        let catch_body = crate::engine::specialize(self, catch_state);
+        let catch_body = self.specialize_nested(catch_state);
         self.halt_at.borrow_mut().pop();
         self.eager_stores.set(prev_eager);
         self.residual_try_stack.borrow_mut().pop();
@@ -16214,11 +16730,11 @@ impl Js {
         let body_pc = s.top().pc + 1;
         let body_state = self.sole_frame_state(s, body_pc);
         self.halt_at.borrow_mut().push(body_end);
-        let body = crate::engine::specialize(self, body_state);
+        let body = self.specialize_nested(body_state);
         self.halt_at.borrow_mut().pop();
         let fin_state = self.sole_frame_state(s, body_end);
         self.halt_at.borrow_mut().push(end);
-        let finally_body = crate::engine::specialize(self, fin_state);
+        let finally_body = self.specialize_nested(fin_state);
         self.halt_at.borrow_mut().pop();
         self.eager_stores.set(prev_eager);
         out.push(Op::Try {
@@ -16923,11 +17439,19 @@ fn canonicalize_state(s: &State) -> State {
             other => other.clone(),
         }
     };
-    let mut new_heap: Heap = im::OrdMap::new();
+    let mut new_heap: Heap = Heap::new();
     for (old, &new) in mapping.iter() {
-        if let Some(obj) = s.heap.get(old) {
-            let nobj = obj.map_children(&remap);
-            new_heap.insert(new, nobj);
+        if let Some(shared) = s.heap.get_shared(old) {
+            // (One the renumbering leaves as it is is shared.)
+            let unchanged = match &**shared {
+                HeapObj::Builtin { data, .. } if !data.has_refs() => true,
+                o => o.children().into_iter().all(|c| remap(c) == *c),
+            };
+            if unchanged {
+                new_heap.insert_shared(new, shared.clone());
+            } else {
+                new_heap.insert(new, shared.map_children(&remap));
+            }
         }
     }
     let new_frames = s
@@ -16944,8 +17468,8 @@ fn canonicalize_state(s: &State) -> State {
             entry_skel: f.entry_skel.clone(),
             this: remap(&f.this),
             ret: f.ret,
-            new_target: remap(&f.new_target),
-            generator: remap(&f.generator),
+            new_target: if remap(&f.new_target) == *f.new_target { f.new_target.clone() } else { std::rc::Rc::new(remap(&f.new_target)) },
+            generator: if remap(&f.generator) == *f.generator { f.generator.clone() } else { std::rc::Rc::new(remap(&f.generator)) },
         })
         .collect();
     State {
@@ -16954,8 +17478,13 @@ fn canonicalize_state(s: &State) -> State {
         next_addr: mapping.len(),
         pending_joins: s.pending_joins.clone(),
         handlers: s.handlers.clone(),
-        fns: s.fns.iter().map(|(f, v)| (*f, remap(v))).collect(),
-        globals: s.globals.iter().map(|(k, (v, d))| (k.clone(), (remap(v), *d))).collect(),
+        // (Shared when the renumbering changes nothing in them.)
+        fns: if s.fns.values().all(|v| remap(v) == *v) { s.fns.clone() } else { s.fns.iter().map(|(f, v)| (*f, remap(v))).collect() },
+        globals: if s.globals.values().all(|(v, _)| remap(v) == *v) {
+            s.globals.clone()
+        } else {
+            s.globals.iter().map(|(k, (v, d))| (k.clone(), (remap(v), *d))).collect()
+        },
         escaped: im::OrdSet::new(),
         branched_since_head: false,
         facts: s.facts.clone(),

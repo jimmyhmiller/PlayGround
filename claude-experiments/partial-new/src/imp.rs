@@ -345,6 +345,9 @@ fn dyn_signature(store: &[AbsVal]) -> Vec<bool> {
 }
 
 impl Client for Imp {
+    type CandFacts = ();
+    fn cand_facts(&self, _cand: &Self::State) {}
+
     type State = State;
     type Key = State; // (pc, full partially-static store)
     type Point = usize; // pc alone

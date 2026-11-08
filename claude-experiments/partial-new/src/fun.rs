@@ -630,6 +630,9 @@ fn patch(i: &mut Instr, target: usize) {
 }
 
 impl Client for Fun {
+    type CandFacts = ();
+    fn cand_facts(&self, _cand: &Self::State) {}
+
     type State = State;
     type Key = State;
     type Point = Vec<usize>;

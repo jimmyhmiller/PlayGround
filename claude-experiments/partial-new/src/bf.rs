@@ -140,6 +140,9 @@ impl Bf {
 }
 
 impl Client for Bf {
+    type CandFacts = ();
+    fn cand_facts(&self, _cand: &Self::State) {}
+
     type State = State;
     type Key = usize; // the program counter alone; keyed states are always flushed
     type Point = usize;
