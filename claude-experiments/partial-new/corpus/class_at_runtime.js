@@ -1,0 +1,61 @@
+// inputs: [0, 1, 7]
+// A class with computed keys, private members or static fields is made
+// from its source where the original makes it: its heritage, keys and
+// static initializers run then, in order, and it sees the enclosing
+// variables it names (ones nothing assigns, already initialized) as their
+// values. One naming a variable not initialized yet is not made this way.
+function main(n) {
+  var log = [];
+  const tag = "t" + n;
+  function key(k) {
+    log.push(k);
+    return k;
+  }
+  class Base {
+    base() {
+      return "base:" + tag;
+    }
+  }
+  const sym = Symbol("s");
+  class Thing extends (n > 3 ? Base : Object) {
+    #secret = n * 2;
+    static count = key("static") && 1;
+    [key("a")]() {
+      return "a" + this.#secret;
+    }
+    get [key("b")]() {
+      return tag;
+    }
+    [sym]() {
+      return "sym";
+    }
+    static {
+      log.push("block");
+    }
+    reveal() {
+      return this.#secret + Thing.count;
+    }
+  }
+  const t = new Thing();
+  var later = makeLater();
+  function makeLater() {
+    class UsesLater {
+      [key("m")]() {
+        return zero.v;
+      }
+    }
+    const zero = { v: 42 };
+    return new UsesLater();
+  }
+  return [
+    log.join("/"),
+    t.a(),
+    t.b,
+    t[sym](),
+    t.reveal(),
+    typeof t.base,
+    later.m(),
+    Object.getOwnPropertyNames(Thing.prototype).join("|"),
+    Thing.name,
+  ].join(",");
+}

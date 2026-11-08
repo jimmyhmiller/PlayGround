@@ -140,6 +140,12 @@ fn needs_directive(src: &FnSource) -> bool {
 /// A name the residual itself defines (`__rf<n>`, `__mk<n>`, its `__pe_`
 /// helpers, a factory's `__this`, a wrapper's `__f`): a global of the same
 /// name would be shadowed.
+/// Whether `n` can be a parameter of a wrapper the residual makes: an
+/// identifier that is no name the residual reserves.
+pub fn is_plain_param_name(n: &str) -> bool {
+    is_identifier(n) && !residual_name(n) && !RESERVED.contains(&n) && !is_reserved_word(n) && n != crate::source_mode::PARENT_PLACEHOLDER
+}
+
 fn residual_name(g: &str) -> bool {
     let numbered = |p: &str| g.strip_prefix(p).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
     numbered("__rf") || numbered("__mk") || g.starts_with("__pe_") || g == "__this" || g == "__f"

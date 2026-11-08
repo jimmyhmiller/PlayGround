@@ -324,6 +324,14 @@ struct FnCtx {
     boxed_set: HashSet<String>,
     /// `return eval(e)` reruns the call at runtime (see `rerun_eval_ok`).
     rerun_eval: bool,
+    /// The names this function's code assigns (`None` before its scope is
+    /// analyzed), and those enclosing functions' code assigns (by name).
+    assigned: Option<HashSet<String>>,
+    outer_assigned: HashSet<String>,
+    /// The bindings (by slot) certainly initialized by now in program
+    /// order: parameters, function declarations, declarations already
+    /// lowered, and captures initialized when the closure was made.
+    initialized: HashSet<usize>,
     /// Of `boxed_set`, the names no code assigns (boxed only to be seen by
     /// a closure made before their initialization): once a `let`/`const`
     /// of one is initialized, its cell is final (`Stmt::FinalCell`).
@@ -486,6 +494,9 @@ impl FnCtx {
             outer_names,
             boxed_set: HashSet::new(),
             rerun_eval: false,
+            assigned: None,
+            outer_assigned: HashSet::new(),
+            initialized: HashSet::new(),
             final_cells: HashSet::new(),
             boxed_params: HashSet::new(),
             hoisted_fns: HashSet::new(),
@@ -779,6 +790,7 @@ impl Compiler {
         is_arrow: bool,
     ) -> R<Vec<Stmt>> {
         let info = scope::analyze(params, scope::Body::Stmts(stmts), is_arrow);
+        ctx.assigned = Some(info.assigned.iter().cloned().collect());
         // Simple parameters bind their argument slot directly; a pattern,
         // default or rest parameter gets an unnamed slot and is bound at
         // entry (its names are then initialized like `var`s).
@@ -983,6 +995,15 @@ impl Compiler {
             }
         }
         body.extend(self.lower_fn_decls(stmts, ctx)?);
+        // (Initialized from here on: the parameters and the function
+        // declarations.)
+        let mut init_names: Vec<String> = params.iter().flat_map(|p| scope::pat_names(p)).collect();
+        init_names.extend(fn_decl_names(stmts));
+        for n in init_names {
+            if let Some(b) = ctx.resolve_binding(&n) {
+                ctx.initialized.insert(b.slot);
+            }
+        }
         if let Some(ci) = ctx.ctor {
             if ci.default_derived {
                 // `constructor(...args) { super(...args); }`
@@ -1735,6 +1756,11 @@ impl Compiler {
     fn lower_class(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx) -> R<Expr> {
         // (Decided in the enclosing scope, before the class's own.)
         let source_globals = self.class_source_globals(class, name, ctx);
+        if source_globals.is_none() {
+            if let Some(e) = self.class_at_runtime(class, name, ctx)? {
+                return Ok(e);
+            }
+        }
         let hint = ctx.name_hint.clone().unwrap_or_default();
         let mut stmts = Vec::new();
         ctx.push();
@@ -2100,6 +2126,140 @@ impl Compiler {
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(class_slot))))
     }
 
+    /// A class the residual cannot make from its source later (see
+    /// `class_source_globals`: it has computed keys, private members, static
+    /// fields or blocks) made from its source here, at runtime, where the
+    /// original makes it: then its heritage, computed keys and static
+    /// initializers run as the original's do. Its heritage and the
+    /// variables of enclosing functions it names (ones no code assigns, so
+    /// their values now are theirs from now on) are passed in:
+    /// `(function (parent, x) { return class extends parent { ... }; })(P, x)`.
+    /// `None` when it has decorators, names `arguments` or an assigned
+    /// variable of an enclosing function, uses `this`, `super`,
+    /// `arguments` or `new.target` in a computed key, or cannot be
+    /// printed as is.
+    fn class_at_runtime(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx) -> R<Option<Expr>> {
+        if std::env::var_os("PE_NO_RUNTIME_CLASS").is_some() || !class.decorators.is_empty() {
+            return Ok(None);
+        }
+        let Some(assigned) = ctx.assigned.clone() else { return Ok(None) };
+        let mut keys: Vec<&ast::Expr> = Vec::new();
+        let mut runs_code = class.super_class.is_some();
+        for m in &class.body {
+            let decorated = match m {
+                ast::ClassMember::Method(m) => {
+                    if let ast::PropName::Computed(c) = &m.key {
+                        keys.push(&c.expr);
+                    }
+                    !m.function.decorators.is_empty()
+                }
+                ast::ClassMember::PrivateMethod(m) => !m.function.decorators.is_empty(),
+                ast::ClassMember::ClassProp(p) => {
+                    if let ast::PropName::Computed(c) = &p.key {
+                        keys.push(&c.expr);
+                    }
+                    runs_code |= p.is_static;
+                    !p.decorators.is_empty()
+                }
+                ast::ClassMember::PrivateProp(p) => {
+                    runs_code |= p.is_static;
+                    !p.decorators.is_empty()
+                }
+                ast::ClassMember::StaticBlock(_) => {
+                    runs_code = true;
+                    false
+                }
+                ast::ClassMember::Constructor(c) => c.params.iter().any(|p| matches!(p, ast::ParamOrTsParamProp::TsParamProp(_))),
+                ast::ClassMember::Empty(_) => false,
+                _ => true,
+            };
+            if decorated {
+                return Ok(None);
+            }
+        }
+        runs_code |= !keys.is_empty();
+        // (A computed key is evaluated in the enclosing function's scope:
+        // its `this`, `arguments`, `super` and `new.target` are not the
+        // wrapper's.)
+        struct OuterScope(bool);
+        impl swc_ecma_visit::Visit for OuterScope {
+            fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+                self.0 = true;
+            }
+            fn visit_super(&mut self, _: &ast::Super) {
+                self.0 = true;
+            }
+            fn visit_meta_prop_expr(&mut self, _: &ast::MetaPropExpr) {
+                self.0 = true;
+            }
+            fn visit_ident(&mut self, i: &ast::Ident) {
+                if &*i.sym == "arguments" {
+                    self.0 = true;
+                }
+            }
+            fn visit_function(&mut self, _: &ast::Function) {}
+            fn visit_class(&mut self, _: &ast::Class) {}
+        }
+        for k in &keys {
+            let mut v = OuterScope(false);
+            swc_ecma_visit::VisitWith::visit_with(*k, &mut v);
+            if v.0 {
+                return Ok(None);
+            }
+        }
+        let mut c = class.clone();
+        let heritage = c.super_class.take();
+        let ident = name.map(|n| ast::Ident::new_no_ctxt(n.into(), Default::default()));
+        let as_expr = ast::Expr::Class(ast::ClassExpr { ident: ident.clone(), class: Box::new(c.clone()) });
+        let ret = ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(as_expr)) });
+        let info = scope::analyze(&[], scope::Body::Stmts(std::slice::from_ref(&ret)), false);
+        let mut locals: Vec<String> = Vec::new();
+        let mut globals = BTreeSet::new();
+        for n in &info.free {
+            if Some(n.as_str()) == name {
+                continue;
+            }
+            let local = ctx.resolve_binding(n).is_some() || ctx.outer_names.contains(n) || self.name_to_fid.contains_key(n);
+            if !local {
+                globals.insert(n.clone());
+                continue;
+            }
+            // (Its value now is its value from now on: nothing assigns it, and
+            // it is initialized.)
+            let initialized = ctx.resolve_binding(n).is_some_and(|b| ctx.initialized.contains(&b.slot));
+            if n == "arguments" || !initialized || assigned.contains(n) || ctx.outer_assigned.contains(n) || !crate::source_mode::is_plain_param_name(n) {
+                return Ok(None);
+            }
+            locals.push(n.clone());
+        }
+        if heritage.is_some() {
+            c.super_class = Some(Box::new(ast::Expr::Ident(ast::Ident::new_no_ctxt(crate::source_mode::PARENT_PLACEHOLDER.into(), Default::default()))));
+        }
+        let hint = ctx.name_hint.clone().unwrap_or_default();
+        let src = FnSource { node: FnNode::Class { class: c, name: ident, hint }, captures: vec![], globals: globals.clone(), strict: true, rerun: false };
+        let Some((before, after)) = crate::source_mode::class_text(&src) else { return Ok(None) };
+        let text = match after {
+            Some(a) => format!("{before}{}{a}", crate::source_mode::PARENT_PLACEHOLDER),
+            None => before,
+        };
+        let mut params = Vec::new();
+        let mut args = Vec::new();
+        if let Some(h) = &heritage {
+            params.push(crate::source_mode::PARENT_PLACEHOLDER.to_string());
+            args.push(self.lower_expr(h, ctx)?);
+        }
+        for n in &locals {
+            params.push(n.clone());
+            args.push(self.lower_expr(&ast::Expr::Ident(ast::Ident::new_no_ctxt(n.as_str().into(), Default::default())), ctx)?);
+        }
+        let globals: Vec<String> = globals.into_iter().collect();
+        if params.is_empty() && !runs_code {
+            return Ok(Some(Expr::Verbatim(text, globals)));
+        }
+        let wrapper = format!("(function ({}) {{\n  return {text};\n}})", params.join(", "));
+        Ok(Some(Expr::Call(Box::new(Expr::Verbatim(wrapper, globals)), args)))
+    }
+
     /// The globals a class names when the residual can make it from its
     /// source: it refers to nothing of the enclosing functions but its
     /// heritage (which the residual supplies), has no private members, no
@@ -2405,6 +2565,7 @@ impl Compiler {
         ctx.rerun_eval = opts.rerun_eval;
         ctx.privates = enclosing.privates.clone();
         ctx.dead = enclosing.dead.clone();
+        ctx.outer_assigned = enclosing.outer_assigned.iter().chain(enclosing.assigned.iter().flatten()).cloned().collect();
         let own_directive = match &body {
             ArrowBody::Block(st) => has_use_strict(st),
             ArrowBody::BlockOwned(st) => has_use_strict(st),
@@ -2419,9 +2580,12 @@ impl Compiler {
                 _ => false,
             };
         for ((name, boxed), mapped) in captures.iter().zip(&capture_mapped) {
-            ctx.declare_boxed(name, *boxed); // captured slots first; cell from enclosing
+            let slot = ctx.declare_boxed(name, *boxed); // captured slots first; cell from enclosing
             if let Some(b) = ctx.scopes.last_mut().unwrap().get_mut(name) {
                 b.mapped = *mapped;
+            }
+            if enclosing.resolve_binding(name).is_some_and(|b| enclosing.initialized.contains(&b.slot)) {
+                ctx.initialized.insert(slot);
             }
         }
         let ncaptured = captures.len();
@@ -2577,6 +2741,9 @@ impl Compiler {
                 let name = c.ident.sym.to_string();
                 let value = self.lower_class(&c.class, Some(&name), ctx)?;
                 self.bind_lexical(&name, value, ctx, out)?;
+                if let Some(b) = ctx.resolve_binding(&name) {
+                    ctx.initialized.insert(b.slot);
+                }
             }
             ast::Stmt::Decl(_) => return Err("unsupported declaration (using/etc.)".into()),
             ast::Stmt::Expr(e) => self.lower_expr_stmt(&e.expr, ctx, out)?,
@@ -2804,6 +2971,20 @@ impl Compiler {
     /// Lower a `var`/`let`/`const` declaration (one or more declarators). `var`
     /// is function-scoped and hoisted; `let`/`const` are block-scoped.
     fn lower_var_decl(&mut self, v: &ast::VarDecl, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
+        self.lower_var_decl_inner(v, ctx, out)?;
+        // (Its bindings are initialized from here on; one without an
+        // initializer holds `undefined`, or a `var` what it held.)
+        for d in &v.decls {
+            for n in scope::pat_names(&d.name) {
+                if let Some(b) = ctx.resolve_binding(&n) {
+                    ctx.initialized.insert(b.slot);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_var_decl_inner(&mut self, v: &ast::VarDecl, ctx: &mut FnCtx, out: &mut Vec<Stmt>) -> R<()> {
         let is_var = matches!(v.kind, ast::VarDeclKind::Var);
         for d in &v.decls {
             if !matches!(d.name, ast::Pat::Ident(_)) {
