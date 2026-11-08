@@ -292,6 +292,8 @@ impl Binding {
 
 /// Per-function lowering state: a lexical stack of name→binding scopes.
 struct FnCtx {
+    /// Lowering a script's top-level code: there `this` is the global object.
+    script_top: bool,
     scopes: Vec<HashMap<String, Binding>>,
     next_slot: usize,
     max_slot: usize,
@@ -453,6 +455,7 @@ impl LiftOpts {
 impl FnCtx {
     fn new(outer_names: HashSet<String>) -> Self {
         FnCtx {
+            script_top: false,
             scopes: vec![HashMap::new()],
             next_slot: 0,
             max_slot: 0,
@@ -676,6 +679,7 @@ impl Compiler {
     /// top-level `var`s and code run in order.
     fn lower_module_main(&mut self, stmts: &[ast::Stmt]) -> R<(usize, usize, (Option<usize>, bool), Vec<Stmt>)> {
         let mut ctx = FnCtx::new(HashSet::new());
+        ctx.script_top = true;
         ctx.strict = self.strict_now;
         // The script's top-level declarations are globals (all but the entry
         // function the residual's `main` stands for).
@@ -831,7 +835,7 @@ impl Compiler {
         // arrow captures.
         if !is_arrow && info.nested_free.contains(scope::LEXICAL_THIS) {
             let slot = ctx.declare_var(scope::LEXICAL_THIS);
-            body.push(Stmt::Let(slot, Expr::This));
+            body.push(Stmt::Let(slot, if ctx.script_top { Expr::Global("globalThis".into()) } else { Expr::This }));
         }
         body.extend(self.boxed_cell_stmts(ctx));
         if info.uses_arguments && !is_arrow {
@@ -1540,6 +1544,8 @@ impl Compiler {
     fn lower_this(&self, ctx: &FnCtx) -> Expr {
         match ctx.resolve(scope::LEXICAL_THIS) {
             Some(slot) => Expr::Var(slot),
+            // (A script's top-level `this` is the global object.)
+            None if ctx.script_top => Expr::Global("globalThis".into()),
             None => Expr::This,
         }
     }

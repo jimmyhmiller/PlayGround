@@ -7644,6 +7644,10 @@ impl Js {
         if !a.is_dynamic() && !b.is_dynamic() {
             return None;
         }
+        // (The global object is itself.)
+        if matches!(op, Bop::Eq | Bop::Ne) && is_global_object(a) && is_global_object(b) {
+            return Some(Abs::Bool(op == Bop::Eq));
+        }
         let (ia, ib) = (self.info_abs(s, a)?, self.info_abs(s, b)?);
         let r = match op {
             Bop::Lt | Bop::Le | Bop::Gt | Bop::Ge => crate::facts::decide_rel(op, &ia, &ib)?,
@@ -9800,6 +9804,18 @@ impl Js {
         // A Prepack intrinsic the environment defines.
         if let Some(name) = self.env_intrinsic(&callee) {
             return self.call_intrinsic(s, name, args, pc, out, ret);
+        }
+        // `s.toString()` / `s.valueOf()` of a string: the string.
+        if args.is_empty() && !self.facts_off {
+            if let (Abs::Dyn(RExpr::Get(o, m)), Abs::Dyn(t)) = (&callee, &this) {
+                if **o == *t && (m == "toString" || m == "valueOf") && self.pristine("String") {
+                    if self.info_abs(s, &this).is_some_and(|i| i.types == crate::facts::T_STR) {
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, this.clone(), Abs::Undef, ret, pc, out);
+                        return Step::Continue;
+                    }
+                }
+            }
         }
 
         // A pending method-access callee that the freeze pass snapshotted (its
