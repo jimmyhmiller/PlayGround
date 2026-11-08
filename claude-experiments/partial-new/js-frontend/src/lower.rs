@@ -1043,13 +1043,14 @@ impl Compiler {
                 _ => None,
             })
             .collect();
+        // (The names the body reads.)
+        let reads = read_names(params, stmts);
         // Variables declared here that nothing reads (no `eval` could): dead.
         {
             let declared: BTreeSet<&String> = info.vars.iter().chain(info.top_lexical.iter()).chain(info.lexical.iter()).collect();
             let mut inherited: HashSet<String> = std::mem::take(&mut ctx.dead);
             inherited.retain(|n| !info.bound.contains(n));
             let mut dead = inherited;
-            let reads = read_names(params, stmts);
             if !reads.contains("eval") {
                 let fns = fn_decl_names(stmts);
                 for n in declared {
@@ -1071,7 +1072,7 @@ impl Compiler {
         ctx.final_cells = ctx.boxed_set.iter().filter(|n| !info.assigned.contains(*n)).cloned().collect();
         // (Not where an `eval` could write a variable by its name.)
         ctx.once_cells = HashSet::new();
-        if !read_names(params, stmts).contains("eval") {
+        if !reads.contains("eval") {
             let decls = fn_decl_names(stmts);
             for n in &ctx.boxed_set {
                 if info.assigned.contains(n) || info.catch_bound(n) {
