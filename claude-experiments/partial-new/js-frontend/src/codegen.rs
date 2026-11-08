@@ -118,11 +118,15 @@ pub fn program_to_js(
                 .fid
                 .and_then(|f| sources.get(f))
                 .and_then(|o| o.as_ref())
-                .filter(|_| std::env::var_os("PE_NO_SOURCE_MODE").is_none())
+                .filter(|src| src.rerun || std::env::var_os("PE_NO_SOURCE_MODE").is_none())
                 .and_then(|src| crate::source_mode::expr(&fns[rfid].js_name, src).map(|t| (t, src.globals.iter().cloned().collect())));
+            let forced = fns[rfid].fid.and_then(|f| sources.get(f)).and_then(|o| o.as_ref()).is_some_and(|src| src.rerun);
+            if forced && src.is_none() {
+                continue;
+            }
             let pick = match (spec, src) {
                 (Some(a), Some(b)) => {
-                    if source_wins(&b.0, &a.0) {
+                    if forced || source_wins(&b.0, &a.0) {
                         inline_from_source.insert(rfid);
                         Some(b)
                     } else {
@@ -248,7 +252,10 @@ pub fn program_to_js(
             && !flat_refs.contains(&rfid)
             && matches!(rf.kind, FnKind::Normal | FnKind::Arrow | FnKind::Method | FnKind::Generator);
         // (`PE_NO_SOURCE_MODE` always emits the specialized form, to debug it.)
-        let src = rf.fid.and_then(|f| sources.get(f)).and_then(|o| o.as_ref()).filter(|_| std::env::var_os("PE_NO_SOURCE_MODE").is_none());
+        let src = rf.fid.and_then(|f| sources.get(f)).and_then(|o| o.as_ref()).filter(|src| src.rerun || std::env::var_os("PE_NO_SOURCE_MODE").is_none());
+        // (One whose specialization reruns itself at runtime is only ever
+        // its source: see `FnSource::rerun`.)
+        let forced = src.is_some_and(|src| src.rerun);
         // A closure used only as a value can be its original source instead.
         let from_source = if rf.used_as_value && rf.ncaptured > 0 && !flat_refs.contains(&rfid) {
             src.and_then(|src| crate::source_mode::factory(rfid, &rf.js_name, src))
@@ -258,7 +265,7 @@ pub fn program_to_js(
         if nested {
             let spec = nested_factory(rfid, rf, short_names);
             let pick = match from_source {
-                Some(f) if source_wins(&f, &spec) => {
+                Some(f) if forced || source_wins(&f, &spec) => {
                     from_source_used.insert(rfid);
                     f
                 }
@@ -271,6 +278,15 @@ pub fn program_to_js(
             // (The specialized form here is a flat function plus a factory.)
             from_source_used.insert(rfid);
             let _ = writeln!(s, "{f}");
+            continue;
+        }
+        if forced {
+            let name = rf.js_name.as_str();
+            let v = src
+                .and_then(|src| crate::source_mode::value(rfid, name, src))
+                .unwrap_or_else(|| panic!("internal: function `{name}` reruns at runtime but its source cannot be emitted"));
+            from_source_used.insert(rfid);
+            let _ = writeln!(s, "{v}");
             continue;
         }
         if !rf.used_as_value || rf.ncaptured > 0 {
@@ -359,10 +375,11 @@ pub fn program_to_js(
             value
         };
         let value = match src.and_then(|src| crate::source_mode::value(rfid, name, src)).filter(|_| !matches!(rf.kind, FnKind::ClassCtor { .. })) {
-            Some(v) if source_wins(&v, &value) => {
+            Some(v) if forced || source_wins(&v, &value) => {
                 from_source_used.insert(rfid);
                 v
             }
+            None if forced => panic!("internal: function `{name}` reruns at runtime but its source cannot be emitted"),
             _ => value,
         };
         // (Referenced once by `main`: rendered there instead.)

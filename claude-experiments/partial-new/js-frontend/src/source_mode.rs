@@ -147,7 +147,9 @@ fn residual_name(g: &str) -> bool {
 
 /// The factory's parameters and the expression it returns.
 fn closure_expr(js_name: &str, src: &FnSource) -> Option<(Vec<String>, String)> {
-    closure_expr_with(js_name, src, false)
+    // (A function rerun at runtime keeps its direct `eval`: it has no
+    // captures.)
+    closure_expr_with(js_name, src, src.rerun && src.captures.is_empty())
 }
 
 /// The source of a function the specializer runs as is (it has a direct

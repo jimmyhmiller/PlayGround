@@ -48,6 +48,10 @@ pub struct FnSource {
     pub captures: Vec<(String, bool)>,
     pub globals: BTreeSet<String>,
     pub strict: bool,
+    /// Always emitted as this source (never as its specialization): a
+    /// function whose direct `eval` reruns the call at runtime (see
+    /// `Stmt::RerunAtRuntime`).
+    pub rerun: bool,
 }
 
 /// The syntactic form of a lifted function.
@@ -240,6 +244,11 @@ struct Compiler {
     lifted: Vec<FuncDef>,
     /// The source of each lifted function (aligned with `lifted`).
     lifted_sources: Vec<Option<FnSource>>,
+    /// The source of each declared function that has one (one whose direct
+    /// `eval` reruns the call at runtime, see `rerun_eval_ok`).
+    decl_sources: HashMap<usize, FnSource>,
+    /// The declared function being lowered reruns at runtime.
+    rerun_next: bool,
 }
 
 struct DeclFn {
@@ -313,6 +322,8 @@ struct FnCtx {
     /// Names that must be boxed in THIS function (captured + mutated `var`s or
     /// parameters).
     boxed_set: HashSet<String>,
+    /// `return eval(e)` reruns the call at runtime (see `rerun_eval_ok`).
+    rerun_eval: bool,
     /// Of `boxed_set`, the names no code assigns (boxed only to be seen by
     /// a closure made before their initialization): once a `let`/`const`
     /// of one is initialized, its cell is final (`Stmt::FinalCell`).
@@ -436,11 +447,13 @@ struct LiftOpts {
     extra_free: Vec<String>,
     /// The function's syntax, when it can be emitted as source.
     source: Option<FnNode>,
+    /// Its direct `eval` reruns the call at runtime (see `rerun_eval_ok`).
+    rerun_eval: bool,
 }
 
 impl LiftOpts {
     fn new(kind: FnKind) -> Self {
-        LiftOpts { kind, is_async: false, name: String::new(), strict: false, ctor: None, extra_free: vec![], source: None }
+        LiftOpts { kind, is_async: false, name: String::new(), strict: false, ctor: None, extra_free: vec![], source: None, rerun_eval: false }
     }
     fn named(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
@@ -472,6 +485,7 @@ impl FnCtx {
             loop_depth: 0,
             outer_names,
             boxed_set: HashSet::new(),
+            rerun_eval: false,
             final_cells: HashSet::new(),
             boxed_params: HashSet::new(),
             hoisted_fns: HashSet::new(),
@@ -653,7 +667,28 @@ impl Compiler {
                 expected_argument_count(&f.params.iter().map(|p| p.pat.clone()).collect::<Vec<_>>())
             });
             let (nslots, nparams, (arguments_slot, mapped_arguments), body) = match self.decls[i].function.clone() {
-                Some(func) => self.lower_fn(&func)?,
+                Some(func) => {
+                    // (A direct `eval` that reruns the call at runtime: the
+                    // function is then emitted as its source, which may
+                    // name no top-level function, as the residual renames
+                    // them.)
+                    let rerun = has_dynamic_direct_eval(&func) && rerun_eval_ok(&func);
+                    if rerun {
+                        let params: Vec<&ast::Pat> = func.params.iter().map(|p| &p.pat).collect();
+                        let body = func.body.as_ref().map(|b| b.stmts.as_slice()).unwrap_or(&[]);
+                        let info = scope::analyze(&params, scope::Body::Stmts(body), false);
+                        if info.free.iter().any(|n| self.name_to_fid.contains_key(n)) {
+                            return Err("a function with a direct `eval(...)` of code not known here that names a function of the program is not supported".into());
+                        }
+                        let strict = self.decls[i].strict;
+                        let src = FnSource { node: FnNode::Function { func: func.clone(), own_name: None }, captures: vec![], globals: info.free.iter().cloned().collect(), strict, rerun: true };
+                        self.decl_sources.insert(i, src);
+                    }
+                    self.rerun_next = rerun;
+                    let r = self.lower_fn(&func);
+                    self.rerun_next = false;
+                    r?
+                }
                 None => {
                     let stmts = self.decls[i].module_body.clone().unwrap();
                     self.lower_module_main(&stmts)?
@@ -2058,7 +2093,7 @@ impl Compiler {
             }
             let name = name.map(|n| ast::Ident::new_no_ctxt(n.into(), Default::default()));
             let i = ctor_fid - self.decls.len();
-            self.lifted_sources[i] = Some(FnSource { node: FnNode::Class { class: c, name, hint }, captures: vec![], globals, strict: true });
+            self.lifted_sources[i] = Some(FnSource { node: FnNode::Class { class: c, name, hint }, captures: vec![], globals, strict: true, rerun: false });
             self.lifted[i].class_source = true;
             return Ok(Expr::Seq(stmts, Box::new(Expr::MarkClass(Box::new(Expr::Var(class_slot))))));
         }
@@ -2120,7 +2155,7 @@ impl Compiler {
     }
 
     fn finish_with_sources(mut self) -> (Vec<FuncDef>, Vec<Option<FnSource>>) {
-        let mut sources: Vec<Option<FnSource>> = vec![None; self.declared.len()];
+        let mut sources: Vec<Option<FnSource>> = (0..self.declared.len()).map(|i| self.decl_sources.remove(&i)).collect();
         sources.append(&mut self.lifted_sources);
         self.declared.append(&mut self.lifted);
         (self.declared, sources)
@@ -2200,8 +2235,8 @@ impl Compiler {
     /// with the function's scope. Its source is emitted unchanged, so it
     /// must refer to nothing of the enclosing functions (only its own scope
     /// and globals); `Ok(None)` for a function without such an `eval`.
-    fn verbatim_fn(&self, func: &ast::Function, own_name: Option<ast::Ident>, js_name: &str, ctx: &FnCtx) -> R<Option<Expr>> {
-        if !has_dynamic_direct_eval(func) {
+    fn verbatim_fn(&self, func: &ast::Function, own_name: Option<ast::Ident>, js_name: &str, ctx: &FnCtx, allow_rerun: bool) -> R<Option<Expr>> {
+        if !has_dynamic_direct_eval(func) || (allow_rerun && rerun_eval_ok(func)) {
             return Ok(None);
         }
         let params: Vec<ast::Pat> = func.params.iter().map(|p| p.pat.clone()).collect();
@@ -2222,7 +2257,7 @@ impl Compiler {
             globals.insert(n.clone());
         }
         let strict = ctx.strict || has_use_strict(&body);
-        let src = FnSource { node: FnNode::Function { func: func.clone(), own_name }, captures: vec![], globals: globals.clone(), strict };
+        let src = FnSource { node: FnNode::Function { func: func.clone(), own_name }, captures: vec![], globals: globals.clone(), strict, rerun: false };
         match crate::source_mode::verbatim(js_name, &src) {
             Some(text) => Ok(Some(Expr::Verbatim(text, globals.into_iter().collect()))),
             None => Err("a function with a direct `eval(...)` of code not known here cannot be emitted as is (it uses `super` or a name the residual reserves)".into()),
@@ -2231,7 +2266,7 @@ impl Compiler {
 
     fn fn_decl_closure(&mut self, f: &ast::FnDecl, ctx: &mut FnCtx) -> R<Expr> {
         let name = f.ident.sym.to_string();
-        if let Some(v) = self.verbatim_fn(&f.function, None, &name, ctx)? {
+        if let Some(v) = self.verbatim_fn(&f.function, None, &name, ctx, true)? {
             return Ok(v);
         }
         let params: Vec<ast::Pat> = f.function.params.iter().map(|p| p.pat.clone()).collect();
@@ -2240,10 +2275,11 @@ impl Compiler {
             None => return Err(format!("function `{name}` without a body")),
         };
         let kind = if f.function.is_generator { FnKind::Generator } else { FnKind::Normal };
-        let opts = LiftOpts::new(kind)
+        let mut opts = LiftOpts::new(kind)
             .named(name)
             .asynchronous(f.function.is_async)
             .source(FnNode::Function { func: (*f.function).clone(), own_name: None });
+        opts.rerun_eval = has_dynamic_direct_eval(&f.function) && rerun_eval_ok(&f.function);
         let (fid, captures) = self.lift_arrow(&params, ArrowBody::BlockOwned(body), ctx, opts)?;
         let caps = self.capture_exprs(&captures, ctx)?;
         Ok(Expr::Closure(fid, caps))
@@ -2301,6 +2337,7 @@ impl Compiler {
         };
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.strict = self.strict_now;
+        ctx.rerun_eval = self.rerun_next;
         ctx.is_async = function.is_async;
         ctx.native_finally = function.is_generator && yield_in_try_finally(&block.stmts);
         let params: Vec<&ast::Pat> = function.params.iter().map(|p| &p.pat).collect();
@@ -2365,6 +2402,7 @@ impl Compiler {
 
         let mut ctx = FnCtx::new(HashSet::new());
         ctx.ctor = opts.ctor;
+        ctx.rerun_eval = opts.rerun_eval;
         ctx.privates = enclosing.privates.clone();
         ctx.dead = enclosing.dead.clone();
         let own_directive = match &body {
@@ -2435,11 +2473,15 @@ impl Compiler {
         } else {
             opts.source.clone()
         };
+        if opts.rerun_eval && (source.is_none() || !captures.is_empty()) {
+            return Err("a function with a direct `eval(...)` of code not known here that refers to an enclosing function's variable is not supported".into());
+        }
         self.lifted_sources.push(source.map(|node| FnSource {
             node,
             captures: captures.clone(),
             globals: globals.clone(),
             strict: ctx.strict,
+            rerun: opts.rerun_eval,
         }));
         self.lifted.push(FuncDef {
             name: leak(opts.name.clone()),
@@ -2538,6 +2580,10 @@ impl Compiler {
             }
             ast::Stmt::Decl(_) => return Err("unsupported declaration (using/etc.)".into()),
             ast::Stmt::Expr(e) => self.lower_expr_stmt(&e.expr, ctx, out)?,
+            // (In a function that reruns at runtime, see `rerun_eval_ok`.)
+            ast::Stmt::Return(r) if ctx.rerun_eval && r.arg.as_deref().is_some_and(is_direct_eval_call) => {
+                out.push(Stmt::RerunAtRuntime);
+            }
             ast::Stmt::Return(r) => {
                 let e = match &r.arg {
                     Some(e) => self.lower_expr(e, ctx)?,
@@ -3442,7 +3488,7 @@ impl Compiler {
             }
             ast::Expr::Fn(f) => {
                 let js_name = f.ident.as_ref().map(|i| i.sym.to_string()).or_else(|| ctx.name_hint.clone()).unwrap_or_default();
-                if let Some(v) = self.verbatim_fn(&f.function, f.ident.clone(), &js_name, ctx)? {
+                if let Some(v) = self.verbatim_fn(&f.function, f.ident.clone(), &js_name, ctx, false)? {
                     ctx.name_hint = None;
                     return Ok(v);
                 }
@@ -5104,6 +5150,105 @@ impl swc_ecma_visit::Visit for MentionsIdent {
             self.found = true;
         }
     }
+}
+
+/// Is `e` a direct call `eval(...)`?
+fn is_direct_eval_call(e: &ast::Expr) -> bool {
+    matches!(unparen(e), ast::Expr::Call(c) if matches!(&c.callee, ast::Callee::Expr(f) if matches!(&**f, ast::Expr::Ident(i) if &*i.sym == "eval")))
+}
+
+/// Whether a function's direct `eval` can rerun the call at runtime: its
+/// body is guards `if (c) <exit>` (`c` doing nothing but read a variable, a
+/// literal or a property of the global object, combined by `!`, `typeof`,
+/// `void`, `===`, `!==`, `&&`, `||`, `??`; `<exit>` a `return` or `throw`,
+/// or a block ending in one) and then `return eval(e)` (`e` doing nothing
+/// either), with plain parameters it never assigns, no `arguments` and no
+/// nested function. Reaching the `eval` has then done nothing the program
+/// can see, so calling the function again with the same `this` and
+/// arguments, at runtime, is the call.
+fn rerun_eval_ok(func: &ast::Function) -> bool {
+    fn quiet(e: &ast::Expr) -> bool {
+        match unparen(e) {
+            ast::Expr::Ident(i) => &*i.sym != "eval" && &*i.sym != "arguments",
+            ast::Expr::Lit(_) => true,
+            ast::Expr::Member(m) => {
+                matches!(&*m.obj, ast::Expr::Ident(i) if matches!(&*i.sym, "global" | "globalThis" | "window" | "self"))
+                    && matches!(&m.prop, ast::MemberProp::Ident(_))
+            }
+            ast::Expr::Unary(u) => matches!(u.op, ast::UnaryOp::Bang | ast::UnaryOp::TypeOf | ast::UnaryOp::Void) && quiet(&u.arg),
+            ast::Expr::Bin(b) => {
+                matches!(
+                    b.op,
+                    ast::BinaryOp::EqEqEq | ast::BinaryOp::NotEqEq | ast::BinaryOp::LogicalAnd | ast::BinaryOp::LogicalOr | ast::BinaryOp::NullishCoalescing
+                ) && quiet(&b.left)
+                    && quiet(&b.right)
+            }
+            _ => false,
+        }
+    }
+    fn exits(s: &ast::Stmt) -> bool {
+        match s {
+            ast::Stmt::Return(_) | ast::Stmt::Throw(_) => true,
+            ast::Stmt::Block(b) => b.stmts.last().is_some_and(exits),
+            _ => false,
+        }
+    }
+    let Some(body) = &func.body else { return false };
+    if !func.params.iter().all(|p| matches!(p.pat, ast::Pat::Ident(_))) || func.is_generator || func.is_async {
+        return false;
+    }
+    let Some((last, guards)) = body.stmts.split_last() else { return false };
+    let ok_last = match last {
+        ast::Stmt::Return(r) => match r.arg.as_deref().map(unparen) {
+            Some(ast::Expr::Call(c)) if is_direct_eval_call(&ast::Expr::Call(c.clone())) => c.args.iter().all(|a| a.spread.is_none() && quiet(&a.expr)),
+            _ => false,
+        },
+        _ => false,
+    };
+    let ok_guards = guards.iter().all(|g| matches!(g, ast::Stmt::If(i) if i.alt.is_none() && quiet(&i.test) && exits(&i.cons)));
+    if !ok_last || !ok_guards {
+        return false;
+    }
+    // (Nothing else in it calls `eval`, assigns a parameter, reads
+    // `arguments` or makes a function.)
+    struct Find {
+        bad: bool,
+        evals: usize,
+    }
+    impl swc_ecma_visit::Visit for Find {
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if is_direct_eval_call(&ast::Expr::Call(c.clone())) {
+                self.evals += 1;
+            }
+            swc_ecma_visit::VisitWith::visit_children_with(c, self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            self.bad = true;
+            swc_ecma_visit::VisitWith::visit_children_with(a, self);
+        }
+        fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+            self.bad = true;
+            swc_ecma_visit::VisitWith::visit_children_with(u, self);
+        }
+        fn visit_ident(&mut self, i: &ast::Ident) {
+            if &*i.sym == "arguments" {
+                self.bad = true;
+            }
+        }
+        fn visit_function(&mut self, _: &ast::Function) {
+            self.bad = true;
+        }
+        fn visit_arrow_expr(&mut self, _: &ast::ArrowExpr) {
+            self.bad = true;
+        }
+        fn visit_var_decl(&mut self, v: &ast::VarDecl) {
+            self.bad = true;
+            swc_ecma_visit::VisitWith::visit_children_with(v, self);
+        }
+    }
+    let mut f = Find { bad: false, evals: 0 };
+    swc_ecma_visit::VisitWith::visit_with(body, &mut f);
+    !f.bad && f.evals == 1
 }
 
 /// Does `func` (or a function inside it) call `eval(...)` directly with code

@@ -275,6 +275,11 @@ pub enum Stmt {
     /// The local `slot` holds a value of one of the types `mask` (`facts`
     /// bits) from here on: a trusted TypeScript annotation. Nothing runs.
     AssumeType(usize, u16),
+    /// The function's `return eval(...)` (see the frontend's
+    /// `rerun_eval_ok`): nothing the program can see has happened in this
+    /// call, which is made again at runtime, with the same `this` and
+    /// arguments, as the function's own source; its value is returned.
+    RerunAtRuntime,
     /// The local `slot` holds the cell of a captured variable that nothing
     /// assigns from here on (a `let`/`const` just initialized that no code
     /// assigns): its value is final. Nothing runs.
@@ -476,6 +481,8 @@ enum Instr {
     AssumeType(usize, u16),
     /// `[] -> []`: see `Stmt::FinalCell`.
     FinalCell(usize),
+    /// `[] -> (returns)`: see `Stmt::RerunAtRuntime`.
+    RerunAtRuntime,
 }
 
 // ---------------------------------------------------------------------------
@@ -878,7 +885,8 @@ fn stack_operands(i: &Instr) -> usize {
         | Instr::TryFinally { .. }
         | Instr::PopHandler
         | Instr::AssumeType(..)
-        | Instr::FinalCell(_) => 0,
+        | Instr::FinalCell(_)
+        | Instr::RerunAtRuntime => 0,
     }
 }
 
@@ -1697,7 +1705,7 @@ fn analyze_loop_mutations(
             }
             Instr::NewRegExp { .. } => stack.push(None),
             Instr::JmpIfFalsy(_) => popn!(1),
-            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) | Instr::FinalCell(_) => {}
+            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) | Instr::FinalCell(_) | Instr::RerunAtRuntime => {}
         }
     }
     (bases, true)
@@ -1900,7 +1908,7 @@ fn analyze_dispatch_drivers(
             Instr::DeletePropOp(_) => {
                 let _ = pop!();
             }
-            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) | Instr::FinalCell(_) => {}
+            Instr::Jmp(_) | Instr::PushHandler { .. } | Instr::TryFinally { .. } | Instr::PopHandler | Instr::AssumeType(..) | Instr::FinalCell(_) | Instr::RerunAtRuntime => {}
         }
     }
     drivers
@@ -2163,6 +2171,7 @@ fn compile_stmts(stmts: &[Stmt], code: &mut Vec<Instr>, aux: &mut CompileAux) {
             Stmt::Switch(disc, clauses) => compile_switch(disc, clauses, code, aux),
             Stmt::AssumeType(slot, mask) => code.push(Instr::AssumeType(*slot, *mask)),
             Stmt::FinalCell(slot) => code.push(Instr::FinalCell(*slot)),
+            Stmt::RerunAtRuntime => code.push(Instr::RerunAtRuntime),
             Stmt::Throw(e) => {
                 compile_expr(e, code, aux);
                 code.push(Instr::Throw);
@@ -3281,7 +3290,7 @@ impl Js {
             let mut targets: Vec<usize> = code[jz + 1..end]
                 .iter()
                 .filter_map(|ins| match ins {
-                    Instr::Jmp(t) if *t > end && *t <= code.len() && !code[end..*t].iter().any(|i| matches!(i, Instr::Jmp(b) if *b <= jz) || matches!(i, Instr::Ret)) => Some(*t),
+                    Instr::Jmp(t) if *t > end && *t <= code.len() && !code[end..*t].iter().any(|i| matches!(i, Instr::Jmp(b) if *b <= jz) || matches!(i, Instr::Ret | Instr::RerunAtRuntime)) => Some(*t),
                     _ => None,
                 })
                 .collect();
@@ -3412,7 +3421,7 @@ impl Js {
                 let Some((end, _)) = &if_join[jz] else { continue };
                 let exits = code[jz + 1..*end].iter().any(|ins| match ins {
                     Instr::Jmp(t) => *t < head || *t > back,
-                    Instr::Ret => true,
+                    Instr::Ret | Instr::RerunAtRuntime => true,
                     _ => false,
                 });
                 if exits {
@@ -3484,7 +3493,8 @@ impl Js {
             })
             .collect();
 
-        let live_in = compute_liveness(&code, &entries, &nslots, &has_try);
+        let nargs_in: Vec<usize> = program.iter().map(|f| f.ncaptured + f.nparams).collect();
+        let live_in = compute_liveness(&code, &entries, &nslots, &has_try, &nargs_in);
 
         Js {
             code,
@@ -5634,6 +5644,7 @@ fn compute_liveness(
     entries: &[usize],
     nslots: &[usize],
     has_try: &[bool],
+    nargs_in: &[usize],
 ) -> Vec<Option<Vec<u64>>> {
     let mut live: Vec<Option<Vec<u64>>> = vec![None; code.len()];
     for fid in 0..entries.len() {
@@ -5655,7 +5666,7 @@ fn compute_liveness(
                 let succs: [Option<usize>; 2] = match &code[pc] {
                     Instr::Jmp(t) => [Some(*t), None],
                     Instr::JmpIfFalsy(t) => [Some(*t), Some(pc + 1)],
-                    Instr::Ret | Instr::Throw => [None, None],
+                    Instr::Ret | Instr::Throw | Instr::RerunAtRuntime => [None, None],
                     _ => [Some(pc + 1), None],
                 };
                 let mut v = vec![0u64; words];
@@ -5671,6 +5682,12 @@ fn compute_liveness(
                 match &code[pc] {
                     Instr::Load(slot) if *slot < nslots[fid] => set(&mut v, *slot),
                     Instr::Store(slot) if *slot < nslots[fid] => clear(&mut v, *slot),
+                    // (The call made again reads its captures and arguments.)
+                    Instr::RerunAtRuntime => {
+                        for slot in 0..nargs_in[fid].min(nslots[fid]) {
+                            set(&mut v, slot);
+                        }
+                    }
                     _ => {}
                 }
                 if live[pc].as_ref() != Some(&v) {
@@ -7825,69 +7842,26 @@ impl Js {
                     }
                 }
             }
-            Instr::Ret => {
-                let v = s.top_mut().ostack.pop().unwrap_or(Abs::Undef);
-                // The return expression is evaluated *inside* any enclosing `try`,
-                // so a may-throw return value must mark that try un-foldable (it is
-                // residualized and the exception caught at runtime). Taint the
-                // probe before the handlers are discarded below; a no-op when no
-                // handler is active.
-                if matches!(&v, Abs::Dyn(e) if self.throws_in(s, e)) {
-                    self.forbid_residual_in_try(s, "a may-throw return value");
+            Instr::Ret => self.ret_step(s, pc, out),
+            Instr::RerunAtRuntime => {
+                // The call again, at runtime: the function's own source
+                // (with its captures) called with this frame's `this` and
+                // arguments; its value is returned.
+                let f = s.top().clone();
+                let fid = f.func;
+                let (ncap, nparams) = (self.ncaptured[fid], self.nparams[fid]);
+                let mut escaped = std::collections::HashSet::new();
+                let caps: Vec<RExpr> = (0..ncap).map(|i| self.operand_rexpr(s, &f.locals[i].clone(), &mut escaped, out)).collect();
+                let rfid = self.residual_fn_for(fid);
+                let mut args = vec![self.operand_rexpr(s, &f.this.clone(), &mut escaped, out)];
+                for j in 0..nparams {
+                    let a = s.top().locals[ncap + j].clone();
+                    args.push(self.operand_rexpr(s, &a, &mut escaped, out));
                 }
-                // A `return` out of a `try` discards that frame's handlers.
-                let depth = s.frames.len();
-                s.handlers.retain(|h| h.frame_depth < depth);
-                let f = s.frames.pop().unwrap();
-                if let Abs::Ref(g) = &f.generator {
-                    // A generator's `return`: it completes with `{value, done: true}`.
-                    if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(g) {
-                        *frame = None;
-                        *state = GEN_DONE;
-                    }
-                    let r = self.iter_result(s, v, true, pc);
-                    s.top_mut().ostack.push(r);
-                    return Step::Continue;
-                }
-                if s.frames.is_empty() {
-                    let mut v = v;
-                    // A derived class constructor's body (a residual function
-                    // called through `Reflect.construct`): its result is the
-                    // `this` its `super(...)` produced unless it returns an
-                    // object, so return that explicitly (a plain function's own
-                    // `this` is not the object `super` built).
-                    if matches!(self.fn_kinds[f.func], FnKind::ClassCtor { derived: true }) {
-                        s.frames.push(f.clone());
-                        v = self.construct_result(s, v, f.this.clone(), pc, out);
-                        s.frames.pop();
-                    }
-                    // The program's globals are written out before it ends.
-                    if !s.globals.is_empty() {
-                        s.frames.push(f.clone());
-                        s.top_mut().ostack.push(v);
-                        self.sync_globals(s, false, out);
-                        v = s.top_mut().ostack.pop().unwrap();
-                        s.frames.pop();
-                    }
-                    let r = self.materialize_value(&v, &s.heap, out);
-                    out.push(Op::Return(r));
-                    Step::Halt
-                } else {
-                    match f.ret {
-                        RetMode::Value => s.top_mut().ostack.push(v),
-                        RetMode::Discard => {}
-                        RetMode::Construct => {
-                            let r = self.construct_result(s, v, f.this, pc, out);
-                            s.top_mut().ostack.push(r);
-                        }
-                        RetMode::SuperConstruct => {
-                            let r = self.construct_result(s, v, f.this, pc, out);
-                            s.top_mut().this = r.clone();
-                            s.top_mut().ostack.push(r);
-                        }
-                    }
-                    Step::Continue
-                }
+                let callee = RExpr::Get(Box::new(RExpr::FnRef { rfid, caps }), "call".into());
+                let v = self.runtime_call(s, callee, args, pc, out);
+                s.top_mut().ostack.push(v);
+                self.ret_step(s, pc, out)
             }
         }
     }
@@ -8236,6 +8210,7 @@ impl Js {
                     | Instr::TryFinally { .. }
                     | Instr::Throw
                     | Instr::Ret
+                    | Instr::RerunAtRuntime
                     | Instr::GetIter
                     | Instr::IterClose
             )
@@ -8587,6 +8562,72 @@ impl Js {
             Abs::Dyn(e) => Some((self.simplify_under(st, e), false)),
             prim => Some((prim.to_rexpr(), false)),
         }
+    }
+
+    /// `return` of the value on top of the stack from the top frame.
+    fn ret_step(&self, s: &mut State, pc: usize, out: &mut Vec<Op>) -> Step<Js> {
+            let v = s.top_mut().ostack.pop().unwrap_or(Abs::Undef);
+            // The return expression is evaluated *inside* any enclosing `try`,
+            // so a may-throw return value must mark that try un-foldable (it is
+            // residualized and the exception caught at runtime). Taint the
+            // probe before the handlers are discarded below; a no-op when no
+            // handler is active.
+            if matches!(&v, Abs::Dyn(e) if self.throws_in(s, e)) {
+                self.forbid_residual_in_try(s, "a may-throw return value");
+            }
+            // A `return` out of a `try` discards that frame's handlers.
+            let depth = s.frames.len();
+            s.handlers.retain(|h| h.frame_depth < depth);
+            let f = s.frames.pop().unwrap();
+            if let Abs::Ref(g) = &f.generator {
+                // A generator's `return`: it completes with `{value, done: true}`.
+                if let Some(HeapObj::Generator { frame, state, .. }) = s.heap.get_mut(g) {
+                    *frame = None;
+                    *state = GEN_DONE;
+                }
+                let r = self.iter_result(s, v, true, pc);
+                s.top_mut().ostack.push(r);
+                return Step::Continue;
+            }
+            if s.frames.is_empty() {
+                let mut v = v;
+                // A derived class constructor's body (a residual function
+                // called through `Reflect.construct`): its result is the
+                // `this` its `super(...)` produced unless it returns an
+                // object, so return that explicitly (a plain function's own
+                // `this` is not the object `super` built).
+                if matches!(self.fn_kinds[f.func], FnKind::ClassCtor { derived: true }) {
+                    s.frames.push(f.clone());
+                    v = self.construct_result(s, v, f.this.clone(), pc, out);
+                    s.frames.pop();
+                }
+                // The program's globals are written out before it ends.
+                if !s.globals.is_empty() {
+                    s.frames.push(f.clone());
+                    s.top_mut().ostack.push(v);
+                    self.sync_globals(s, false, out);
+                    v = s.top_mut().ostack.pop().unwrap();
+                    s.frames.pop();
+                }
+                let r = self.materialize_value(&v, &s.heap, out);
+                out.push(Op::Return(r));
+                Step::Halt
+            } else {
+                match f.ret {
+                    RetMode::Value => s.top_mut().ostack.push(v),
+                    RetMode::Discard => {}
+                    RetMode::Construct => {
+                        let r = self.construct_result(s, v, f.this, pc, out);
+                        s.top_mut().ostack.push(r);
+                    }
+                    RetMode::SuperConstruct => {
+                        let r = self.construct_result(s, v, f.this, pc, out);
+                        s.top_mut().this = r.clone();
+                        s.top_mut().ostack.push(r);
+                    }
+                }
+                Step::Continue
+            }
     }
 
     /// Choices of objects (`HeapObj::Choice`) are known only to the steps
@@ -12957,6 +12998,29 @@ impl Js {
     /// residual function (and its modeled objects escape), and every one of
     /// them becomes `known: false` from here on (calls still inline; property
     /// accesses happen at runtime).
+    /// After top-level function `fid`'s object escaped: its object from
+    /// now on, one whose code is known (calls inline) and whose properties
+    /// are the runtime's.
+    fn refresh_fn(&self, s: &mut State, fid: usize) -> Abs {
+        let fresh = self.fresh_fn_object(s, fid);
+        s.fns.insert(fid, fresh.clone());
+        fresh
+    }
+
+    /// The program's one object of function `fid` (capture-free), once it
+    /// escaped: one whose code is known and whose properties are the
+    /// runtime's, materialized as that same object.
+    fn fresh_fn_object(&self, s: &mut State, fid: usize) -> Abs {
+        let mut obj = HeapObj::closure(fid, Vec::new());
+        if let HeapObj::Closure { known, once, .. } = &mut obj {
+            *known = false;
+            *once = true;
+        }
+        let fresh = s.alloc(obj);
+        self.creation_pc.borrow_mut().insert(fresh, self.code.len() + 2 * fid);
+        Abs::Ref(fresh)
+    }
+
     fn forget_fns(&self, s: &mut State, fids: &[usize], out: &mut Vec<Op>) {
         for &fid in fids {
             // Runtime code can read or change a top-level function's object
@@ -12976,14 +13040,7 @@ impl Js {
             }
             if has_props {
                 self.escape(s, addr, &mut std::collections::HashSet::new(), out);
-                let mut obj = HeapObj::closure(fid, Vec::new());
-                if let HeapObj::Closure { known, once, .. } = &mut obj {
-                    *known = false;
-                    *once = true;
-                }
-                let fresh = s.alloc(obj);
-                self.creation_pc.borrow_mut().insert(fresh, self.code.len() + 2 * fid);
-                s.fns.insert(fid, Abs::Ref(fresh));
+                self.refresh_fn(s, fid);
             } else if let Some(HeapObj::Closure { known, .. }) = s.heap.get_mut(&addr) {
                 *known = false;
             }
@@ -13144,13 +13201,29 @@ impl Js {
     /// its runtime variable from now on).
     fn write_global(&self, s: &mut State, name: &str, out: &mut Vec<Op>) {
         let v = s.globals.get(name).unwrap().0.clone();
+        // (The program's one object of a function, a top-level one or a
+        // capture-free one made once: its code stays known.)
+        let top_fn = match &v {
+            Abs::Ref(a) => match s.heap.get(a) {
+                Some(HeapObj::Closure { fid, captured, once, .. }) => {
+                    let top_level = self.creation_pc.borrow().get(a).is_some_and(|pc| *pc >= self.code.len());
+                    let shared = *once && captured.is_empty() && self.shared_fn_objects.borrow().get(fid).is_none_or(|x| x == a);
+                    (top_level || shared).then_some(*fid)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         let mut escaped = std::collections::HashSet::new();
         let expr = self.operand_rexpr(s, &v, &mut escaped, out);
         self.freeze_readers(s, 0, out, &|e| matches!(e, RExpr::Global(n) if n == name));
         out.push(Op::AssignGlobal { name: name.to_string(), expr: expr.clone() });
-        let kept = match v {
-            Abs::Ref(_) | Abs::Dyn(_) => Abs::Dyn(expr),
-            prim => prim,
+        let was_fns = top_fn.is_some_and(|fid| s.fns.get(&fid) == Some(&Abs::Dyn(expr.clone())) || s.fns.get(&fid) == Some(&v));
+        let kept = match (v, top_fn) {
+            (_, Some(fid)) if was_fns => self.refresh_fn(s, fid),
+            (_, Some(fid)) => self.fresh_fn_object(s, fid),
+            (Abs::Ref(_) | Abs::Dyn(_), None) => Abs::Dyn(expr),
+            (prim, None) => prim,
         };
         s.globals.insert(name.to_string(), (kept, false));
     }
@@ -16225,6 +16298,9 @@ impl Js {
                     continue;
                 }
                 Instr::Ret => return ostack.pop().unwrap_or(JsVal::Undef),
+                Instr::RerunAtRuntime => panic!(
+                    "the Rust reference interpreter cannot run a direct `eval`; validate with the Node oracle"
+                ),
             }
             pc += 1;
         }
