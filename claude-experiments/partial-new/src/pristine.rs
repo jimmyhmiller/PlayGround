@@ -59,12 +59,16 @@ pub struct Writes {
     /// A computed-key write to a target that could be the global object or a
     /// built-in: any built-in may have changed.
     pub wild: bool,
+    /// The static keys written to targets not known fresh (see
+    /// `Js::react_check_methods`).
+    pub keys: BTreeSet<String>,
 }
 
 impl Writes {
     pub fn merge(&mut self, o: &Writes) {
         self.names.extend(o.names.iter().cloned());
         self.wild |= o.wild;
+        self.keys.extend(o.keys.iter().cloned());
     }
 }
 
@@ -228,7 +232,11 @@ fn classify(e: &RExpr, cx: &Ctx, depth: usize) -> Target {
 /// Record a write of `key` (a static key, or `None` for a computed one) to
 /// `target`.
 fn write(target: &RExpr, key: Option<&str>, cx: &Ctx, w: &mut Writes) {
-    match classify(target, cx, 0) {
+    let class = classify(target, cx, 0);
+    if let (false, Some(k)) = (matches!(class, Target::Fresh), key) {
+        w.keys.insert(k.to_string());
+    }
+    match class {
         Target::Fresh => {}
         Target::Builtin { root: _, global_object: true } => match key {
             Some(k) => {

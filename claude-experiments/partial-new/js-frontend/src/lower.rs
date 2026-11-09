@@ -264,6 +264,264 @@ fn this_reads_of(params: &[ast::Pat], body: &ArrowBody) -> Option<Vec<String>> {
     (!v.other).then(|| v.names.into_iter().collect())
 }
 
+/// How a class's own code uses its instances' `this` (see
+/// `FuncDef::instance_uses`): over its constructor, its instance fields'
+/// keys and initializers, and its non-static members' bodies (an arrow
+/// shares its function's `this`; another function or class has its own).
+/// `None` when `this` reaches other code (passed, stored, returned, a
+/// `super` method called with it), has a computed key written, or a
+/// non-static member has a computed key (it could be any method's).
+fn instance_uses_of(class: &ast::Class) -> Option<partial::js::InstanceUses> {
+    use swc_ecma_visit::{Visit, VisitWith};
+    #[derive(Default)]
+    struct Uses {
+        written: BTreeSet<String>,
+        written_otherwise: BTreeSet<String>,
+        called: BTreeSet<String>,
+        bound: BTreeSet<String>,
+        escape: bool,
+    }
+    // (`this.k.bind(this)` of `this.k`: its key.)
+    fn bound_self(e: &ast::Expr) -> Option<String> {
+        let ast::Expr::Call(c) = e else { return None };
+        let ast::Callee::Expr(callee) = &c.callee else { return None };
+        let ast::Expr::Member(m) = &**callee else { return None };
+        let ast::MemberProp::Ident(f) = &m.prop else { return None };
+        if &*f.sym != "bind" || c.args.len() != 1 || c.args[0].spread.is_some() || !matches!(&*c.args[0].expr, ast::Expr::This(_)) {
+            return None;
+        }
+        this_member_key(&m.obj).flatten()
+    }
+    fn this_member_key(e: &ast::Expr) -> Option<Option<String>> {
+        match e {
+            ast::Expr::Member(m) if matches!(&*m.obj, ast::Expr::This(_)) => Some(match &m.prop {
+                ast::MemberProp::Ident(i) => Some(i.sym.to_string()),
+                ast::MemberProp::Computed(c) => match &*c.expr {
+                    ast::Expr::Lit(ast::Lit::Str(st)) => Some(st.value.to_string_lossy().into_owned()),
+                    _ => None,
+                },
+                // (A private name is no property.)
+                ast::MemberProp::PrivateName(_) => None,
+            }),
+            ast::Expr::Paren(p) => this_member_key(&p.expr),
+            _ => None,
+        }
+    }
+    impl Uses {
+        fn write(&mut self, target: &ast::Expr) {
+            match this_member_key(target) {
+                Some(Some(k)) => {
+                    self.written.insert(k.clone());
+                    self.written_otherwise.insert(k);
+                }
+                Some(None) => {
+                    // (A private field, or a computed key.)
+                    if let ast::Expr::Member(m) = target {
+                        if !matches!(m.prop, ast::MemberProp::PrivateName(_)) {
+                            self.escape = true;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    impl Visit for Uses {
+        fn visit_function(&mut self, _: &ast::Function) {}
+        fn visit_class(&mut self, _: &ast::Class) {}
+        fn visit_this_expr(&mut self, _: &ast::ThisExpr) {
+            self.escape = true;
+        }
+        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+            if matches!(&*m.obj, ast::Expr::This(_)) {
+                // (A read of a member: its computed key's expression is read.)
+                if let ast::MemberProp::Computed(c) = &m.prop {
+                    c.expr.visit_with(self);
+                }
+                return;
+            }
+            m.visit_children_with(self);
+        }
+        fn visit_super_prop_expr(&mut self, s: &ast::SuperPropExpr) {
+            if let ast::SuperProp::Computed(c) = &s.prop {
+                c.expr.visit_with(self);
+            }
+        }
+        fn visit_call_expr(&mut self, c: &ast::CallExpr) {
+            if let ast::Callee::Expr(callee) = &c.callee {
+                // `this.k(...)`: the method called with `this`.
+                if let Some(Some(k)) = this_member_key(callee) {
+                    self.called.insert(k);
+                    c.args.iter().for_each(|a| a.visit_with(self));
+                    return;
+                }
+                // `this.k.bind(this, ...)` (a bound copy of the method),
+                // `.call(this, ...)`, `.apply(this, ...)` (the method called).
+                if let ast::Expr::Member(m) = &**callee {
+                    if let (Some(Some(k)), ast::MemberProp::Ident(f)) = (this_member_key(&m.obj), &m.prop) {
+                        if matches!(&*f.sym, "bind" | "call" | "apply") && matches!(c.args.first(), Some(a) if a.spread.is_none() && matches!(&*a.expr, ast::Expr::This(_))) {
+                            if &*f.sym == "bind" {
+                                self.bound.insert(k);
+                            } else {
+                                self.called.insert(k);
+                            }
+                            c.args.iter().skip(1).for_each(|a| a.visit_with(self));
+                            return;
+                        }
+                    }
+                }
+                // (A `super` method called with `this`.)
+                if matches!(&**callee, ast::Expr::SuperProp(_)) {
+                    self.escape = true;
+                }
+            }
+            c.visit_children_with(self);
+        }
+        fn visit_assign_expr(&mut self, a: &ast::AssignExpr) {
+            match &a.left {
+                // (`this.k = this.k.bind(this)`: the own property a bound copy
+                // of the method.)
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m))
+                    if a.op == ast::AssignOp::Assign && this_member_key(&ast::Expr::Member(m.clone())).flatten().is_some_and(|k| bound_self(&a.right) == Some(k)) =>
+                {
+                    let k = bound_self(&a.right).expect("a bound method");
+                    self.written.insert(k.clone());
+                    self.bound.insert(k);
+                    return;
+                }
+                ast::AssignTarget::Simple(ast::SimpleAssignTarget::Member(m)) => {
+                    let e = ast::Expr::Member(m.clone());
+                    self.write(&e);
+                    if this_member_key(&e).is_none() {
+                        m.visit_with(self);
+                    } else if let ast::MemberProp::Computed(c) = &m.prop {
+                        c.expr.visit_with(self);
+                    }
+                }
+                ast::AssignTarget::Pat(p) => {
+                    // (A pattern writing members of `this`.)
+                    let mut inner = Uses::default();
+                    p.visit_with(&mut inner);
+                    if inner.escape {
+                        self.escape = true;
+                    }
+                    struct Targets<'a>(&'a mut Uses);
+                    impl Visit for Targets<'_> {
+                        fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+                            self.0.write(&ast::Expr::Member(m.clone()));
+                        }
+                    }
+                    p.visit_with(&mut Targets(self));
+                }
+                _ => a.left.visit_with(self),
+            }
+            a.right.visit_with(self);
+        }
+        fn visit_update_expr(&mut self, u: &ast::UpdateExpr) {
+            if this_member_key(&u.arg).is_some() {
+                self.write(&u.arg);
+                return;
+            }
+            u.visit_children_with(self);
+        }
+        fn visit_unary_expr(&mut self, u: &ast::UnaryExpr) {
+            if u.op == ast::UnaryOp::Delete && this_member_key(&u.arg).is_some() {
+                self.write(&u.arg);
+                return;
+            }
+            u.visit_children_with(self);
+        }
+        fn visit_for_head(&mut self, h: &ast::ForHead) {
+            if let ast::ForHead::Pat(p) = h {
+                struct Targets<'a>(&'a mut Uses);
+                impl Visit for Targets<'_> {
+                    fn visit_member_expr(&mut self, m: &ast::MemberExpr) {
+                        self.0.write(&ast::Expr::Member(m.clone()));
+                    }
+                }
+                p.visit_with(&mut Targets(self));
+                return;
+            }
+            h.visit_children_with(self);
+        }
+    }
+    let mut u = Uses::default();
+    for m in &class.body {
+        match m {
+            ast::ClassMember::Constructor(c) => {
+                for p in &c.params {
+                    p.visit_with(&mut u);
+                }
+                if let Some(b) = &c.body {
+                    // (`super(...)`: React's or another parent's constructor
+                    // given `this` to make.)
+                    b.visit_with(&mut u);
+                }
+            }
+            ast::ClassMember::Method(m) if !m.is_static => {
+                match &m.key {
+                    ast::PropName::Computed(_) => return None,
+                    k => {
+                        let name = match k {
+                            ast::PropName::Ident(i) => i.sym.to_string(),
+                            ast::PropName::Str(st) => st.value.to_string_lossy().into_owned(),
+                            ast::PropName::Num(n) => n.value.to_string(),
+                            _ => return None,
+                        };
+                        // (An accessor's key is no method's.)
+                        if m.kind != ast::MethodKind::Method {
+                            u.written.insert(name.clone());
+                            u.written_otherwise.insert(name);
+                        }
+                    }
+                }
+                m.function.visit_with(&mut ThisBody(&mut u));
+            }
+            ast::ClassMember::PrivateMethod(m) if !m.is_static => {
+                m.function.visit_with(&mut ThisBody(&mut u));
+            }
+            ast::ClassMember::ClassProp(p) if !p.is_static => {
+                let key = match &p.key {
+                    ast::PropName::Computed(_) => return None,
+                    ast::PropName::Ident(i) => i.sym.to_string(),
+                    ast::PropName::Str(st) => st.value.to_string_lossy().into_owned(),
+                    _ => return None,
+                };
+                u.written.insert(key.clone());
+                u.written_otherwise.insert(key);
+                if let Some(v) = &p.value {
+                    v.visit_with(&mut u);
+                }
+            }
+            ast::ClassMember::PrivateProp(p) if !p.is_static => {
+                if let Some(v) = &p.value {
+                    v.visit_with(&mut u);
+                }
+            }
+            _ => {}
+        }
+    }
+    // (A method's own body, its `this` the instance: visited as the
+    // constructor's is, not skipped as a nested function's.)
+    struct ThisBody<'a>(&'a mut Uses);
+    impl Visit for ThisBody<'_> {
+        fn visit_function(&mut self, f: &ast::Function) {
+            for p in &f.params {
+                p.visit_with(self.0);
+            }
+            if let Some(b) = &f.body {
+                b.visit_with(self.0);
+            }
+        }
+    }
+    (!u.escape).then(|| partial::js::InstanceUses {
+        written: u.written.into_iter().collect(),
+        called: u.called.into_iter().collect(),
+        bound: u.bound.into_iter().collect(),
+        written_otherwise: u.written_otherwise.into_iter().collect(),
+    })
+}
+
 /// The classes React's model may need modeled (see
 /// `Compiler::react_roots`): the names a script passes
 /// `__optimizeReactComponentTree`, and those of classes it makes elements of
@@ -962,6 +1220,7 @@ impl Compiler {
                 script_entry: if is_main { self.script_entry.clone() } else { None },
                 class_source: None,
                 this_forward: None,
+                instance_uses: None,
                 cell_captures: vec![],
                 proto_methods: vec![],
                 this_reads: None,
@@ -2427,6 +2686,12 @@ impl Compiler {
         }
         ctx.privates = saved_privates;
         ctx.pop();
+        // (How the class's own code uses its instances' `this`: see
+        // `FuncDef::instance_uses`.)
+        {
+            let i = ctor_fid - self.decls.len();
+            self.lifted[i].instance_uses = instance_uses_of(class);
+        }
         // A class the residual may make from its source: remembered as its
         // definition leaves it (see `Instr::MarkClass`).
         if let (Some(ClassSource { globals, vars, users }), Some(source_caps)) = (source, source_caps) {
@@ -3040,6 +3305,7 @@ impl Compiler {
             script_entry: None,
             class_source: None,
             this_forward: this_forward.and_then(|x| captures.iter().position(|(n, _)| *n == x)),
+            instance_uses: None,
             cell_captures: captures.iter().zip(&capture_mapped).map(|((_, boxed), m)| *boxed && m.is_none()).collect(),
             proto_methods: vec![],
             this_reads,

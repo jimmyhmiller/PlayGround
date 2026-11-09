@@ -318,6 +318,21 @@ pub enum Clause {
     Default(Vec<Stmt>),
 }
 
+/// The keys a class's own code writes on its instances' `this` (and those
+/// of its accessors, never a method), and the methods it calls on it (see
+/// `FuncDef::instance_uses`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstanceUses {
+    pub written: Vec<String>,
+    pub called: Vec<String>,
+    /// Keys whose method is bound to `this` (`this.k.bind(this)`): a bound
+    /// copy of that function made.
+    pub bound: Vec<String>,
+    /// Of `written`, those written otherwise than as `this.k =
+    /// this.k.bind(this)` (an own property then holds what `bound` says).
+    pub written_otherwise: Vec<String>,
+}
+
 pub struct FuncDef {
     pub name: &'static str,
     /// total slots = captured ++ params ++ locals
@@ -367,6 +382,12 @@ pub struct FuncDef {
     /// capture at this index: it constructs as `x` does (an ES5 class's
     /// constructor calling its parent's).
     pub this_forward: Option<usize>,
+    /// For a class's constructor: how its instances' `this` is used by the
+    /// class's own code (constructor, field initializers, non-static
+    /// members): `Some` when every use is a static-named member (read,
+    /// written, a method called on it), `None` when `this` may reach other
+    /// code or have a computed key written (see `InstanceUses`).
+    pub instance_uses: Option<InstanceUses>,
     pub kind: FnKind,
     /// An async function (or async arrow or method): calls of it are never
     /// inlined, its body is a residual `async` function.
@@ -3408,6 +3429,8 @@ pub struct Js {
     proto_methods: Vec<Vec<(String, usize)>>,
     /// Per function: `FuncDef::this_reads`.
     this_reads: Vec<Option<Vec<String>>>,
+    /// Per function: `FuncDef::instance_uses`.
+    instance_uses: Vec<Option<InstanceUses>>,
     /// Escape variables that may hold a primitive: a choice with a
     /// primitive side materialized (any other escape variable holds an
     /// object).
@@ -4276,6 +4299,7 @@ impl Js {
             fn_cell_captures: program.iter().map(|f| f.cell_captures.clone()).collect(),
             proto_methods: program.iter().map(|f| f.proto_methods.clone()).collect(),
             this_reads: program.iter().map(|f| f.this_reads.clone()).collect(),
+            instance_uses: program.iter().map(|f| f.instance_uses.clone()).collect(),
             symbol_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_class_source: program.iter().map(|f| f.class_source.clone()).collect(),
             fn_this_forward: program.iter().map(|f| f.this_forward).collect(),
@@ -4533,6 +4557,15 @@ impl Js {
     /// after its captures': the closure is no value it takes, but what that
     /// knows of it is (see `passed_values`).
     fn cap_forms_with(&self, fid: usize, addr: usize, captured: &[Abs], once: bool, heap: &Heap, with_self: bool) -> Vec<CapForm> {
+        self.cap_forms_and(fid, addr, captured, once, heap, with_self.then_some(addr))
+    }
+
+    /// `cap_forms`, then (`with`) what the residual function knows of the
+    /// object at that address (the closure itself, or a class whose
+    /// `render` it is: see `react_method_root_fn`), as a form after its
+    /// captures'.
+    pub(super) fn cap_forms_and(&self, fid: usize, addr: usize, captured: &[Abs], once: bool, heap: &Heap, with: Option<usize>) -> Vec<CapForm> {
+        let with_self = with.is_some();
         if !once {
             return vec![CapForm::PASSED; captured.len()];
         }
@@ -4580,8 +4613,8 @@ impl Js {
             };
             forms.push(form);
         }
-        if with_self {
-            forms.push(CapForm::Value(self.shape_of(&Abs::Ref(addr), heap, &mut budget, &mut Vec::new(), &mut taker)));
+        if let Some(w) = with {
+            forms.push(CapForm::Value(self.shape_of(&Abs::Ref(w), heap, &mut budget, &mut Vec::new(), &mut taker)));
         }
         forms
     }
@@ -5287,7 +5320,16 @@ impl Js {
         self.push_residual_fn(fid, None, rfid, forms, ntake, nparams);
         // The closure's function: its code, its captures what it is given.
         let (mut facts, caps) = self.taken_values(rfid, forms, ncap);
-        match forms.get(ncap) {
+        // (A class's `render`: what is known of its class, after its
+        // captures, in a variable of its own; of the function, as of any
+        // other root's. See `react_method_root_fn`.)
+        let class_form = if self.react_root_method(fid) { forms.get(ncap) } else { None };
+        if let Some(CapForm::Value(sh)) = class_form {
+            let import_var: HashMap<ImportPath, usize> =
+                Js::import_paths(forms).iter().enumerate().map(|(k, p)| (p.clone(), self.residual_cap_var(rfid, ncap + k))).collect();
+            self.known_fn_facts(sh, &ImportPath { top: ncap, top_cell: false, steps: Vec::new() }, &import_var, &mut facts, self.root_class_var(rfid), rfid);
+        }
+        match forms.get(ncap).filter(|_| class_form.is_none()) {
             // (What is known of it itself: see `cap_forms_with`.)
             Some(CapForm::Value(sh)) => {
                 let import_var: HashMap<ImportPath, usize> =
@@ -5307,6 +5349,7 @@ impl Js {
         for (v, info) in extra {
             facts.insert(*v, info.clone());
         }
+        self.react_note_body_facts(rfid, &facts);
         let mut start = self.body_start(model, rfid, facts, nparams);
         for j in 0..nparams {
             start.frames[0].locals[self.ncaptured[model] + j] = Abs::Dyn(RExpr::Var(self.residual_param_var(rfid, j)));
@@ -5855,6 +5898,11 @@ impl Js {
                 assumed.insert("Math".to_string());
                 if env_flag!("PRISTINE_DEBUG") {
                     eprintln!("[PRISTINE] assumed={assumed:?} written={:?} wild={}", w.names, w.wild);
+                }
+                // (A class's method read from its instance where nothing
+                // writes that key: see `react_this_method`.)
+                if self.react_check_methods(&w) {
+                    added = true;
                 }
                 if w.wild && !assumed.is_empty() && !self.all_unpristine.get() {
                     self.all_unpristine.set(true);
@@ -8091,9 +8139,15 @@ impl Js {
                     }
                 }
                 // (A class root's `this.props`: React's props, see
-                // `react_this_props`.)
+                // `react_this_props`; a method of its class, see
+                // `react_this_method`.)
                 if k == "props" && matches!(o, Abs::Dyn(RExpr::This)) {
                     if let Some(v) = self.react.as_ref().and_then(|_| self.react_this_props(s, pc, out)) {
+                        return self.push(s, v);
+                    }
+                }
+                if matches!(o, Abs::Dyn(RExpr::This)) {
+                    if let Some(v) = self.react.as_ref().and_then(|_| self.react_this_method(s, k)) {
                         return self.push(s, v);
                     }
                 }
@@ -16339,14 +16393,19 @@ impl Js {
                 let (fid, captured, once) = (*fid, captured.clone(), *once);
                 let (forms, rfid, me) = match self.react_class_root_fn(fid, addr, &captured, once, heap) {
                     Some((forms, rfid)) => (forms, rfid, Some(Abs::Ref(addr))),
-                    None => {
-                        // (A callback's item version is given what it was made
-                        // knowing: see `react_map_call`.)
-                        let once = once || self.react_item_closure_fn(addr).is_some();
-                        let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                        let rfid = self.react_item_closure_fn(addr).or_else(|| self.react_root_fn(fid, &forms, &captured, heap)).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
-                        (forms, rfid, None)
-                    }
+                    None => match self.react_method_root_fn(fid, addr, &captured, once, heap) {
+                        // (A class's `render` given the class: see
+                        // `react_method_root_fn`.)
+                        Some((forms, rfid, class)) => (forms, rfid, Some(Abs::Ref(class))),
+                        None => {
+                            // (A callback's item version is given what it was made
+                            // knowing: see `react_map_call`.)
+                            let once = once || self.react_item_closure_fn(addr).is_some();
+                            let forms = self.cap_forms(fid, addr, &captured, once, heap);
+                            let rfid = self.react_item_closure_fn(addr).or_else(|| self.react_root_fn(fid, &forms, &captured, heap)).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
+                            (forms, rfid, None)
+                        }
+                    },
                 };
                 let passed = self.passed_for(rfid, &captured, me.as_ref(), &forms, heap);
                 // (A class root rendered as a function: see
@@ -17011,14 +17070,19 @@ impl Js {
                 // (Only the captures its residual function reads.)
                 let (forms, rfid, me) = match class_fn {
                     Some((forms, rfid)) => (forms, rfid, Some(Abs::Ref(addr))),
-                    None => {
-                        // (A callback's item version is given what it was made
-                        // knowing: see `react_map_call`.)
-                        let once = once || self.react_item_closure_fn(addr).is_some();
-                        let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                        let rfid = self.react_item_closure_fn(addr).or_else(|| self.react_root_fn(fid, &forms, &captured, heap)).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
-                        (forms, rfid, None)
-                    }
+                    None => match self.react_method_root_fn(fid, addr, &captured, once, heap) {
+                        // (A class's `render` given the class: see
+                        // `react_method_root_fn`.)
+                        Some((forms, rfid, class)) => (forms, rfid, Some(Abs::Ref(class))),
+                        None => {
+                            // (A callback's item version is given what it was made
+                            // knowing: see `react_map_call`.)
+                            let once = once || self.react_item_closure_fn(addr).is_some();
+                            let forms = self.cap_forms(fid, addr, &captured, once, heap);
+                            let rfid = self.react_item_closure_fn(addr).or_else(|| self.react_root_fn(fid, &forms, &captured, heap)).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
+                            (forms, rfid, None)
+                        }
+                    },
                 };
                 let passed = self.passed_for(rfid, &captured, me.as_ref(), &forms, heap);
                 // (A class root rendered as a function: a plain function, see
@@ -20065,6 +20129,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20132,6 +20197,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20180,6 +20246,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20253,6 +20320,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20308,6 +20376,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20361,6 +20430,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20411,6 +20481,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20432,6 +20503,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20464,6 +20536,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20515,6 +20588,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20573,6 +20647,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20594,6 +20669,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20631,6 +20707,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20778,6 +20855,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,
@@ -20862,6 +20940,7 @@ mod tests {
             script_entry: None,
             class_source: None,
             this_forward: None,
+            instance_uses: None,
             cell_captures: vec![],
             proto_methods: vec![],
             this_reads: None,

@@ -279,6 +279,17 @@ pub(super) struct React {
     item_imports: RefCell<HashMap<usize, Vec<RExpr>>>,
     /// The item versions' functions (rfids), made or being made.
     item_bodies: RefCell<std::collections::HashSet<usize>>,
+    /// The `render` (address) of a class (address) being materialized as a
+    /// root's, given its class (see `react_method_root_fn`).
+    method_root: std::cell::Cell<Option<(usize, usize)>>,
+    /// What a model body (by rfid) knew when it began (see
+    /// `react_this_method`).
+    body_facts: RefCell<HashMap<usize, crate::facts::Facts>>,
+    /// The methods of classes (constructor fid, name) a body read from an
+    /// instance as the prototype's, this pass; and the classes whose
+    /// instances may hold them after all (see `react_check_methods`).
+    method_assumed: RefCell<std::collections::BTreeSet<(usize, String)>>,
+    method_off: RefCell<std::collections::HashSet<usize>>,
 }
 
 /// A list made of a callback's values (see `Js::react_map_call`): in the
@@ -366,6 +377,17 @@ impl Js {
     fn root_self_var(&self, rfid: usize) -> usize {
         self.residual_var(3, rfid, 0)
     }
+
+    /// The variable a class's `render` made as a root's has what is known
+    /// of its class in (see `react_method_root_fn`).
+    pub(super) fn root_class_var(&self, rfid: usize) -> usize {
+        self.residual_var(4, rfid, 0)
+    }
+
+    /// Whether `fid` is the `render` of a class made a root's.
+    pub(super) fn react_root_method(&self, fid: usize) -> bool {
+        self.react.as_ref().is_some_and(|r| r.methods.borrow().contains(&fid))
+    }
 }
 
 impl React {
@@ -403,6 +425,10 @@ impl React {
             item_memo: RefCell::new(HashMap::new()),
             item_imports: RefCell::new(HashMap::new()),
             item_bodies: RefCell::new(Default::default()),
+            method_root: std::cell::Cell::new(None),
+            body_facts: RefCell::new(HashMap::new()),
+            method_assumed: RefCell::new(Default::default()),
+            method_off: RefCell::new(Default::default()),
         }
     }
 
@@ -427,6 +453,8 @@ impl React {
         self.item_memo.borrow_mut().clear();
         self.item_imports.borrow_mut().clear();
         self.item_bodies.borrow_mut().clear();
+        self.body_facts.borrow_mut().clear();
+        self.method_assumed.borrow_mut().clear();
     }
 }
 
@@ -3080,7 +3108,9 @@ impl Js {
         }
         let Some((proto, r)) = self.react_replaced_render(addr, heap) else { return };
         let f = self.aux_var(58, addr, 0);
+        let saved = react.method_root.replace(Some((r, addr)));
         self.mat_obj(f, r, heap, shells, fills, seen);
+        react.method_root.set(saved);
         seen.insert(r, f);
         let pv = seen.get(&proto).copied().map(RExpr::Var).unwrap_or_else(|| RExpr::Get(Box::new(RExpr::Var(dst)), "prototype".into()));
         let desc = self.aux_var(58, addr, 1);
@@ -3106,9 +3136,125 @@ impl Js {
         }
         // (Only a root's model body: a root refused renders as the class's
         // own `render`.)
-        let forms = self.cap_forms(*fid, r, captured, *once, heap);
+        let forms = self.react_render_forms(*fid, r, captured, *once, heap, addr);
         self.react_root_fn(*fid, &forms, captured, heap)?;
         Some((proto, r))
+    }
+
+    /// The forms a class's `render` (`fid`, at `r`) is made with as a root:
+    /// its captures', then the class's (at `class`), when its methods may
+    /// be read from its instances (`react_known_methods`).
+    fn react_render_forms(&self, fid: usize, r: usize, captured: &[Abs], once: bool, heap: &Heap, class: usize) -> Vec<CapForm> {
+        let known = matches!(heap.get(&class), Some(HeapObj::Closure { fid: c, .. }) if self.react_known_methods(*c).is_some_and(|m| !m.is_empty()));
+        self.cap_forms_and(fid, r, captured, once, heap, known.then_some(class))
+    }
+
+    /// The residual function of a class's `render` being made as a root's,
+    /// given its class (`react_class_made`): its forms, that function and
+    /// the class's address.
+    pub(super) fn react_method_root_fn(&self, fid: usize, addr: usize, captured: &[Abs], once: bool, heap: &Heap) -> Option<(Vec<CapForm>, usize, usize)> {
+        let react = self.react.as_ref()?;
+        let (r, class) = react.method_root.get().filter(|(r, _)| *r == addr)?;
+        let forms = self.react_render_forms(fid, r, captured, once, heap, class);
+        if forms.len() != self.ncaptured[fid] + 1 {
+            return None;
+        }
+        let rfid = self.react_root_fn(fid, &forms, captured, heap)?;
+        Some((forms, rfid, class))
+    }
+
+    /// The methods of a class (its constructor's fid) its instances hold
+    /// as its prototype has them, by what its own code does with `this`
+    /// (`FuncDef::instance_uses`): those its definition gives its prototype
+    /// that its code never writes on an instance (nor React: `props`,
+    /// `state`, ...); `None` when `this` may reach other code, or a method
+    /// it calls on `this` may be none of these (nor React's `setState`,
+    /// `forceUpdate`).
+    fn react_known_methods(&self, class: usize) -> Option<std::collections::BTreeSet<String>> {
+        let react = self.react.as_ref()?;
+        if react.method_off.borrow().contains(&class) || env_flag!("PE_NO_REACT_METHODS") {
+            return None;
+        }
+        let uses = self.instance_uses.get(class)?.as_ref()?;
+        const REACTS: &[&str] = &["props", "state", "context", "refs", "updater", "render", "constructor", "setState", "forceUpdate", "isReactComponent"];
+        let known: std::collections::BTreeSet<String> = self.proto_methods[class]
+            .iter()
+            .map(|(n, _)| n.clone())
+            .filter(|n| !uses.written.contains(n) && !REACTS.contains(&n.as_str()))
+            .collect();
+        let callable = |n: &String| known.contains(n) || n == "setState" || n == "forceUpdate" || n == "render";
+        // (A method bound to `this` is one of its prototype's, its own
+        // property, if any, only that bound copy.)
+        let methods: std::collections::BTreeSet<&String> = self.proto_methods[class].iter().map(|(n, _)| n).collect();
+        let bindable = |n: &String| methods.contains(n) && !uses.written_otherwise.contains(n);
+        (uses.called.iter().all(callable) && uses.bound.iter().all(bindable)).then_some(known)
+    }
+
+    /// `this.k` in the body of a class's `render` made as a root's: the
+    /// method of the class `k` is (the prototype's, as its definition gave
+    /// it), when its instances hold it so (`react_known_methods`), what the
+    /// body is given of the class knowing it. Assumed of what the residual
+    /// does: see `react_check_methods`.
+    pub(super) fn react_this_method(&self, s: &mut State, k: &str) -> Option<Abs> {
+        let react = self.react.as_ref()?;
+        let rfid = self.react_building.get()?;
+        if self.facts_off || !react.methods.borrow().contains(&react_root(self)) {
+            return None;
+        }
+        let begun = react.body_facts.borrow().get(&rfid).cloned()?;
+        let kf = begun.get(&self.root_class_var(rfid))?.callee.clone()?;
+        if !self.react_known_methods(kf.fid)?.contains(k) {
+            return None;
+        }
+        let (_, crate::facts::KnownVal::Expr(e)) = kf.methods.iter().find(|(n, _)| n == k)? else { return None };
+        // (What is known of it, as the body began: of each variable it
+        // names, so too.)
+        let mut todo = Vec::new();
+        crate::coalesce::rexpr_vars(e, &mut todo);
+        let mut seen = std::collections::HashSet::new();
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let Some(i) = begun.get(&v) {
+                if !s.facts.contains_key(&v) {
+                    s.facts.insert(v, i.clone());
+                }
+                i.vars(&mut todo);
+            }
+        }
+        react.method_assumed.borrow_mut().insert((kf.fid, k.to_string()));
+        if env_flag!("REACT_DEBUG") {
+            eprintln!("[REACT] this.{k}: {}'s method", self.names[kf.fid]);
+        }
+        Some(Abs::Dyn(e.clone()))
+    }
+
+    /// After a pass: each method a body read from an instance as its
+    /// class's (`react_this_method`) holds only when nothing in the residual
+    /// writes that key on an object not made fresh, nor writes a computed
+    /// key on one (`pristine::Writes`). A class whose method may be written
+    /// so has its methods read at runtime from then on; `true` when that is
+    /// new (the program is then specialized again).
+    pub(super) fn react_check_methods(&self, w: &crate::pristine::Writes) -> bool {
+        let Some(react) = &self.react else { return false };
+        let mut again = false;
+        for (class, m) in react.method_assumed.borrow().iter() {
+            if (w.wild || w.keys.contains(m)) && react.method_off.borrow_mut().insert(*class) {
+                if env_flag!("REACT_DEBUG") {
+                    eprintln!("[REACT] {}'s {m} may be written: its methods read at runtime", self.names[*class]);
+                }
+                again = true;
+            }
+        }
+        again
+    }
+
+    /// A model body (`rfid`) begins knowing `facts` (see `body_facts`).
+    pub(super) fn react_note_body_facts(&self, rfid: usize, facts: &crate::facts::Facts) {
+        if let Some(react) = &self.react {
+            react.body_facts.borrow_mut().insert(rfid, facts.clone());
+        }
     }
 
     /// The list `v` is, when `Array.prototype.map` made it in the body being
