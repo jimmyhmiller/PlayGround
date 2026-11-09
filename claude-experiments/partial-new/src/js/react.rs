@@ -1755,7 +1755,7 @@ impl Js {
         nd[E_REF] = Abs::Null;
         if nd[E_PROPS_KNOWN] == Abs::Bool(true) {
             if let Abs::Ref(p) = &nd[E_PROPS] {
-                if let Some(HeapObj::Object { props, proto, class }) = s.heap.get(p).cloned() {
+                if let Some(HeapObj::Object { props, proto, class, private }) = s.heap.get(p).cloned() {
                     if props.iter().any(|p| p.key == "is") {
                         return node;
                     }
@@ -1771,7 +1771,7 @@ impl Js {
                     let kept: Vec<Prop> = props.iter().filter(|p| p.key == "children" || !(event(&p.key) || function(&p.val))).cloned().collect();
                     if kept.len() != props.len() {
                         changed = true;
-                        nd[E_PROPS] = Abs::Ref(s.alloc(HeapObj::Object { props: kept, proto, class }));
+                        nd[E_PROPS] = Abs::Ref(s.alloc(HeapObj::Object { props: kept, proto, class, private }));
                     }
                 }
             }
@@ -1829,7 +1829,7 @@ impl Js {
             }
             Abs::Ref(c) => {
                 let c = *c;
-                let Some(HeapObj::Object { props, proto, class: ObjClass::FinalCell { .. } }) = s.heap.get(&c).cloned() else { return v };
+                let Some(HeapObj::Object { props, proto, class: ObjClass::FinalCell { .. }, private }) = s.heap.get(&c).cloned() else { return v };
                 if !s.escaped.contains(&c) {
                     return v;
                 }
@@ -1842,7 +1842,7 @@ impl Js {
                         p
                     })
                     .collect();
-                Abs::Ref(s.alloc(HeapObj::Object { props, proto, class: ObjClass::FinalCell { made: Some(self.escape_var(c)) } }))
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto, class: ObjClass::FinalCell { made: Some(self.escape_var(c)) }, private }))
             }
             _ => v,
         }
@@ -2183,7 +2183,7 @@ impl Js {
         let Abs::Ref(m) = &module else { unreachable!("an element's module is a handle") };
         let HeapObj::Builtin { data: md, .. } = &s.heap[m] else { unreachable!("an element's module is a handle") };
         let ty = Abs::Dyn(RExpr::Get(Box::new(module_value(md)), "Fragment".into()));
-        let props = s.alloc(HeapObj::Object { props: vec![Prop::data("children".into(), items)], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
+        let props = s.alloc(HeapObj::Object { props: vec![Prop::data("children".into(), items)], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() });
         let data = vec![module, ty, key, Abs::Null, Abs::Ref(props), Abs::Bool(true), Abs::Bool(true), Abs::Undef];
         Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() }))
     }
@@ -2283,7 +2283,7 @@ impl Js {
         let m = m?;
         // (Its parent, as its definition gave it: React's `Component`.)
         let _ = parent;
-        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto: m.prototype, class: ObjClass::Ordinary });
+        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto: m.prototype, class: ObjClass::Ordinary, private: Vec::new() });
         self.creation_pc.borrow_mut().insert(obj, pc);
         let component = Abs::Ref(s.alloc(HeapObj::Closure {
             fid: react.model[COMPONENT],
@@ -2444,7 +2444,7 @@ impl Js {
         let mount = if self.simple_class(s, &ty).is_none() && self.first_render_root() { self.mount_of(s, &ty) } else { None };
         if let Some(m) = mount {
             let react = self.react.as_ref().expect("--react");
-            let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }));
+            let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
             let mount = Abs::Ref(s.alloc(HeapObj::Closure { fid: react.model[MOUNT], captured: vec![], props: vec![], proto: INTRINSIC_PROTO, known: true, once: false, ident: None }));
             s.top_mut().ostack.push(mount);
             s.top_mut().ostack.extend([ty, props, context, m.derive]);
@@ -2455,7 +2455,7 @@ impl Js {
         }
         let (callee, this, args) = match self.simple_class(s, &ty) {
             Some(c) => {
-                let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }));
+                let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
                 let mut iprops = vec![Prop::data("props".into(), props), Prop::data("context".into(), context)];
                 let mut render = None;
                 for (n, m) in &c.methods {
@@ -2464,7 +2464,7 @@ impl Js {
                     }
                     iprops.push(Prop::data(n.clone(), m.clone()));
                 }
-                let instance = Abs::Ref(s.alloc(HeapObj::Object { props: iprops, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }));
+                let instance = Abs::Ref(s.alloc(HeapObj::Object { props: iprops, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
                 let render = render.expect("a simple class has a render");
                 let callee = match render {
                     Abs::Dyn(_) => self.known_callee(s, render),
@@ -2481,7 +2481,7 @@ impl Js {
                 // (A function component of no `contextTypes` (see
                 // `plain_function`) is given React's empty legacy context.)
                 if fid.is_some_and(|f| self.nparams[f] >= 2) {
-                    let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }));
+                    let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
                     (callee, Abs::Undef, vec![props, context])
                 } else {
                     (callee, Abs::Undef, vec![props])
@@ -2675,7 +2675,7 @@ impl Js {
             // read.)
             let defaults_obj = if plain.is_some() && !defaults.is_empty() && self.pristine("Object") {
                 let props = defaults.iter().map(|(k, v)| Prop::data(k.clone(), v.clone())).collect();
-                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }))
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }))
             } else {
                 Abs::Undef
             };
@@ -2686,7 +2686,7 @@ impl Js {
         match args.get(1).cloned().unwrap_or(Abs::Undef) {
             Abs::Null | Abs::Undef => {}
             Abs::Ref(c) => {
-                let HeapObj::Object { props: cp, proto, class: ObjClass::Ordinary } = s.heap.get(&c)? else { return None };
+                let HeapObj::Object { props: cp, proto, class: ObjClass::Ordinary, .. } = s.heap.get(&c)? else { return None };
                 if *proto != INTRINSIC_PROTO {
                     return None;
                 }
@@ -2739,7 +2739,7 @@ impl Js {
                 None => props.push(Prop::data(k, v)),
             }
         }
-        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
+        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() });
         let data = vec![module, ty, key, r, Abs::Ref(p), Abs::Bool(spread), Abs::Bool(props_known), Abs::Undef];
         Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })))
     }
@@ -2825,7 +2825,7 @@ impl Js {
             return None;
         }
         let Abs::Ref(p) = &data[E_PROPS] else { return None };
-        let HeapObj::Object { props: given, proto, class: ObjClass::Ordinary } = s.heap.get(p).cloned()? else { return None };
+        let HeapObj::Object { props: given, proto, class: ObjClass::Ordinary, .. } = s.heap.get(p).cloned()? else { return None };
         if proto != INTRINSIC_PROTO || given.iter().any(|q| !matches!(q.val, PVal::Data(_))) {
             return None;
         }
@@ -2840,7 +2840,7 @@ impl Js {
         match args.get(1).cloned().unwrap_or(Abs::Undef) {
             Abs::Null | Abs::Undef => {}
             Abs::Ref(c) => {
-                let HeapObj::Object { props: cp, proto, class: ObjClass::Ordinary } = s.heap.get(&c).cloned()? else { return None };
+                let HeapObj::Object { props: cp, proto, class: ObjClass::Ordinary, .. } = s.heap.get(&c).cloned()? else { return None };
                 if proto != INTRINSIC_PROTO {
                     return None;
                 }
@@ -2904,7 +2904,7 @@ impl Js {
                 None => props.push(Prop::data("children".into(), kids)),
             }
         }
-        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
+        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() });
         let nd = vec![data[E_MODULE].clone(), data[E_TYPE].clone(), key, r, Abs::Ref(p), spread, Abs::Bool(true), Abs::Undef];
         Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() })))
     }
@@ -2930,7 +2930,7 @@ impl Js {
                 }
                 iprops.push(Prop::data(n.clone(), m.clone()));
             }
-            let instance = Abs::Ref(s.alloc(HeapObj::Object { props: iprops, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }));
+            let instance = Abs::Ref(s.alloc(HeapObj::Object { props: iprops, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
             let render = render.expect("a simple class has a render");
             let callee = match render {
                 Abs::Dyn(_) => self.known_callee(s, render),
@@ -3579,7 +3579,7 @@ impl Js {
         for (j, d) in data.iter().enumerate() {
             let sh = match (j, d) {
                 (E_PROPS, Abs::Ref(p)) => {
-                    let Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary }) = heap.get(p) else { return None };
+                    let Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary, .. }) = heap.get(p) else { return None };
                     if *proto != INTRINSIC_PROTO {
                         return None;
                     }

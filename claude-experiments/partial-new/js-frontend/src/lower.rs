@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use partial::js::{
     Bop, Clause, Expr, FnKind, FuncDef, PropDef, PropKey, Stmt, ATTR_CONFIGURABLE, ATTR_ENUMERABLE, ATTR_WRITABLE,
-    TEMPLATE_TO_STRING,
+    PRIVATE_MAP_HELPER, PRIVATE_SET_HELPER, TEMPLATE_TO_STRING,
 };
 use partial::jsnum::JsNum;
 
@@ -2433,7 +2433,7 @@ impl Compiler {
             ctx.privates.insert(n.clone(), PrivInfo { kind: *kind, is_static: *is_static, class: class_index });
             if *kind == PrivKind::Field {
                 let slot = ctx.declare_boxed(n, false);
-                stmts.push(Stmt::Let(slot, Expr::New(Box::new(Expr::Global("WeakMap".into())), vec![])));
+                stmts.push(Stmt::Let(slot, Expr::Call(Box::new(Expr::Global(PRIVATE_MAP_HELPER.into())), vec![])));
             } else {
                 // (Set once the methods exist, which may refer to each other.)
                 let slot = ctx.declare_boxed(n, true);
@@ -2443,7 +2443,7 @@ impl Compiler {
         for (brand, used) in [("%ibrand", instance_brand), ("%sbrand", static_brand)] {
             if used {
                 let slot = ctx.declare_boxed(brand, false);
-                stmts.push(Stmt::Let(slot, Expr::New(Box::new(Expr::Global("WeakSet".into())), vec![])));
+                stmts.push(Stmt::Let(slot, Expr::Call(Box::new(Expr::Global(PRIVATE_SET_HELPER.into())), vec![])));
             }
         }
         // Fields, in order. A computed key is evaluated once, with the

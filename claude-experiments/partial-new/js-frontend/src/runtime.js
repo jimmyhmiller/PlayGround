@@ -10,6 +10,18 @@ function __pe_forInKeys(o) {
   return keys;
 }
 
+// helper: __pe_privateMap
+// The store of a class's private field: its values by instance.
+function __pe_privateMap() {
+  return new WeakMap();
+}
+
+// helper: __pe_privateSet
+// The brand of a class's private methods: the objects that have them.
+function __pe_privateSet() {
+  return new WeakSet();
+}
+
 // helper: __pe_args
 // A fresh (sloppy) arguments object of the arguments given.
 function __pe_args() {

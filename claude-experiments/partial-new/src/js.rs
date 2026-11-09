@@ -825,6 +825,20 @@ impl From<Vec<Abs>> for ArrayObj {
     }
 }
 
+/// An object's entry in a class-private store (the `WeakMap` of a private
+/// field's values, the `WeakSet` of a private method's brand: see
+/// `js-frontend`'s lowering of private names) that is a runtime value
+/// (`store`, its variable: see `Js::private_store_vars`), while the object
+/// itself is not: no runtime code can have read or written the entry
+/// (only code holding the object can), so it is the object's, kept with
+/// it, and made at runtime when the object is (`Js::mat_obj`). `val`: the
+/// field's value (`None` for a brand).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct PrivEntry {
+    store: usize,
+    val: Option<Abs>,
+}
+
 /// The default prototype of an object, meaning the realm's intrinsic one:
 /// `%Object.prototype%` for an ordinary object, `%Function.prototype%` for a
 /// function. This model treats the intrinsics as unmodified, which is what
@@ -834,9 +848,11 @@ const INTRINSIC_PROTO: Abs = Abs::Undef;
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum HeapObj {
-    /// An ordinary object: own properties, `[[Prototype]]`, and its class
-    /// (an arguments object is an ordinary object tagged `Arguments`).
-    Object { props: Vec<Prop>, proto: Abs, class: ObjClass },
+    /// An ordinary object: own properties, `[[Prototype]]`, its class (an
+    /// arguments object is an ordinary object tagged `Arguments`), and its
+    /// entries in class-private stores that are runtime values (see
+    /// `PrivEntry`).
+    Object { props: Vec<Prop>, proto: Abs, class: ObjClass, private: Vec<PrivEntry> },
     /// An array (prototype `%Array.prototype%`): its elements, and any named
     /// own properties (a match result's `index`/`input`/`groups`, `arr.k = v`).
     Array(ArrayObj),
@@ -1260,7 +1276,7 @@ const GEN_DONE: u8 = 3;
 
 impl HeapObj {
     fn object(props: Vec<Prop>) -> HeapObj {
-        HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }
+        HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }
     }
     fn closure(fid: usize, captured: Vec<Abs>) -> HeapObj {
         HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: true, once: false, ident: None }
@@ -1284,9 +1300,10 @@ impl HeapObj {
             }
         }
         match self {
-            HeapObj::Object { props: ps, proto, .. } => {
+            HeapObj::Object { props: ps, proto, private, .. } => {
                 props(ps, &mut out);
                 out.push(proto);
+                out.extend(private.iter().filter_map(|e| e.val.as_ref()));
             }
             HeapObj::Array(a) => {
                 out.extend(a.elems.iter());
@@ -1329,9 +1346,10 @@ impl HeapObj {
             }
         }
         match self {
-            HeapObj::Object { props: ps, proto, .. } => {
+            HeapObj::Object { props: ps, proto, private, .. } => {
                 props(ps, &mut out);
                 out.push(proto);
+                out.extend(private.iter_mut().filter_map(|e| e.val.as_mut()));
             }
             HeapObj::Array(a) => {
                 out.extend(a.elems.iter_mut());
@@ -1413,7 +1431,7 @@ impl HeapObj {
     /// A plain data object: intrinsic prototype, only default-attribute data
     /// properties. The common case, materialized as an object literal.
     fn is_plain_object(&self) -> bool {
-        matches!(self, HeapObj::Object { props, proto: Abs::Undef, class: ObjClass::Ordinary | ObjClass::FinalCell { .. } }
+        matches!(self, HeapObj::Object { props, proto: Abs::Undef, class: ObjClass::Ordinary | ObjClass::FinalCell { .. }, .. }
             if props.iter().all(|p| p.attrs == DEFAULT_ATTRS && matches!(p.val, PVal::Data(_))))
     }
 }
@@ -1730,7 +1748,7 @@ impl State {
     /// weak key is not reached through it; an entry's value is reached only
     /// once its key is.
     fn prune_weak_entries(&mut self) {
-        let weak = |o: &HeapObj| matches!(o, HeapObj::Builtin { kind, .. } if kind == "WeakMap" || kind == "WeakSet");
+        let weak = |o: &HeapObj| matches!(o, HeapObj::Builtin { kind, .. } if is_weak(kind));
         if !self.heap.iter().any(|(_, o)| weak(o)) {
             return;
         }
@@ -3510,6 +3528,11 @@ pub struct Js {
     residual_strict: std::cell::Cell<bool>,
     /// The residual function whose body is being made (`None`: the entry).
     current_body: std::cell::Cell<Option<usize>>,
+    /// The variables that are a class's private store at runtime (see
+    /// `is_private_store`), by the residual function body they are
+    /// assigned in (`current_body`: each body has variables of its own),
+    /// each with whether it is a field's (a `WeakMap`).
+    private_store_vars: std::cell::RefCell<HashMap<(usize, Option<usize>), bool>>,
     /// A probe (`call_unfolds`) is making the call it probes: that call is
     /// made inline.
     probing_known_call: std::cell::Cell<bool>,
@@ -4376,6 +4399,7 @@ impl Js {
             react_root_memo: RefCell::new(HashMap::new()),
             residual_strict: std::cell::Cell::new(false),
             current_body: std::cell::Cell::new(None),
+            private_store_vars: std::cell::RefCell::new(HashMap::new()),
             probing_known_call: std::cell::Cell::new(false),
             mat_deferred: std::cell::RefCell::new(Vec::new()),
             mat_in_progress: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -4938,7 +4962,7 @@ impl Js {
             return None;
         }
         let PVal::Data(Abs::Ref(p)) = &props.iter().find(|pr| pr.key == "prototype")?.val else { return None };
-        let HeapObj::Object { props: pprops, proto: Abs::Dyn(RExpr::Var(pp)), class: ObjClass::Ordinary } = heap.get(p)? else { return None };
+        let HeapObj::Object { props: pprops, proto: Abs::Dyn(RExpr::Var(pp)), class: ObjClass::Ordinary, .. } = heap.get(p)? else { return None };
         let inherits = matches!(self.declared_types.borrow().get(pp), Some((RExpr::Get(b, k), _)) if k == "prototype" && **b == RExpr::Var(*parent));
         if !inherits {
             return None;
@@ -4965,7 +4989,7 @@ impl Js {
             return false;
         }
         let Some(PVal::Data(Abs::Ref(p))) = props.iter().find(|p| p.key == "prototype").map(|p| &p.val) else { return false };
-        let Some(HeapObj::Object { props: pp, proto: Abs::Dyn(pe), class: ObjClass::Ordinary }) = heap.get(p) else { return false };
+        let Some(HeapObj::Object { props: pp, proto: Abs::Dyn(pe), class: ObjClass::Ordinary, .. }) = heap.get(p) else { return false };
         let inherits = match pe {
             RExpr::Get(b, k) => k == "prototype" && **b == *parent,
             RExpr::Var(t) => matches!(self.declared_types.borrow().get(t), Some((RExpr::Get(b, k), _)) if k == "prototype" && **b == *parent),
@@ -4996,7 +5020,7 @@ impl Js {
                 let v = match &p.val {
                     PVal::Data(v) => prim(v).map(FnObjectValue::Prim).or_else(|| match v {
                         Abs::Ref(r) => match heap.get(r) {
-                            Some(HeapObj::Object { props: rp, proto, class: ObjClass::Ordinary }) if *proto == INTRINSIC_PROTO => rp
+                            Some(HeapObj::Object { props: rp, proto, class: ObjClass::Ordinary, .. }) if *proto == INTRINSIC_PROTO => rp
                                 .iter()
                                 .map(|q| match &q.val {
                                     PVal::Data(x) if q.attrs & ENUMERABLE != 0 => prim(x).map(|e| (q.key.clone(), e)),
@@ -5468,6 +5492,7 @@ impl Js {
             props: vec![Prop { key: "value".to_string(), val: PVal::Data(v), attrs: DEFAULT_ATTRS }],
             proto: Abs::Undef,
             class: ObjClass::FinalCell { made: None },
+            private: Vec::new(),
         }))
     }
 
@@ -5493,7 +5518,7 @@ impl Js {
             }
             KnownVal::Record(fields) => {
                 let props = fields.into_iter().map(|(k, p)| Prop::data(k, self.known_abs(s, p))).collect();
-                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }))
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }))
             }
             KnownVal::List(items) => {
                 let elems = items.into_iter().map(|p| self.known_abs(s, p)).collect();
@@ -5957,7 +5982,7 @@ impl Js {
             props.push(Prop { key: "callee".into(), val: PVal::Data(callee.clone()), attrs: WRITABLE | CONFIGURABLE });
         }
         let mapped = if self.mapped_arguments[fid] { args.len().min(self.nparams[fid]) } else { 0 };
-        s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Arguments { strict, mapped } })
+        s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Arguments { strict, mapped }, private: Vec::new() })
     }
 
     /// The ops rebuilding the suspended generator activation `f` as a runtime
@@ -6751,18 +6776,40 @@ fn is_iterator_kind(kind: &str) -> bool {
 /// (`alive` false), so a live iterator's position is unaffected, as in the
 /// spec's entry list.
 fn collection_stride(kind: &str) -> usize {
-    if matches!(kind, "Map" | "WeakMap") { 3 } else { 2 }
+    if matches!(kind, "Map" | "WeakMap" | "PrivateMap") { 3 } else { 2 }
 }
 
 /// The modeled collections: `Map` and `Set`, and `WeakMap` and `WeakSet`
 /// (the same entry lists; their keys are objects, and they are neither
-/// iterable nor sized).
+/// iterable nor sized), of which a class's private stores are some (see
+/// `is_private_store`).
 fn is_collection(kind: &str) -> bool {
-    matches!(kind, "Map" | "Set" | "WeakMap" | "WeakSet")
+    matches!(kind, "Map" | "Set") || is_weak(kind)
+}
+
+/// A `WeakMap` or `WeakSet`, a private store included.
+fn is_weak(kind: &str) -> bool {
+    matches!(kind, "WeakMap" | "WeakSet") || is_private_store(kind)
+}
+
+/// A class's private store (`PRIVATE_MAP_HELPER`, `PRIVATE_SET_HELPER`): a
+/// `WeakMap` / `WeakSet` that only its private name reaches.
+fn is_private_store(kind: &str) -> bool {
+    matches!(kind, "PrivateMap" | "PrivateSet")
+}
+
+/// The constructor of a collection's runtime value.
+fn collection_ctor(kind: &str) -> &str {
+    match kind {
+        "PrivateMap" => "WeakMap",
+        "PrivateSet" => "WeakSet",
+        k => k,
+    }
 }
 
 /// The strong collection whose entry layout and semantics a collection uses.
 fn collection_base(kind: &str) -> &str {
+    let kind = collection_ctor(kind);
     kind.strip_prefix("Weak").unwrap_or(kind)
 }
 
@@ -7151,7 +7198,7 @@ fn builtin_prototype_typeof(g: &str) -> Option<&'static str> {
         | "AggregateError" | "EvalError" | "RangeError" | "ReferenceError" | "SyntaxError" | "TypeError" | "URIError"
         | "ArrayBuffer" | "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array"
         | "Float32Array" | "Float64Array" | "Uint8ClampedArray" | "BigUint64Array" | "BigInt64Array" | "DataView"
-        | "Map" | "BigInt" | "Set" | "WeakMap" | "WeakSet" | "WeakRef" | "TextDecoder" | "TextEncoder" => Some("object"),
+        | "Map" | "BigInt" | "Set" | "WeakMap" | "WeakSet" | "PrivateMap" | "PrivateSet" | "WeakRef" | "TextDecoder" | "TextEncoder" => Some("object"),
         _ => None,
     }
 }
@@ -7272,6 +7319,13 @@ fn throw_type_error_expr() -> RExpr {
 /// Residual helpers returning a fresh (empty) arguments object: sloppy (its
 /// `callee` the helper) and strict. Codegen defines whichever is used.
 pub const SLOPPY_ARGUMENTS_HELPER: &str = "__pe_args";
+/// The runtime helpers (`runtime.js`) a class's private names are made by:
+/// a private field's store (a `WeakMap` of its values by object) and a
+/// private method's brand (a `WeakSet`). Only the lowering of the class
+/// that declares one holds it, so no code can change it but by its private
+/// name (see `PrivEntry`).
+pub const PRIVATE_MAP_HELPER: &str = "__pe_privateMap";
+pub const PRIVATE_SET_HELPER: &str = "__pe_privateSet";
 pub const STRICT_ARGUMENTS_HELPER: &str = "__pe_strictArgs";
 
 fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
@@ -7279,6 +7333,7 @@ fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
         return Some(throw_type_error_expr());
     }
     let (base, method) = kind.split_once(".prototype.")?;
+    let base = collection_ctor(base);
     // %TypedArray%.prototype, which every typed array prototype inherits.
     if base == "TypedArray" {
         let get_proto = RExpr::Get(Box::new(RExpr::Global("Object".into())), "getPrototypeOf".into());
@@ -7564,8 +7619,12 @@ fn skel_of(heap: &Heap, v: &Abs, depth: usize) -> Skel {
 fn pure_growth(old: &HeapObj, new: &HeapObj) -> bool {
     match (old, new) {
         (HeapObj::Array(a), HeapObj::Array(b)) => b.len() > a.len() && b[..a.len()] == a[..],
-        (HeapObj::Object { props: a, proto: pa, class: ca }, HeapObj::Object { props: b, proto: pb, class: cb }) => {
-            pa == pb && ca == cb && b.len() > a.len() && a.iter().all(|p| b.contains(p))
+        (HeapObj::Object { props: a, proto: pa, class: ca, private: xa }, HeapObj::Object { props: b, proto: pb, class: cb, private: xb }) => {
+            pa == pb
+                && ca == cb
+                && b.len() + xb.len() > a.len() + xa.len()
+                && a.iter().all(|p| b.contains(p))
+                && xa.iter().all(|e| xb.contains(e))
         }
         (HeapObj::Builtin { kind: k1, data: a }, HeapObj::Builtin { kind: k2, data: b }) => {
             k1 == k2 && b.len() > a.len() && b.slice(0..a.len()) == a.to_vec()
@@ -7591,12 +7650,22 @@ fn obj_cell_labels(o: &HeapObj) -> Vec<String> {
         }
     }
     // (The class rides on the prototype's label, so objects of different
-    // classes never share a shape.)
+    // classes never share a shape; so do the private brands an object has,
+    // which hold no value.)
+    let brands: Vec<usize> = match o {
+        HeapObj::Object { private, .. } => private.iter().filter(|e| e.val.is_none()).map(|e| e.store).collect(),
+        _ => Vec::new(),
+    };
     match o {
         HeapObj::Object { class: ObjClass::Arguments { strict, mapped }, .. } => {
-            out.push(format!("[[Prototype]] Arguments {strict} {mapped}"))
+            out.push(format!("[[Prototype]] Arguments {strict} {mapped} {brands:?}"))
         }
-        _ => out.push("[[Prototype]]".to_string()),
+        _ => out.push(format!("[[Prototype]] {brands:?}")),
+    }
+    // (Then a private field's value per entry, after the prototype as in
+    // `HeapObj::children`.)
+    if let HeapObj::Object { private, .. } = o {
+        out.extend(private.iter().filter(|e| e.val.is_some()).map(|e| format!("#private {}", e.store)));
     }
     out
 }
@@ -8734,14 +8803,14 @@ impl Js {
                         // A modeled Map/Set: `size`, and its methods.
                         HeapObj::Builtin { kind, data } if is_collection(kind) => {
                             let stride = collection_stride(kind);
-                            if k == "size" && !kind.starts_with("Weak") {
+                            if k == "size" && !is_weak(kind) {
                                 let n = data.chunks(stride).iter().filter(|c| c[stride - 1] == Abs::Bool(true)).count();
                                 return self.push(s, Abs::Num(JsNum::int(n as i64)));
                             }
                             let methods: &[&str] = match kind.as_str() {
                                 "Map" => &["get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries"],
                                 "Set" => &["add", "has", "delete", "clear", "forEach", "keys", "values", "entries"],
-                                "WeakMap" => &["get", "set", "has", "delete"],
+                                "WeakMap" | "PrivateMap" => &["get", "set", "has", "delete"],
                                 _ => &["add", "has", "delete"],
                             };
                             if methods.contains(&k.as_str()) {
@@ -11041,7 +11110,7 @@ impl Js {
                     return None;
                 }
                 match st.heap.get(x)? {
-                    HeapObj::Object { props, proto, class } if *proto == INTRINSIC_PROTO && *class == ObjClass::Ordinary => {
+                    HeapObj::Object { props, proto, class, .. } if *proto == INTRINSIC_PROTO && *class == ObjClass::Ordinary => {
                         let mut fields = Vec::with_capacity(props.len());
                         for p in props {
                             let PVal::Data(pv) = &p.val else { return None };
@@ -11331,7 +11400,7 @@ impl Js {
                 let (ex, ey) = (self.choice_read_dyn(s, *x, key)?, self.choice_read_dyn(s, *y, key)?);
                 Some(RExpr::Opaque("?:".into(), vec![c.clone(), assume_cond(&ex, &c, true), assume_cond(&ey, &c, false)]))
             }
-            HeapObj::Object { props, proto, class: ObjClass::Ordinary } if *proto == INTRINSIC_PROTO && props.len() <= MAX_PROPS && self.pristine("Object") => {
+            HeapObj::Object { props, proto, class: ObjClass::Ordinary, .. } if *proto == INTRINSIC_PROTO && props.len() <= MAX_PROPS && self.pristine("Object") => {
                 let op = RExpr::Get(Box::new(RExpr::Global("Object".into())), "prototype".into());
                 let is = |k: &str| RExpr::Bin(Bop::Eq, Box::new(key.clone()), Box::new(RExpr::Str(k.to_string())));
                 let mut e = RExpr::Opaque("?:".into(), vec![is("__proto__"), op.clone(), RExpr::Index(Box::new(op), Box::new(key.clone()))]);
@@ -11520,7 +11589,7 @@ impl Js {
         let mut seen = std::collections::HashSet::new();
         for (leaf, _) in &leaves {
             let plain = |o: &HeapObj| {
-                matches!(o, HeapObj::Object { props, proto, class: ObjClass::Ordinary }
+                matches!(o, HeapObj::Object { props, proto, class: ObjClass::Ordinary, .. }
                     if *proto == INTRINSIC_PROTO && props.iter().all(|p| matches!(p.val, PVal::Data(_)) && p.attrs & WRITABLE != 0))
             };
             let ok = match s.heap.get(leaf) {
@@ -11783,7 +11852,7 @@ impl Js {
         let is_fn = |s: &State, v: &Abs| matches!(v, Abs::Ref(c) if matches!(s.heap.get(c), Some(HeapObj::Closure { .. })));
         stack.push(*a);
         let r = match s.heap.get(a)?.clone() {
-            HeapObj::Object { props, proto, class: ObjClass::Ordinary } if proto == INTRINSIC_PROTO && props.iter().all(|p| p.key != "toJSON") => {
+            HeapObj::Object { props, proto, class: ObjClass::Ordinary, .. } if proto == INTRINSIC_PROTO && props.iter().all(|p| p.key != "toJSON") => {
                 let mut kept = Vec::new();
                 for p in own_keys_order(&props) {
                     if p.attrs & ENUMERABLE == 0 {
@@ -11832,11 +11901,11 @@ impl Js {
         }
         for (leaf, path) in leaves {
             let Some(o) = s.heap.get(&leaf).cloned() else { continue };
-            let HeapObj::Object { props, proto, class } = &o else { continue };
+            let HeapObj::Object { props, proto, class, private } = &o else { continue };
             if !props.iter().any(|p| p.key == k) {
                 continue;
             }
-            let without = HeapObj::Object { props: props.iter().filter(|p| p.key != k).cloned().collect(), proto: proto.clone(), class: *class };
+            let without = HeapObj::Object { props: props.iter().filter(|p| p.key != k).cloned().collect(), proto: proto.clone(), class: *class, private: private.clone() };
             if path.is_empty() {
                 s.heap.insert(leaf, without);
                 continue;
@@ -11874,7 +11943,7 @@ impl Js {
     fn choice_define(&self, s: &mut State, addr: usize, key: &Abs, desc: &Abs, pc: usize, out: &mut Vec<Op>) -> bool {
         let Some(k) = self.prop_key_static(s, key) else { return false };
         let Abs::Ref(d) = desc else { return false };
-        let Some(HeapObj::Object { props: dp, proto, class: ObjClass::Ordinary }) = s.heap.get(d) else { return false };
+        let Some(HeapObj::Object { props: dp, proto, class: ObjClass::Ordinary, .. }) = s.heap.get(d) else { return false };
         if *proto != INTRINSIC_PROTO || k == "__proto__" {
             return false;
         }
@@ -12255,7 +12324,7 @@ impl Js {
             // (A function of known code inherits from `Function.prototype`,
             // which, unmodified, inherits the accessor too.)
             let (props, proto) = match s.heap.get(&cur)? {
-                HeapObj::Object { props, proto, class } if *class == ObjClass::Ordinary => (props, proto),
+                HeapObj::Object { props, proto, class, .. } if *class == ObjClass::Ordinary => (props, proto),
                 HeapObj::Closure { props, proto, known: true, .. } if self.pristine("Function") => (props, proto),
                 HeapObj::Object { .. } | HeapObj::Closure { .. } => return Some(false),
                 _ => return None,
@@ -12913,7 +12982,7 @@ impl Js {
     /// already match, deleted if `o` lacks them; its prototype if changed.
     /// `kids` are `o`'s materialized children.
     fn arguments_props(&self, dst: usize, addr: usize, o: &HeapObj, kids: &[RExpr], npassed: usize, heap: &Heap) -> Vec<Op> {
-        let HeapObj::Object { props, proto, class: ObjClass::Arguments { strict, .. } } = o else {
+        let HeapObj::Object { props, proto, class: ObjClass::Arguments { strict, .. }, .. } = o else {
             unreachable!("not an arguments object")
         };
         let thrower = |v: &Abs| is_thrower(heap, v);
@@ -14095,6 +14164,18 @@ impl Js {
             *self.debug_callee.borrow_mut() = Some(d);
         }
 
+        // A method of a class's private store that is a runtime value, on
+        // an object that is not: that object's entry (see `PrivEntry`).
+        if let (Abs::Dyn(RExpr::Get(o, m)), Abs::Dyn(RExpr::Var(v))) = (&callee, &this) {
+            if matches!(&**o, RExpr::Var(x) if x == v) {
+                if let Some(r) = self.private_entry_call(s, *v, m, &args) {
+                    s.top_mut().pc += 1;
+                    self.finish_call(s, r, Abs::Undef, ret, pc, out);
+                    return Step::Continue;
+                }
+            }
+        }
+
         // A Prepack intrinsic the environment defines.
         if let Some(name) = self.env_intrinsic(&callee) {
             return self.call_intrinsic(s, name, args, pc, out, ret);
@@ -14175,7 +14256,7 @@ impl Js {
         // modeled sources after the last runtime one write are known of `t`
         // (until something may change them).
         if let (Abs::Dyn(RExpr::Get(f, m)), Some(Abs::Ref(t))) = (&callee, args.first().cloned()) {
-            let plain_target = matches!(s.heap.get(&t), Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary })
+            let plain_target = matches!(s.heap.get(&t), Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary, .. })
                 if *proto == INTRINSIC_PROTO && props.iter().all(|p| matches!(p.val, PVal::Data(_)) && p.attrs & WRITABLE != 0 && p.key != "__proto__"));
             if m == "assign"
                 && matches!(&**f, RExpr::Global(g) if g == "Object")
@@ -14443,7 +14524,7 @@ impl Js {
                     let (ck, m, recv) = (ck.clone(), mk[ck.len() + ".prototype.".len()..].to_string(), *recv);
                     // (A weak collection's key must be an object: anything
                     // else is a TypeError for `set`/`add`, left to runtime.)
-                    let weak_key_ok = !ck.starts_with("Weak") || !matches!(m.as_str(), "set" | "add") || matches!(args.first(), Some(Abs::Ref(_)));
+                    let weak_key_ok = !is_weak(&ck) || !matches!(m.as_str(), "set" | "add") || matches!(args.first(), Some(Abs::Ref(_)));
                     let ck = collection_base(&ck).to_string();
                     if !weak_key_ok {
                         // (falls through to the runtime call)
@@ -14681,6 +14762,14 @@ impl Js {
             if let Some(v) = self.fold_global_call(s, g, &args) {
                 s.top_mut().pc += 1;
                 self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                return Step::Continue;
+            }
+            // (A class's private store, empty.)
+            if (g == PRIVATE_MAP_HELPER || g == PRIVATE_SET_HELPER) && args.is_empty() {
+                let kind = if g == PRIVATE_MAP_HELPER { "PrivateMap" } else { "PrivateSet" };
+                let a = s.alloc(HeapObj::Builtin { kind: kind.into(), data: vec![].into() });
+                s.top_mut().pc += 1;
+                self.finish_call(s, Abs::Ref(a), Abs::Undef, ret, pc, out);
                 return Step::Continue;
             }
             if g == "__pe_forInKeys" {
@@ -15251,14 +15340,14 @@ impl Js {
                             return None;
                         }
                     }
-                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary });
+                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary, private: Vec::new() });
                     self.creation_pc.borrow_mut().insert(o, pc);
                     Some(Abs::Ref(o))
                 }
                 // (A runtime object the path knows is one: a modeled object
                 // inheriting from it, as `SetProto` makes one.)
                 p @ Abs::Dyn(_) if self.runtime_object(s, &p) => {
-                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary });
+                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary, private: Vec::new() });
                     self.creation_pc.borrow_mut().insert(o, pc);
                     Some(Abs::Ref(o))
                 }
@@ -15700,7 +15789,7 @@ impl Js {
                 }
             }
             // (A match's `groups` object has no prototype.)
-            let g = s.alloc(HeapObj::Object { props, proto: Abs::Null, class: ObjClass::Ordinary });
+            let g = s.alloc(HeapObj::Object { props, proto: Abs::Null, class: ObjClass::Ordinary, private: Vec::new() });
             self.creation_pc.borrow_mut().insert(g, pc);
             Abs::Ref(g)
         } else {
@@ -16433,7 +16522,7 @@ impl Js {
                             }
                             _ => INTRINSIC_PROTO,
                         };
-                        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary });
+                        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary, private: Vec::new() });
                         self.creation_pc.borrow_mut().insert(obj, pc);
                         let nt = s.top().new_target.clone();
                         s.top_mut().ostack.push(parent.clone());
@@ -16731,7 +16820,7 @@ impl Js {
                                 }
                                 _ => INTRINSIC_PROTO,
                             };
-                            let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary });
+                            let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary, private: Vec::new() });
                             self.creation_pc.borrow_mut().insert(obj, pc);
                             let callee_v = callee.clone();
                             s.top_mut().ostack.push(callee);
@@ -16968,6 +17057,12 @@ impl Js {
         if let Some(saved) = saved {
             self.react_restore_method_root(saved);
         }
+        // (Its private entries: see `mat_obj`.)
+        if let Some(HeapObj::Object { private, .. }) = heap.get(&addr) {
+            let vals: Vec<Option<RExpr>> = private.clone().iter().map(|e| e.val.as_ref().map(|v| self.mat_inline(v, heap, out, seen))).collect();
+            let ops = self.private_entry_ops(dst, addr, heap, vals);
+            out.extend(ops);
+        }
     }
 
     fn mat_inline_obj_now(
@@ -17181,7 +17276,10 @@ impl Js {
                 }
                 let arr = self.aux_var(18, addr, 0);
                 out.push(Op::NewArray { dst: arr, elems: items });
-                out.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(kind)), vec![RExpr::Var(arr)]) });
+                out.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(collection_ctor(&kind).to_string())), vec![RExpr::Var(arr)]) });
+                if is_private_store(&kind) {
+                    self.private_store_vars.borrow_mut().insert((dst, self.current_body.get()), kind == "PrivateMap");
+                }
             }
             HeapObj::Builtin { kind, .. } if kind.ends_with("Iterator.prototype.next") => {
                 // `Object.getPrototypeOf([][Symbol.iterator]()).next` (or `""`).
@@ -17535,7 +17633,7 @@ impl Js {
             return None;
         }
         match &heap[p] {
-            HeapObj::Object { props, proto, class: ObjClass::Ordinary }
+            HeapObj::Object { props, proto, class: ObjClass::Ordinary, .. }
                 if *proto == INTRINSIC_PROTO
                     && props.first().is_some_and(|c| {
                         c.key == "constructor" && c.val == PVal::Data(Abs::Ref(addr)) && c.attrs == WRITABLE | CONFIGURABLE
@@ -17651,9 +17749,36 @@ impl Js {
         if closure {
             self.drain_mat_deferred(heap, shells, fills, seen);
         }
+        // (Its entries in private stores that are runtime values: made in
+        // them now, see `PrivEntry`.)
+        if let Some(HeapObj::Object { private, .. }) = heap.get(&addr) {
+            let vals: Vec<Option<RExpr>> = private.clone().iter().map(|e| e.val.as_ref().map(|v| self.mat_value(v, heap, shells, fills, seen))).collect();
+            fills.extend(self.private_entry_ops(dst, addr, heap, vals));
+        }
         if let Some(saved) = saved {
             self.react_restore_method_root(saved);
         }
+    }
+
+    /// The ops that make object `dst`'s (at `addr`) entries in the private
+    /// stores that are runtime values (see `PrivEntry`), each a field's
+    /// value already made (`vals`, in entry order; `None` for a brand).
+    fn private_entry_ops(&self, dst: usize, addr: usize, heap: &Heap, vals: Vec<Option<RExpr>>) -> Vec<Op> {
+        let Some(HeapObj::Object { private, .. }) = heap.get(&addr) else { return Vec::new() };
+        let body = self.current_body.get();
+        let mut ops = Vec::new();
+        for (j, (e, val)) in private.iter().zip(vals).enumerate() {
+            let map = *self.private_store_vars.borrow().get(&(e.store, body)).unwrap_or_else(|| {
+                panic!("an object's private entry names v{} as its store, which is no private store of this body ({body:?})", e.store)
+            });
+            assert_eq!(map, val.is_some(), "a private entry of v{} whose kind is not its store's", e.store);
+            let (m, args) = match val {
+                Some(v) => ("set", vec![RExpr::Var(dst), v]),
+                None => ("add", vec![RExpr::Var(dst)]),
+            };
+            ops.push(Op::Eval { dst: self.aux_var(69, addr, j), expr: RExpr::Call(Box::new(RExpr::Get(Box::new(RExpr::Var(e.store)), m.into())), args) });
+        }
+        ops
     }
 
     fn mat_obj_now(
@@ -17961,7 +18086,10 @@ impl Js {
             HeapObj::Builtin { kind, data } if is_collection(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let stride = collection_stride(&kind);
-                shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(kind.clone())), vec![]) });
+                shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(collection_ctor(&kind).to_string())), vec![]) });
+                if is_private_store(&kind) {
+                    self.private_store_vars.borrow_mut().insert((dst, self.current_body.get()), kind == "PrivateMap");
+                }
                 for (j, c) in data.chunks(stride).iter().enumerate() {
                     if c[stride - 1] != Abs::Bool(true) {
                         continue;
@@ -18047,6 +18175,130 @@ impl Js {
         }
     }
 
+    /// Before `addr` escapes: the entries of the private stores the escape
+    /// makes (see `is_private_store`) for objects it does not make (a
+    /// store does not reach its keys: an entry is reached through its key)
+    /// become those objects' own (`PrivEntry`), so the objects stay modeled.
+    /// The stores this detached entries of, each made into its escape
+    /// variable.
+    fn detach_private_entries(&self, s: &mut State, addr: usize) -> Vec<usize> {
+        let private_store = |o: Option<&HeapObj>| matches!(o, Some(HeapObj::Builtin { kind, .. }) if is_private_store(kind));
+        if !s.heap.iter().any(|(_, o)| private_store(Some(o))) {
+            return Vec::new();
+        }
+        // (What the escape makes: through a store, only the entries of keys
+        // it makes or that are runtime values already.)
+        let mut reach: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut work = vec![addr];
+        loop {
+            while let Some(a) = work.pop() {
+                if !reach.insert(a) {
+                    continue;
+                }
+                match s.heap.get(&a) {
+                    Some(o) if !private_store(Some(o)) => work.extend(o.child_refs()),
+                    _ => {}
+                }
+            }
+            for p in reach.iter() {
+                let Some(HeapObj::Builtin { kind, data }) = s.heap.get(p) else { continue };
+                if !is_private_store(kind) {
+                    continue;
+                }
+                let stride = collection_stride(kind);
+                for c in data.chunks(stride) {
+                    if c[stride - 1] != Abs::Bool(true) {
+                        continue;
+                    }
+                    let key_made = match &c[0] {
+                        Abs::Ref(k) => reach.contains(k) || s.escaped.contains(k),
+                        _ => true,
+                    };
+                    if key_made {
+                        work.extend(c[..stride - 1].iter().filter_map(|v| as_ref_addr(v)).filter(|a| !reach.contains(a)));
+                    }
+                }
+            }
+            if work.is_empty() {
+                break;
+            }
+        }
+        let stores: Vec<usize> = reach.iter().copied().filter(|p| private_store(s.heap.get(p)) && !s.escaped.contains(p)).collect();
+        let mut detached = Vec::new();
+        for p in stores {
+            let Some(HeapObj::Builtin { kind, data }) = s.heap.get(&p).cloned() else { continue };
+            let stride = collection_stride(&kind);
+            let store = self.escape_var(p);
+            let mut data = data.to_vec();
+            let mut any = false;
+            for i in (0..data.len()).step_by(stride) {
+                if data[i + stride - 1] != Abs::Bool(true) {
+                    continue;
+                }
+                let Abs::Ref(k) = data[i] else { continue };
+                if reach.contains(&k) || s.escaped.contains(&k) {
+                    continue;
+                }
+                let Some(HeapObj::Object { private, .. }) = s.heap.get_mut(&k) else { continue };
+                let val = (stride == 3).then(|| data[i + 1].clone());
+                private.retain(|e| e.store != store);
+                private.push(PrivEntry { store, val });
+                private.sort_by_key(|e| e.store);
+                data[i + stride - 1] = Abs::Bool(false);
+                any = true;
+            }
+            if any {
+                if let Some(HeapObj::Builtin { data: d, .. }) = s.heap.get_mut(&p) {
+                    *d = data.into();
+                }
+                detached.push(p);
+            }
+        }
+        detached
+    }
+
+    /// `v.m(k, ...)` of a class's private store `v` that is a runtime value
+    /// (see `private_store_vars`), `k` a modeled object that is not: what
+    /// it does to `k`'s entry in `v` (see `PrivEntry`), which no runtime
+    /// code can have read or written. `None` for any other call, which runs
+    /// at runtime.
+    fn private_entry_call(&self, s: &mut State, v: usize, m: &str, args: &[Abs]) -> Option<Abs> {
+        let map = *self.private_store_vars.borrow().get(&(v, self.current_body.get()))?;
+        let Some(Abs::Ref(k)) = args.first() else { return None };
+        let k = *k;
+        if s.escaped.contains(&k) || !self.pristine(if map { "WeakMap" } else { "WeakSet" }) {
+            return None;
+        }
+        let Some(HeapObj::Object { private, .. }) = s.heap.get_mut(&k) else { return None };
+        let at = private.iter().position(|e| e.store == v);
+        let put = |private: &mut Vec<PrivEntry>, val: Option<Abs>| match at {
+            Some(i) => private[i].val = val,
+            None => {
+                private.push(PrivEntry { store: v, val });
+                private.sort_by_key(|e| e.store);
+            }
+        };
+        Some(match (map, m) {
+            (true, "get") => at.and_then(|i| private[i].val.clone()).unwrap_or(Abs::Undef),
+            (_, "has") => Abs::Bool(at.is_some()),
+            (true, "set") => {
+                put(private, Some(args.get(1).cloned().unwrap_or(Abs::Undef)));
+                Abs::Dyn(RExpr::Var(v))
+            }
+            (false, "add") => {
+                put(private, None);
+                Abs::Dyn(RExpr::Var(v))
+            }
+            (_, "delete") => {
+                if let Some(i) = at {
+                    private.remove(i);
+                }
+                Abs::Bool(at.is_some())
+            }
+            _ => return None,
+        })
+    }
+
     fn escape_var(&self, addr: usize) -> usize {
         self.var_id(VarKey::Escape(addr))
     }
@@ -18083,12 +18335,12 @@ impl Js {
         self.forbid_residual_in_try(s, "an object escaping into unmodeled code");
         // (Weak entries whose keys nothing live reaches: a local no longer
         // live is no root.)
-        if s.heap.iter().any(|(_, o)| matches!(o, HeapObj::Builtin { kind, .. } if kind == "WeakMap" || kind == "WeakSet")) {
+        if s.heap.iter().any(|(_, o)| matches!(o, HeapObj::Builtin { kind, .. } if is_weak(kind))) {
             let mut probe = s.clone();
             self.clear_dead(&mut probe);
             probe.prune_weak_entries();
             for (a, o) in probe.heap.iter() {
-                if matches!(o, HeapObj::Builtin { kind, .. } if kind == "WeakMap" || kind == "WeakSet") {
+                if matches!(o, HeapObj::Builtin { kind, .. } if is_weak(kind)) {
                     s.heap.insert(*a, o.clone());
                 }
             }
@@ -18155,8 +18407,12 @@ impl Js {
                 self.debug_callee.borrow().as_deref().unwrap_or("-")
             );
         }
+        let detached = self.detach_private_entries(s, addr);
         let heap = s.heap.clone();
         let (root, made) = self.materialize_value_made(&Abs::Ref(addr), &heap, out);
+        for p in detached {
+            assert_eq!(made.get(&p), Some(&self.escape_var(p)), "a private store made into a variable other than its escape variable");
+        }
         self.react_note_escape(&heap, &made);
         // (A host model's handle whose knowledge runtime code may change,
         // reached: its runtime value from now on, see
