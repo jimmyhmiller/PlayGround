@@ -4904,6 +4904,24 @@ impl Js {
         self.script_decls.iter().any(|(n, lexical)| *lexical && n == name)
     }
 
+    /// `G.prototype` of a standard constructor `G` the program does not
+    /// change, as a runtime value.
+    fn standard_prototype(&self, g: &str) -> Option<Abs> {
+        self.pristine(g).then(|| Abs::Dyn(RExpr::Get(Box::new(RExpr::Global(g.into())), "prototype".into())))
+    }
+
+    /// Which standard prototype (`Object`, `Function`, `Array`) `e` is, if
+    /// it is one (see `standard_prototype`).
+    fn standard_prototype_of<'e>(&self, e: &'e RExpr) -> Option<&'e str> {
+        match e {
+            RExpr::Get(o, k) if k == "prototype" => match &**o {
+                RExpr::Global(g) if matches!(g.as_str(), "Object" | "Function" | "Array") && self.pristine(g) => Some(g.as_str()),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// Does function `fid`'s own code read `new.target`?
     fn reads_new_target(&self, fid: usize) -> bool {
         let hi = self.entries.get(fid + 1).copied().unwrap_or(self.code.len());
@@ -11796,6 +11814,25 @@ impl Js {
                         i
                     });
                 }
+                // (A standard global, or a static method of one: a function
+                // or object, so truthy.)
+                let standard = match e {
+                    RExpr::Global(g) if self.pristine(g) => match builtin_typeof(g) {
+                        Some("function") => Some(crate::facts::T_FUNC),
+                        Some("object") => Some(crate::facts::T_OBJ),
+                        _ => None,
+                    },
+                    RExpr::Get(o, m) => match &**o {
+                        RExpr::Global(g) if standard_static_method(g, m) && self.pristine(g) => Some(crate::facts::T_FUNC),
+                        _ if self.standard_prototype_of(e) == Some("Function") => Some(crate::facts::T_FUNC),
+                        _ if self.standard_prototype_of(e).is_some() => Some(crate::facts::T_OBJ),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(types) = standard {
+                    return Some(crate::facts::Info { types, truthy: Some(true), ..crate::facts::Info::top() });
+                }
                 let lookup = |x: usize| {
                     s.facts.get(&x).cloned().or_else(|| {
                         // (An escaped object's variable.)
@@ -11823,6 +11860,12 @@ impl Js {
     fn decide_bin(&self, s: &State, op: Bop, a: &Abs, b: &Abs) -> Option<Abs> {
         if !a.is_dynamic() && !b.is_dynamic() {
             return None;
+        }
+        // (A standard prototype is itself: `Object.prototype`.)
+        if let (Bop::Eq | Bop::Ne, Abs::Dyn(x), Abs::Dyn(y)) = (op, a, b) {
+            if let (Some(g), Some(h)) = (self.standard_prototype_of(x), self.standard_prototype_of(y)) {
+                return Some(Abs::Bool((g == h) == (op == Bop::Eq)));
+            }
         }
         // (The global object is itself.)
         if matches!(op, Bop::Eq | Bop::Ne) && is_global_object(a) && is_global_object(b) {
@@ -16973,6 +17016,25 @@ impl Js {
                     .collect();
                 Some(new_array(s, keys))
             }
+            // Every own string key, enumerable or not, in order: an
+            // ordinary object's; an array's indices, then `length` (made
+            // with it), then its other keys.
+            ("Object", "getOwnPropertyNames") => {
+                let Abs::Ref(a) = arg(0) else { return None };
+                let keys: Vec<Abs> = match &s.heap[&a] {
+                    o @ HeapObj::Object { class: ObjClass::Ordinary, .. } => {
+                        own_string_keys_order(o.props().unwrap()).into_iter().map(|(k, _)| Abs::Str(k.to_string())).collect()
+                    }
+                    HeapObj::Array(xs) if xs.proto == INTRINSIC_PROTO => {
+                        let mut keys: Vec<Abs> = (0..xs.elems.len()).filter(|i| !xs.holes.contains(i)).map(|i| Abs::Str(i.to_string())).collect();
+                        keys.push(Abs::Str("length".into()));
+                        keys.extend(own_string_keys_order(&xs.props).into_iter().map(|(k, _)| Abs::Str(k.to_string())));
+                        keys
+                    }
+                    _ => return None,
+                };
+                Some(new_array(s, keys))
+            }
             ("Object", "keys") | ("Object", "values") | ("Object", "entries") => {
                 // (Symbol keys are not listed.)
                 let entries: Vec<(String, Abs)> =
@@ -16994,11 +17056,20 @@ impl Js {
             }
             ("Object", "getPrototypeOf") => match &arg(0) {
                 Abs::Ref(a) => match &s.heap[a] {
-                    HeapObj::Object { proto: Abs::Undef, .. } => None,
-                    HeapObj::Object { proto, .. } => Some(proto.clone()),
+                    // (A standard prototype: `Object.prototype`, ...)
+                    HeapObj::Object { proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, .. } => self.standard_prototype("Object"),
+                    HeapObj::Object { proto, .. } if *proto != INTRINSIC_PROTO => Some(proto.clone()),
                     HeapObj::Closure { known: true, proto, .. } if *proto != INTRINSIC_PROTO => Some(proto.clone()),
+                    HeapObj::Closure { known: true, fid, .. } if !self.is_async[*fid] && self.fn_kinds[*fid] != FnKind::Generator => self.standard_prototype("Function"),
+                    HeapObj::Array(xs) if xs.proto == INTRINSIC_PROTO => self.standard_prototype("Array"),
                     _ => None,
                 },
+                // (A standard function, or a static method of a standard
+                // global: `Function.prototype`.)
+                Abs::Dyn(RExpr::Global(g)) if builtin_typeof(g) == Some("function") && self.pristine(g) => self.standard_prototype("Function"),
+                Abs::Dyn(RExpr::Get(o, m)) if matches!(&**o, RExpr::Global(g) if standard_static_method(g, m) && self.pristine(g)) => {
+                    self.standard_prototype("Function")
+                }
                 _ => None,
             },
             ("Object", "create") if args.len() == 1 => match arg(0) {
@@ -17009,6 +17080,14 @@ impl Js {
                         }
                     }
                     let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
+                    self.creation_pc.borrow_mut().insert(o, pc);
+                    Some(Abs::Ref(o))
+                }
+                // (A standard prototype: `Object.create(Object.prototype)`
+                // is `{}`.)
+                Abs::Dyn(e) if self.standard_prototype_of(&e).is_some() => {
+                    let proto = if self.standard_prototype_of(&e) == Some("Object") { INTRINSIC_PROTO } else { Abs::Dyn(e) };
+                    let o = s.alloc(HeapObj::Object { props: vec![], proto, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
                     self.creation_pc.borrow_mut().insert(o, pc);
                     Some(Abs::Ref(o))
                 }
