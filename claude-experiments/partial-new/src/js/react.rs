@@ -184,7 +184,7 @@ pub(super) struct React {
     /// its variable), this pass.
     class_renders: RefCell<HashMap<usize, usize>>,
     /// The functions (source fids) of the closures that escaped, by their
-    /// runtime variables, this pass.
+    /// runtime variables, this pass (a class made from its source too).
     escaped_fns: RefCell<HashMap<usize, usize>>,
     /// The static elements a root's residual function (by rfid) is given,
     /// made once where its closure is made (see `react_hoist`).
@@ -214,6 +214,22 @@ pub(super) struct React {
     /// contract), so a key read twice is the value read once (see
     /// `react_props_read`).
     props_vars: RefCell<std::collections::HashSet<usize>>,
+    /// The types of the elements the root whose body is being made renders
+    /// as elements (not in place, see `inlinable`): a class among them is
+    /// a root of its own, its `render` a model body (see
+    /// `react_note_branch_roots`).
+    branch_types: RefCell<Vec<BranchType>>,
+}
+
+/// An element type a root's body renders as an element (see
+/// `React::branch_types`).
+#[derive(Clone, Copy, Debug)]
+enum BranchType {
+    /// A function of known code (its fid).
+    Known(usize),
+    /// A runtime value of nothing known: the root function's value taken
+    /// in this variable.
+    Var(usize),
 }
 
 /// A static element a root's residual function is given (made once, where
@@ -276,6 +292,7 @@ impl React {
             first_render: RefCell::new(Default::default()),
             tracked: RefCell::new(HashMap::new()),
             props_vars: RefCell::new(Default::default()),
+            branch_types: RefCell::new(Vec::new()),
         }
     }
 
@@ -767,6 +784,9 @@ impl Js {
                 },
                 INLINABLE => {
                     let r = self.inlinable(s, args.first());
+                    if !r {
+                        self.react_note_branch_type(s, args.first());
+                    }
                     if env_flag!("REACT_DEBUG") {
                         let ty = match args.first() {
                             Some(Abs::Ref(e)) => match s.heap.get(e) {
@@ -2450,7 +2470,7 @@ impl Js {
         if forms.len() != captured.len() + 1 {
             return None;
         }
-        let rfid = self.react_root_fn(fid, &forms)?;
+        let rfid = self.react_root_fn(fid, &forms, captured, heap)?;
         Some((forms, rfid))
     }
 
@@ -2478,6 +2498,11 @@ impl Js {
     /// function names it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn react_class_made(&self, dst: usize, addr: usize, heap: &Heap, shells: &mut Vec<Op>, fills: &mut Vec<Op>, seen: &mut HashMap<usize, usize>) {
+        let Some(react) = &self.react else { return };
+        // (The class is that variable's value: see `escaped_fns`.)
+        if let Some(HeapObj::Closure { fid, .. }) = heap.get(&addr) {
+            react.escaped_fns.borrow_mut().insert(dst, *fid);
+        }
         let Some((proto, r)) = self.react_replaced_render(addr, heap) else { return };
         let f = self.aux_var(58, addr, 0);
         self.mat_obj(f, r, heap, shells, fills, seen);
@@ -2507,8 +2532,76 @@ impl Js {
         // (Only a root's model body: a root refused renders as the class's
         // own `render`.)
         let forms = self.cap_forms(*fid, r, captured, *once, heap);
-        self.react_root_fn(*fid, &forms)?;
+        self.react_root_fn(*fid, &forms, captured, heap)?;
         Some((proto, r))
+    }
+
+    /// Note the type of element `e`, which the root whose body is being
+    /// made renders as an element (see `branch_types`).
+    fn react_note_branch_type(&self, s: &State, e: Option<&Abs>) {
+        let Some(react) = &self.react else { return };
+        if react.root.get().is_none() {
+            return;
+        }
+        let Some(Abs::Ref(e)) = e else { return };
+        let Some(HeapObj::Builtin { kind, data }) = s.heap.get(e) else { return };
+        if kind != ELEMENT {
+            return;
+        }
+        let t = match &data[E_TYPE] {
+            Abs::Ref(a) => match s.heap.get(a) {
+                Some(HeapObj::Closure { fid, .. }) => BranchType::Known(*fid),
+                _ => return,
+            },
+            Abs::Dyn(RExpr::Var(v)) => match s.facts.get(v).and_then(|i| i.callee.as_ref()) {
+                Some(kf) => BranchType::Known(kf.fid),
+                None => BranchType::Var(*v),
+            },
+            _ => return,
+        };
+        react.branch_types.borrow_mut().push(t);
+    }
+
+    /// After the body of a root (`rfid`, its closure's captures `captured`
+    /// passed as `forms`) was made: each class among the types of the
+    /// elements it renders as elements is a root of its own, its `render`
+    /// a model body as a root class's (Prepack's branch roots): the program
+    /// is specialized again when one is new (see `react_mark_root`). A type
+    /// the body knew nothing of is located among what the root took: a
+    /// capture that escaped as a class, whose code is then known here.
+    fn react_note_branch_roots(&self, rfid: usize, forms: &[CapForm], captured: &[Abs], heap: &Heap) {
+        let Some(react) = &self.react else { return };
+        let types: Vec<BranchType> = react.branch_types.borrow_mut().drain(..).collect();
+        for t in types {
+            let fid = match t {
+                BranchType::Known(f) => Some(f),
+                BranchType::Var(v) => (0..captured.len().min(forms.len())).find(|&i| self.residual_cap_var(rfid, i) == v).and_then(|i| {
+                    let value = match &forms[i] {
+                        CapForm::FinalCell(_) => Js::final_cell_value(heap, &captured[i])?,
+                        CapForm::Value(_) => captured[i].clone(),
+                    };
+                    match value {
+                        Abs::Ref(a) => match heap.get(&a) {
+                            Some(HeapObj::Closure { fid, .. }) => Some(*fid),
+                            _ => None,
+                        },
+                        Abs::Dyn(RExpr::Var(x)) => react.escaped_fns.borrow().get(&x).copied(),
+                        _ => None,
+                    }
+                }),
+            };
+            let Some(fid) = fid else { continue };
+            if !matches!(self.fn_kinds[fid], FnKind::ClassCtor { .. }) {
+                continue;
+            }
+            let Some(render) = self.proto_methods[fid].iter().find(|(n, _)| n == "render").map(|(_, m)| *m) else { continue };
+            if react.methods.borrow_mut().insert(render) {
+                if env_flag!("REACT_DEBUG") {
+                    eprintln!("[REACT] branch root: {}'s render", self.names[fid]);
+                }
+                react.again.set(true);
+            }
+        }
     }
 
     /// The residual function of a root's closure (`fid`, captures as
@@ -2516,7 +2609,7 @@ impl Js {
     /// props React passes (see the module comment); `None` for a function
     /// that is no root, or whose model body needed the root function as a
     /// value.
-    pub(super) fn react_root_fn(&self, fid: usize, forms: &[CapForm]) -> Option<usize> {
+    pub(super) fn react_root_fn(&self, fid: usize, forms: &[CapForm], captured: &[Abs], heap: &Heap) -> Option<usize> {
         let react = self.react.as_ref()?;
         let method = react.methods.borrow().contains(&fid);
         if !(method || react.roots.borrow().contains(&fid)) || react.refused.borrow().contains(&fid) || self.react_building.get().is_some() {
@@ -2574,6 +2667,7 @@ impl Js {
             if !method {
                 react.props_vars.borrow_mut().insert(self.residual_param_var(rfid, 0));
             }
+            react.branch_types.borrow_mut().clear();
             let made = self.make_model_body_fn(fid, rfid, forms, render, self.root_self_var(rfid), &param_facts);
             self.react_building.set(None);
             react.root.set(None);
@@ -2590,6 +2684,7 @@ impl Js {
                 return None;
             }
             self.react_root_memo.borrow_mut().insert(key, rfid);
+            self.react_note_branch_roots(rfid, forms, captured, heap);
             // (A class's: a function component standing for it.)
             if class_root {
                 self.residual_fns.borrow_mut()[rfid].kind = FnKind::Normal;

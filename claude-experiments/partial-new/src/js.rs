@@ -16208,7 +16208,7 @@ impl Js {
                     Some((forms, rfid)) => (forms, rfid, Some(Abs::Ref(addr))),
                     None => {
                         let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                        let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
+                        let rfid = self.react_root_fn(fid, &forms, &captured, heap).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
                         (forms, rfid, None)
                     }
                 };
@@ -16875,7 +16875,7 @@ impl Js {
                     Some((forms, rfid)) => (forms, rfid, Some(Abs::Ref(addr))),
                     None => {
                         let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                        let rfid = self.react_root_fn(fid, &forms).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
+                        let rfid = self.react_root_fn(fid, &forms, &captured, heap).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
                         (forms, rfid, None)
                     }
                 };

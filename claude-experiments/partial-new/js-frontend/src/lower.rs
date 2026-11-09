@@ -276,7 +276,8 @@ fn react_root_names(module: &ast::Module) -> HashSet<String> {
         types: HashSet<String>,
         simple_classes: HashSet<String>,
         /// Classes with a parent (a first render may mount one: see the
-        /// engine's `mountable_class`).
+        /// engine's `mountable_class`; a root's tree may make one's `render`
+        /// a root).
         classes: HashSet<String>,
         /// A root's tree is rendered once (`firstRenderOnly: true`).
         first_render: bool,
@@ -316,9 +317,10 @@ fn react_root_names(module: &ast::Module) -> HashSet<String> {
     swc_ecma_visit::VisitWith::visit_with(module, &mut r);
     let mut out = r.roots;
     out.extend(r.types.intersection(&r.simple_classes).cloned());
-    if r.first_render {
-        out.extend(r.types.intersection(&r.classes).cloned());
-    }
+    // (A class with a parent an element is made of: a first render may
+    // mount it, and a root's tree that renders it as an element makes its
+    // `render` a root of its own, see the engine's `react_note_branch_roots`.)
+    out.extend(r.types.intersection(&r.classes).cloned());
     out
 }
 
