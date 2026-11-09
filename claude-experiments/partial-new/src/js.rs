@@ -5028,6 +5028,9 @@ impl Js {
         }
         let id = VAR_ID_BASE + v.next;
         v.next += 1;
+        if env_flag!("VAR_DEBUG") {
+            eprintln!("[VAR] v{id} = {k:?}");
+        }
         v.ids.insert(k.clone(), id);
         v.keys.insert(id, k);
         id
@@ -8366,6 +8369,22 @@ fn standard_static_method(g: &str, m: &str) -> bool {
         _ => &[],
     };
     ms.contains(&m)
+}
+
+/// Does some value of `s` (a frame's, a heap object's, a tracked global's)
+/// name variable `v`?
+fn state_refers_to(s: &State, v: usize) -> bool {
+    let names = |a: &Abs| matches!(a, Abs::Dyn(e) if rexpr_contains(e, &|x| matches!(x, RExpr::Var(w) if *w == v)));
+    s.frames.iter().any(|f| f.values().any(names))
+        || s.globals.values().any(|(a, _)| names(a))
+        || s.heap.values().any(|o| {
+            if o.holds_no_dyn() {
+                return false;
+            }
+            let mut found = false;
+            o.for_each_child(&mut |c| found |= names(c));
+            found
+        })
 }
 
 /// The value of a constant data property of the standard `Math` or `Number`
@@ -21152,8 +21171,19 @@ impl Js {
         }
     }
 
-    fn freeze_var(&self, pc: usize, idx: usize) -> usize {
-        self.var_id(VarKey::Freeze(pc, idx))
+    /// The variable a pending reader in the top frame is frozen to at `pc`:
+    /// the same at every visit (a loop's iterations tie), unless the value
+    /// an earlier visit froze to it is still referenced (a render's value
+    /// kept in an object while the next render freezes at the same place):
+    /// then a fresh one.
+    fn freeze_var(&self, s: &State, pc: usize, idx: usize) -> usize {
+        let v = self.var_id(VarKey::Freeze(pc, idx));
+        if !state_refers_to(s, v) {
+            return v;
+        }
+        let k = self.fresh_freezes.get();
+        self.fresh_freezes.set(k + 1);
+        self.aux_var(43, k, 0)
     }
 
     /// Before a residual write to some location, freeze every live value (in the
@@ -21220,7 +21250,7 @@ impl Js {
             if let Abs::Dyn(e) = &s.frames[fi].locals[slot] {
                 if !rexpr_is_atom(e) && rexpr_contains(e, reads) {
                     let expr = e.clone();
-                    let dst = self.freeze_var(pc, slot);
+                    let dst = self.freeze_var(s, pc, slot);
                     out.push(Op::Eval { dst, expr });
                     s.frames[fi].locals[slot] = Abs::Dyn(RExpr::Var(dst));
                 }
@@ -21230,7 +21260,7 @@ impl Js {
             if let Abs::Dyn(e) = &s.frames[fi].ostack[i] {
                 if !rexpr_is_atom(e) && rexpr_contains(e, reads) {
                     let expr = e.clone();
-                    let dst = self.freeze_var(pc, 4096 + i);
+                    let dst = self.freeze_var(s, pc, 4096 + i);
                     // If this operand is a pending method-access callee
                     // (`recv.m` / `recv[i]`) with an *atom* receiver, snapshot the
                     // method VALUE to the temp (a value use then sees the same
