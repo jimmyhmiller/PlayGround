@@ -129,6 +129,43 @@ pub enum KnownVal {
     /// context, ...: `Js`'s handles, see `react::is_handle`) of this kind and
     /// static parts, this runtime value.
     Handle(String, Vec<RExpr>, RExpr),
+    /// An element of React's model (`Js`'s, see `react`), its data each so
+    /// (its props object a `Record`, React's array of its children a
+    /// `List`), the runtime element this expression is.
+    Element(Vec<KnownVal>, RExpr),
+    Record(Vec<(String, KnownVal)>),
+    List(Vec<KnownVal>),
+}
+
+impl KnownVal {
+    /// Every variable this names.
+    pub fn vars(&self, out: &mut Vec<usize>) {
+        match self {
+            KnownVal::Expr(e) => crate::coalesce::rexpr_vars(e, out),
+            KnownVal::Handle(_, statics, e) => {
+                crate::coalesce::rexpr_vars(e, out);
+                statics.iter().for_each(|x| crate::coalesce::rexpr_vars(x, out));
+            }
+            KnownVal::Element(parts, e) => {
+                crate::coalesce::rexpr_vars(e, out);
+                parts.iter().for_each(|p| p.vars(out));
+            }
+            KnownVal::Record(fs) => fs.iter().for_each(|(_, p)| p.vars(out)),
+            KnownVal::List(xs) => xs.iter().for_each(|p| p.vars(out)),
+        }
+    }
+
+    /// This with each variable `v` it names replaced by `f(v)`.
+    pub fn renamed(&self, f: &dyn Fn(usize) -> usize) -> KnownVal {
+        let r = |x: &RExpr| crate::inline::rename_vars(x, f);
+        match self {
+            KnownVal::Expr(x) => KnownVal::Expr(r(x)),
+            KnownVal::Handle(kind, statics, x) => KnownVal::Handle(kind.clone(), statics.iter().map(r).collect(), r(x)),
+            KnownVal::Element(parts, x) => KnownVal::Element(parts.iter().map(|p| p.renamed(f)).collect(), r(x)),
+            KnownVal::Record(fs) => KnownVal::Record(fs.iter().map(|(k, p)| (k.clone(), p.renamed(f))).collect()),
+            KnownVal::List(xs) => KnownVal::List(xs.iter().map(|p| p.renamed(f)).collect()),
+        }
+    }
 }
 
 /// What is known about one runtime value.
@@ -824,30 +861,24 @@ impl Info {
     /// and frozen properties, and what it knows of a function: captures,
     /// methods, statics, parent).
     pub fn vars(&self, out: &mut Vec<usize>) {
-        let mut e = |x: &RExpr| crate::coalesce::rexpr_vars(x, out);
+        let e = |x: &RExpr, out: &mut Vec<usize>| crate::coalesce::rexpr_vars(x, out);
         if let Some(x) = &self.eq {
-            e(x);
+            e(x, out);
         }
-        self.ne.iter().for_each(&mut e);
+        self.ne.iter().for_each(|x| e(x, out));
         for (_, x) in &self.fixed {
-            e(x);
+            e(x, out);
         }
         if let Some(c) = &self.cases {
-            e(&c.0);
+            e(&c.0, out);
         }
         if let Some(kf) = &self.callee {
             let known = kf.caps.iter().map(|c| &c.value).chain(kf.methods.iter().map(|(_, m)| m)).chain(kf.statics.iter().map(|(_, m)| m));
             for k in known {
-                match k {
-                    KnownVal::Expr(x) => e(x),
-                    KnownVal::Handle(_, statics, x) => {
-                        e(x);
-                        statics.iter().for_each(&mut e);
-                    }
-                }
+                k.vars(out);
             }
             if let Some(p) = &kf.object.parent {
-                e(p);
+                e(p, out);
             }
         }
         if let Some(c) = &self.cases {
@@ -862,10 +893,7 @@ impl Info {
     /// This with each variable `v` it names replaced by `f(v)`.
     pub fn renamed(&self, f: &dyn Fn(usize) -> usize) -> Info {
         let r = |x: &RExpr| crate::inline::rename_vars(x, f);
-        let rk = |k: &KnownVal| match k {
-            KnownVal::Expr(x) => KnownVal::Expr(r(x)),
-            KnownVal::Handle(kind, statics, x) => KnownVal::Handle(kind.clone(), statics.iter().map(r).collect(), r(x)),
-        };
+        let rk = |k: &KnownVal| k.renamed(f);
         let mut i = self.clone();
         i.eq = self.eq.as_ref().map(r);
         i.ne = self.ne.iter().map(r).collect();

@@ -1890,16 +1890,8 @@ impl State {
             let known = kf.caps.iter().map(|c| &c.value).chain(kf.methods.iter().map(|(_, m)| m)).chain(kf.statics.iter().map(|(_, m)| m));
             let mut vs = Vec::new();
             for k in known {
-                match k {
-                    crate::facts::KnownVal::Expr(e) => crate::coalesce::rexpr_vars(e, &mut vs),
-                    // (A handle's value parts are variables too.)
-                    crate::facts::KnownVal::Handle(_, statics, e) => {
-                        crate::coalesce::rexpr_vars(e, &mut vs);
-                        for x in statics {
-                            crate::coalesce::rexpr_vars(x, &mut vs);
-                        }
-                    }
-                }
+                // (A handle's value parts, an element's, are variables too.)
+                k.vars(&mut vs);
             }
             if let Some(p) = &kf.object.parent {
                 crate::coalesce::rexpr_vars(p, &mut vs);
@@ -3724,10 +3716,19 @@ enum Shape {
     /// values `Js::import_paths` locates), met again: not passed again (a
     /// handle's kind and static parts in `handle`).
     Alias { index: usize, handle: Option<(String, Vec<RExpr>)> },
+    /// An element of React's model (see `react`), its data known part by
+    /// part, by index; its props object's own properties (`Record`); React's
+    /// array of its children (`List`). Made again in the body, the element
+    /// there the runtime one it is (see `react_element_ident`); what is
+    /// passed in is what its parts pass (`Js::import_paths`).
+    Element(Vec<Shape>),
+    Record(Vec<(String, Shape)>),
+    List(Vec<Shape>),
 }
 
 /// The values a residual function is given so far, by identity (see
 /// `Shape::Alias`): a heap object, or a runtime variable.
+#[derive(Clone)]
 struct Taker {
     next: usize,
     ids: HashMap<TakeKey, (usize, Option<(String, Vec<RExpr>)>)>,
@@ -3799,8 +3800,13 @@ enum PathStep {
     /// Its own property of this name (a static method a host model reads:
     /// see `Js::carried_statics`).
     Static(String),
-    /// A host model handle's part at this index (see `Shape::Handle`).
+    /// A host model handle's part at this index (see `Shape::Handle`); an
+    /// element's datum at this index (see `Shape::Element`).
     Part(usize),
+    /// An object's own property (see `Shape::Record`).
+    Key(String),
+    /// An array's element (see `Shape::List`).
+    Item(usize),
 }
 
 /// The captures of a class constructor its source is passed (see
@@ -4656,6 +4662,18 @@ impl Js {
                 }
                 Shape::Handle(kind, statics, parts)
             }
+            // (An element of React's model: see `react_element_shape`.)
+            Abs::Ref(a) if self.react.is_some() && Js::is_element(heap, Some(v)) => {
+                let (saved_budget, saved_taker) = (*budget, taker.clone());
+                match self.react_element_shape(*a, heap, budget, path, taker) {
+                    Some(sh) => sh,
+                    None => {
+                        *budget = saved_budget;
+                        *taker = saved_taker;
+                        Shape::Runtime
+                    }
+                }
+            }
             Abs::Ref(a) if !path.contains(a) => {
                 let Some(HeapObj::Closure { fid, captured, .. }) = heap.get(a) else { return Shape::Runtime };
                 let object = self.fn_object(*a, heap);
@@ -4863,6 +4881,26 @@ impl Js {
     /// captures (see `Shape::Fn`), in order: where each lies.
     fn import_paths(forms: &[CapForm]) -> Vec<ImportPath> {
         fn walk(shape: &Shape, at: &ImportPath, out: &mut Vec<ImportPath>) {
+            // (An element's parts, its props', its children's: each a value
+            // passed but what is made again in the body.)
+            let made = |sh: &Shape| matches!(sh, Shape::Static(_) | Shape::Alias { .. } | Shape::Element(_) | Shape::Record(_) | Shape::List(_));
+            let structured: Option<Vec<(PathStep, &Shape)>> = match shape {
+                Shape::Element(parts) => Some(parts.iter().enumerate().map(|(j, sh)| (PathStep::Part(j), sh)).collect()),
+                Shape::Record(fields) => Some(fields.iter().map(|(k, sh)| (PathStep::Key(k.clone()), sh)).collect()),
+                Shape::List(items) => Some(items.iter().enumerate().map(|(i, sh)| (PathStep::Item(i), sh)).collect()),
+                _ => None,
+            };
+            if let Some(children) = structured {
+                for (step, sh) in children {
+                    let mut p = at.clone();
+                    p.steps.push(step);
+                    if !made(sh) {
+                        out.push(p.clone());
+                    }
+                    walk(sh, &p, out);
+                }
+                return;
+            }
             if let Shape::Handle(_, _, parts) = shape {
                 for (j, sh) in parts {
                     let mut p = at.clone();
@@ -4959,10 +4997,21 @@ impl Js {
             let mut v = if p.top_cell { cell_value(&top) } else { top };
             for step in &p.steps {
                 let Abs::Ref(a) = &v else { unreachable!("a function a shape knows is a heap closure: {v:?}") };
-                // (A handle's part.)
+                // (A handle's part, an element's.)
                 if let PathStep::Part(j) = step {
                     let Some(HeapObj::Builtin { data, .. }) = heap.get(a) else { unreachable!("a handle a shape knows is a heap value") };
                     v = data[*j].clone();
+                    continue;
+                }
+                // (An element's props' property, its children's element.)
+                if let PathStep::Key(k) = step {
+                    let Some(PVal::Data(x)) = heap.get(a).and_then(|o| o.own(k)).map(|p| p.val.clone()) else { unreachable!("a record a shape knows holds its data") };
+                    v = x;
+                    continue;
+                }
+                if let PathStep::Item(i) = step {
+                    let Some(HeapObj::Array(arr)) = heap.get(a) else { unreachable!("a list a shape knows is an array") };
+                    v = arr.elems[*i].clone();
                     continue;
                 }
                 let Some(HeapObj::Closure { captured, props, .. }) = heap.get(a) else { unreachable!("a function a shape knows is a heap closure") };
@@ -4983,7 +5032,7 @@ impl Js {
                         Some(PVal::Data(m)) => m,
                         _ => unreachable!("a static method a shape knows is its function's own"),
                     },
-                    PathStep::Part(_) => unreachable!("a handle's part, above"),
+                    PathStep::Part(_) | PathStep::Key(_) | PathStep::Item(_) => unreachable!("a structured value's part, above"),
                 };
             }
             out.push(v);
@@ -5095,6 +5144,41 @@ impl Js {
     /// (`at`: where it lies; a handle's value parts are the variables
     /// they arrive in, see `Shape::Handle`.)
     fn known_val(&self, sh: &Shape, var: usize, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, rfid: usize) -> crate::facts::KnownVal {
+        self.known_val_at(sh, var, RExpr::Var(var), at, import_var, rfid)
+    }
+
+    /// `known_val`, the value being what `here` reads at runtime (an
+    /// element's, see `Shape::Element`).
+    fn known_val_at(&self, sh: &Shape, var: usize, here: RExpr, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, rfid: usize) -> crate::facts::KnownVal {
+        use crate::facts::KnownVal;
+        // (A part of a structured value: its own value.)
+        let part = |js: &Self, sh: &Shape, step: PathStep, here: RExpr| -> KnownVal {
+            let mut p = at.clone();
+            p.steps.push(step);
+            let v = match sh {
+                Shape::Static(_) | Shape::Element(_) | Shape::Record(_) | Shape::List(_) => 0,
+                Shape::Alias { index, .. } => js.residual_cap_var(rfid, *index),
+                _ => import_var[&p],
+            };
+            match sh {
+                Shape::Alias { handle: None, .. } => KnownVal::Expr(RExpr::Var(v)),
+                _ => js.known_val_at(sh, v, here, &p, import_var, rfid),
+            }
+        };
+        match sh {
+            Shape::Element(parts) => {
+                let props = RExpr::Get(Box::new(here.clone()), "props".into());
+                let data = parts.iter().enumerate().map(|(j, psh)| part(self, psh, PathStep::Part(j), if j == react::E_PROPS_INDEX { props.clone() } else { RExpr::Undef })).collect();
+                return KnownVal::Element(data, here);
+            }
+            Shape::Record(fields) => {
+                return KnownVal::Record(fields.iter().map(|(k, psh)| (k.clone(), part(self, psh, PathStep::Key(k.clone()), RExpr::Get(Box::new(here.clone()), k.clone())))).collect());
+            }
+            Shape::List(items) => {
+                return KnownVal::List(items.iter().enumerate().map(|(i, psh)| part(self, psh, PathStep::Item(i), RExpr::Index(Box::new(here.clone()), Box::new(RExpr::Num(JsNum::int(i as i64)))))).collect());
+            }
+            _ => {}
+        }
         match sh {
             Shape::Static(v) => crate::facts::KnownVal::Expr(v.to_rexpr()),
             Shape::Handle(kind, statics, parts) => {
@@ -5112,12 +5196,35 @@ impl Js {
             }
             Shape::Alias { handle: Some((kind, statics)), .. } => crate::facts::KnownVal::Handle(kind.clone(), statics.clone(), RExpr::Var(var)),
             Shape::Runtime | Shape::Fn { .. } | Shape::Alias { handle: None, .. } => crate::facts::KnownVal::Expr(RExpr::Var(var)),
+            Shape::Element(_) | Shape::Record(_) | Shape::List(_) => unreachable!("a structured value, above"),
         }
     }
 
     /// Facts of `var` (and the variables of what it captured, at `at`) when
     /// `shape` is a function of known code.
     fn known_fn_facts(&self, shape: &Shape, at: &ImportPath, import_var: &HashMap<ImportPath, usize>, facts: &mut crate::facts::Facts, var: usize, rfid: usize) {
+        // (An element's parts, its props', its children's: what is known of
+        // each.)
+        let structured: Option<Vec<(PathStep, &Shape)>> = match shape {
+            Shape::Element(parts) => Some(parts.iter().enumerate().map(|(j, sh)| (PathStep::Part(j), sh)).collect()),
+            Shape::Record(fields) => Some(fields.iter().map(|(k, sh)| (PathStep::Key(k.clone()), sh)).collect()),
+            Shape::List(items) => Some(items.iter().enumerate().map(|(i, sh)| (PathStep::Item(i), sh)).collect()),
+            _ => None,
+        };
+        if let Some(children) = structured {
+            for (step, sh) in children {
+                let mut p = at.clone();
+                p.steps.push(step);
+                let w = match sh {
+                    Shape::Static(_) | Shape::Runtime => continue,
+                    Shape::Element(_) | Shape::Record(_) | Shape::List(_) => 0,
+                    Shape::Alias { index, .. } => self.residual_cap_var(rfid, *index),
+                    _ => import_var[&p],
+                };
+                self.known_fn_facts(sh, &p, import_var, facts, w, rfid);
+            }
+            return;
+        }
         // (A handle's value parts: what is known of each.)
         if let Shape::Handle(_, _, parts) = shape {
             for (j, sh) in parts {
@@ -5178,16 +5285,7 @@ impl Js {
     /// A value a body knows (`Taken`) as an abstract value of `s` (a final
     /// cell or module handle made in its heap).
     fn taken_abs(&self, s: &mut State, t: Taken) -> Abs {
-        let v = match t.value {
-            crate::facts::KnownVal::Expr(e) => Abs::from_const_rexpr(&e).unwrap_or(Abs::Dyn(e)),
-            crate::facts::KnownVal::Handle(kind, statics, e) => {
-                // (A static part a constant; a value part the variable it
-                // arrives in, see `Shape::Handle`.)
-                let mut data: Vec<Abs> = statics.iter().map(|x| Abs::from_const_rexpr(x).unwrap_or_else(|| Abs::Dyn(x.clone()))).collect();
-                data.push(Abs::Dyn(e));
-                Abs::Ref(s.alloc(HeapObj::Builtin { kind, data: data.into() }))
-            }
-        };
+        let v = self.known_abs(s, t.value);
         if !t.cell {
             return v;
         }
@@ -5196,6 +5294,37 @@ impl Js {
             proto: Abs::Undef,
             class: ObjClass::FinalCell { made: None },
         }))
+    }
+
+    /// The value a known value (`KnownVal`) is in a body's state.
+    fn known_abs(&self, s: &mut State, v: crate::facts::KnownVal) -> Abs {
+        use crate::facts::KnownVal;
+        match v {
+            KnownVal::Expr(e) => Abs::from_const_rexpr(&e).unwrap_or(Abs::Dyn(e)),
+            KnownVal::Handle(kind, statics, e) => {
+                // (A static part a constant; a value part the variable it
+                // arrives in, see `Shape::Handle`.)
+                let mut data: Vec<Abs> = statics.iter().map(|x| Abs::from_const_rexpr(x).unwrap_or_else(|| Abs::Dyn(x.clone()))).collect();
+                data.push(Abs::Dyn(e));
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind, data: data.into() }))
+            }
+            // (An element made again, the runtime one it is: see
+            // `react_element_ident`.)
+            KnownVal::Element(parts, here) => {
+                let data: Vec<Abs> = parts.into_iter().map(|p| self.known_abs(s, p)).collect();
+                let a = s.alloc(HeapObj::Builtin { kind: react::ELEMENT.into(), data: data.into() });
+                self.react_note_element_ident(a, here);
+                Abs::Ref(a)
+            }
+            KnownVal::Record(fields) => {
+                let props = fields.into_iter().map(|(k, p)| Prop::data(k, self.known_abs(s, p))).collect();
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }))
+            }
+            KnownVal::List(items) => {
+                let elems = items.into_iter().map(|p| self.known_abs(s, p)).collect();
+                Abs::Ref(s.alloc(HeapObj::Array(ArrayObj { elems, props: Vec::new(), holes: Default::default() })))
+            }
+        }
     }
 
     /// The state a residual function's body starts in: an activation of
@@ -16267,7 +16396,7 @@ impl Js {
                 }
                 // (A handle of a runtime value: that value. A static element a
                 // root's body is given: that value.)
-                if let Some(e) = Js::handle_expr(heap, *addr).or_else(|| self.react_hoist(heap, *addr)) {
+                if let Some(e) = Js::handle_expr(heap, *addr).or_else(|| self.react_element_ident(*addr)).or_else(|| self.react_hoist(heap, *addr)) {
                     return e;
                 }
                 let dst = Js::escape_var(*addr);
@@ -16593,7 +16722,7 @@ impl Js {
                 }
                 // (A handle of a runtime value: that value. A static element a
                 // root's body is given: that value.)
-                if let Some(e) = Js::handle_expr(heap, *addr).or_else(|| self.react_hoist(heap, *addr)) {
+                if let Some(e) = Js::handle_expr(heap, *addr).or_else(|| self.react_element_ident(*addr)).or_else(|| self.react_hoist(heap, *addr)) {
                     return e;
                 }
                 let dst = Js::escape_var(*addr);

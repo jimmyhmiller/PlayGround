@@ -179,6 +179,7 @@ const E_TYPE: usize = 1;
 const E_KEY: usize = 2;
 const E_REF: usize = 3;
 const E_PROPS: usize = 4;
+pub(super) const E_PROPS_INDEX: usize = E_PROPS;
 /// `true`: its children were `createElement`'s arguments after the config
 /// (rebuilt so), else none or the config's `children`.
 const E_SPREAD: usize = 5;
@@ -301,6 +302,10 @@ pub(super) struct React {
     statics_off: std::cell::Cell<bool>,
     /// Their runtime values' variables.
     statics_vars: RefCell<std::collections::HashSet<usize>>,
+    /// The elements a body (rfid) is given known (`Shape::Element`), by
+    /// address there: the runtime element each is (see
+    /// `react_element_ident`).
+    element_idents: RefCell<HashMap<(usize, usize), RExpr>>,
 }
 
 /// A list made of a callback's values (see `Js::react_map_call`): in the
@@ -443,6 +448,7 @@ impl React {
             statics_assumed: std::cell::Cell::new(false),
             statics_off: std::cell::Cell::new(false),
             statics_vars: RefCell::new(Default::default()),
+            element_idents: RefCell::new(HashMap::new()),
         }
     }
 
@@ -1500,7 +1506,7 @@ impl Js {
         }
     }
 
-    fn is_element(heap: &Heap, v: Option<&Abs>) -> bool {
+    pub(super) fn is_element(heap: &Heap, v: Option<&Abs>) -> bool {
         matches!(v, Some(Abs::Ref(e)) if matches!(heap.get(e), Some(HeapObj::Builtin { kind, .. }) if kind == ELEMENT))
     }
 
@@ -1663,7 +1669,7 @@ impl Js {
                     .iter()
                     .map(|(n, k)| match k {
                         crate::facts::KnownVal::Expr(e) => (n.clone(), Abs::Dyn(e.clone())),
-                        crate::facts::KnownVal::Handle(..) => unreachable!("a method is no handle"),
+                        _ => unreachable!("a method is a function's value"),
                     })
                     .collect();
                 (kf.fid, kf.object.clone(), methods)
@@ -3410,6 +3416,101 @@ impl Js {
             eprintln!("[REACT] a static React reads may be written: functions escaped into React's API known as runtime values");
         }
         true
+    }
+
+    /// What a residual function's body may know of the element at `addr`
+    /// (`Shape::Element`, React's contract keeping an element and its props
+    /// as made): each datum as `shape_of` says, its props object's own data
+    /// properties so (`Shape::Record`), React's array of its children
+    /// (`Shape::List`: one `createElement` made, not one of the program's,
+    /// which may change). Each value it passes in counted against `budget`;
+    /// `None` (it is passed as a runtime value) when they are too many, or
+    /// what it holds is no such object.
+    pub(super) fn react_element_shape(&self, addr: usize, heap: &Heap, budget: &mut usize, path: &mut Vec<usize>, taker: &mut Taker) -> Option<Shape> {
+        self.react.as_ref()?;
+        if self.facts_off || env_flag!("PE_NO_REACT_ELEMENT_SHAPES") || path.len() > 16 {
+            return None;
+        }
+        let Some(HeapObj::Builtin { kind, data }) = heap.get(&addr) else { return None };
+        if kind != ELEMENT || data.len() > E_CHILDREN {
+            return None;
+        }
+        let spread = data[E_SPREAD] == Abs::Bool(true);
+        let mut part = |js: &Self, v: &Abs, budget: &mut usize, taker: &mut Taker, path: &mut Vec<usize>| -> Option<Shape> {
+            match v {
+                Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => Some(Shape::Static(v.clone())),
+                Abs::Ref(a) if Js::is_element(heap, Some(v)) => js.react_element_shape(*a, heap, budget, path, taker),
+                _ => {
+                    if let Some(al) = taker.alias(v) {
+                        return Some(al);
+                    }
+                    if *budget == 0 {
+                        return None;
+                    }
+                    *budget -= 1;
+                    taker.take(v, heap);
+                    Some(js.shape_of(v, heap, budget, path, taker))
+                }
+            }
+        };
+        let mut parts = Vec::with_capacity(data.len());
+        for (j, d) in data.iter().enumerate() {
+            let sh = match (j, d) {
+                (E_PROPS, Abs::Ref(p)) => {
+                    let Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary }) = heap.get(p) else { return None };
+                    if *proto != INTRINSIC_PROTO {
+                        return None;
+                    }
+                    let mut fields = Vec::with_capacity(props.len());
+                    for pr in props.iter() {
+                        let PVal::Data(v) = &pr.val else { return None };
+                        if pr.attrs != DEFAULT_ATTRS {
+                            return None;
+                        }
+                        let fsh = match v {
+                            // (React's array of its children: made by its
+                            // `createElement`, read-only.)
+                            Abs::Ref(c) if pr.key == "children" && spread => {
+                                let Some(HeapObj::Array(arr)) = heap.get(c) else { return None };
+                                if !arr.props.is_empty() || !arr.holes.is_empty() {
+                                    return None;
+                                }
+                                let mut items = Vec::with_capacity(arr.elems.len());
+                                for e in arr.elems.iter() {
+                                    items.push(part(self, e, budget, taker, path)?);
+                                }
+                                Shape::List(items)
+                            }
+                            v => part(self, v, budget, taker, path)?,
+                        };
+                        fields.push((pr.key.clone(), fsh));
+                    }
+                    Shape::Record(fields)
+                }
+                (E_PROPS, _) => return None,
+                (_, v) => part(self, v, budget, taker, path)?,
+            };
+            parts.push(sh);
+        }
+        Some(Shape::Element(parts))
+    }
+
+    /// The runtime element the element at `addr` is, when the body being
+    /// made was given it known (`Shape::Element`) and it is that element
+    /// still: made so, it is that runtime value (React then sees the same
+    /// element it was given, as the original renders it).
+    pub(super) fn react_element_ident(&self, addr: usize) -> Option<RExpr> {
+        let react = self.react.as_ref()?;
+        let body = self.current_body.get()?;
+        react.element_idents.borrow().get(&(body, addr)).cloned()
+    }
+
+    /// An element given known (see `react_element_ident`) at `addr` in the
+    /// body being made, the runtime element `ident` is.
+    pub(super) fn react_note_element_ident(&self, addr: usize, ident: RExpr) {
+        if let (Some(react), Some(body)) = (&self.react, self.current_body.get()) {
+            react.element_idents.borrow_mut().insert((body, addr), ident);
+        }
     }
 
     /// A model body (`rfid`) begins knowing `facts` (see `body_facts`).
