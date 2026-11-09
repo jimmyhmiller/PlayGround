@@ -1370,7 +1370,9 @@ impl Js {
         let first = self.first_render_root();
         // (A forwardRef's function is given the ref.)
         let forwards = self.forward_ref(s, &data[E_TYPE]).is_some();
-        if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_) | Abs::Dyn(_)) || (data[E_REF] != Abs::Null && !first && !forwards) {
+        // (React attaches no ref to a function component's element.)
+        let refless = data[E_REF] != Abs::Null && self.simple_class(s, &data[E_TYPE]).is_none() && self.plain_function(s, &data[E_TYPE]).is_some();
+        if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_) | Abs::Dyn(_)) || (data[E_REF] != Abs::Null && !first && !forwards && !refless) {
             return false;
         }
         // (A forwardRef's element: its function called with its props and
@@ -2231,6 +2233,9 @@ impl Js {
     /// `React.createElement(type, config, ...children)` as an element, when
     /// what it does is known (see the module comment); `None` otherwise.
     fn create_element(&self, s: &mut State, module: Abs, args: &[Abs], pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
+        if let Some(made) = self.react_runtime_config(s, &module, args, pc, out) {
+            return Some(made);
+        }
         // (A config's runtime key, as React takes it, once, when the element
         // is made: a string, or `undefined` for none.)
         let key = match args.get(1) {
@@ -2246,6 +2251,73 @@ impl Js {
             self.emit_temp(s, k, RExpr::Opaque("?:".into(), vec![undefined_test(&e), RExpr::Undef, coerced]), pc, out);
         }
         Some(made)
+    }
+
+    /// `React.createElement(type, config, ...children)` of a function
+    /// component whose code is known (`plain_function`) and a runtime
+    /// config not known to give no key or ref: made as React makes it, its
+    /// ref, then its key, read then (a runtime one, see `create_element`),
+    /// its props made then as React makes them (`__pe_reactProps`, the
+    /// children given materialized into them). A function component is
+    /// rendered without its ref (React attaches none to one), so it renders
+    /// in place; made at runtime, it is made of those props, key and ref.
+    fn react_runtime_config(&self, s: &mut State, module: &Abs, args: &[Abs], pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
+        if args.len() < 2 || self.facts_off || !self.pristine("Object") {
+            return None;
+        }
+        let Abs::Dyn(c) = &args[1] else { return None };
+        let ty = args[0].clone();
+        let (_, defaults) = self.plain_function(s, &ty)?;
+        // (One known to give no key or ref, with no children: React's props
+        // spread, the config standing for its props, see
+        // `create_element_keyed`.)
+        if let RExpr::Var(v) = c {
+            let undef = |k: &str| {
+                s.facts.get(v).is_some_and(|i| i.props.iter().any(|(pk, pi)| pk == k && pi.eq == Some(RExpr::Undef)) || i.fixed.iter().any(|(pk, e)| pk == k && *e == RExpr::Undef))
+            };
+            if args.len() == 2 && undef("key") && undef("ref") {
+                return None;
+            }
+        }
+        if env_flag!("PE_NO_REACT_RUNTIME_CONFIG") {
+            return None;
+        }
+        let c = match c {
+            RExpr::Var(_) => c.clone(),
+            e => {
+                let t = self.aux_var(68, pc, 0);
+                self.emit_temp(s, t, e.clone(), pc, out);
+                RExpr::Var(t)
+            }
+        };
+        // (Read as React reads it, when it is not null: `ref`, then `key`.)
+        let read = |k: &str| RExpr::Opaque("?:".into(), vec![RExpr::Opaque("==".into(), vec![c.clone(), RExpr::Null]), RExpr::Undef, RExpr::Get(Box::new(c.clone()), k.into())]);
+        let r = self.aux_var(68, pc, 1);
+        self.emit_temp(s, r, read("ref"), pc, out);
+        let raw = self.aux_var(68, pc, 2);
+        self.emit_temp(s, raw, read("key"), pc, out);
+        let k = self.aux_var(68, pc, 3);
+        let coerced = RExpr::Bin(Bop::Add, Box::new(RExpr::Str(String::new())), Box::new(RExpr::Var(raw)));
+        self.emit_temp(s, k, RExpr::Opaque("?:".into(), vec![undefined_test(&RExpr::Var(raw)), RExpr::Undef, coerced]), pc, out);
+        let mut escaped = std::collections::HashSet::new();
+        let children = &args[2..];
+        let kids = match children.len() {
+            0 => RExpr::Undef,
+            1 => self.operand_rexpr(s, &children[0], &mut escaped, out),
+            _ => RExpr::ArrayLit(children.iter().map(|x| self.operand_rexpr(s, x, &mut escaped, out)).collect()),
+        };
+        let defaults = if defaults.is_empty() { RExpr::Undef } else { RExpr::ObjectLit(defaults.iter().map(|(k, v)| (k.clone(), v.to_rexpr())).collect()) };
+        let p = self.aux_var(68, pc, 4);
+        let made = RExpr::Call(Box::new(RExpr::Global("__pe_reactProps".into())), vec![c, kids, RExpr::Num(JsNum::int(children.len() as i64)), defaults]);
+        self.emit_temp(s, p, made, pc, out);
+        // (React's props: no key nor ref, read-only.)
+        self.pending_info.borrow_mut().insert(p, Js::react_props_info());
+        s.facts.insert(p, Js::react_props_info());
+        if let Some(react) = &self.react {
+            react.props_vars.borrow_mut().insert(p);
+        }
+        let data = vec![module.clone(), ty, Abs::Dyn(RExpr::Var(k)), Abs::Dyn(RExpr::Var(r)), Abs::Dyn(RExpr::Var(p)), Abs::Bool(false), Abs::Bool(true), Abs::Undef];
+        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })))
     }
 
     fn create_element_keyed(&self, s: &mut State, module: Abs, args: &[Abs], runtime_key: Option<Abs>) -> Option<Abs> {

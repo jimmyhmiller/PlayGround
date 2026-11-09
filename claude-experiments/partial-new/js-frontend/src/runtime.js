@@ -110,3 +110,33 @@ function __pe_asyncIter(o) {
     },
   };
 }
+
+// helper: __pe_reactProps
+// The props `React.createElement(type, config, ...children)` makes, as
+// React makes them: `config`'s own enumerable properties (it is walked as
+// React walks it, `for..in` with the built-in `hasOwnProperty`) but `key`,
+// `ref`, `__self` and `__source`; then the `n` children given (`children`
+// itself for one, an array of them for more); then each of the type's
+// `defaultProps` where the prop is `undefined`.
+function __pe_reactProps(config, children, n, defaults) {
+  var props = {};
+  var hasOwn = Object.prototype.hasOwnProperty;
+  if (config != null) {
+    for (var k in config) {
+      if (hasOwn.call(config, k) && k !== "key" && k !== "ref" && k !== "__self" && k !== "__source") {
+        props[k] = config[k];
+      }
+    }
+  }
+  if (n > 0) {
+    props.children = children;
+  }
+  if (defaults != null) {
+    for (var d in defaults) {
+      if (props[d] === undefined) {
+        props[d] = defaults[d];
+      }
+    }
+  }
+  return props;
+}

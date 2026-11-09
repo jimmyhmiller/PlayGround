@@ -211,8 +211,14 @@ fn classify(e: &RExpr, cx: &Ctx, depth: usize) -> Target {
         },
         RExpr::Var(v) => match defs.get(v).map(|d| d.as_slice()) {
             Some([Def::Fresh]) => Target::Fresh,
-            Some(ds) if !ds.is_empty() && ds.iter().all(|d| matches!(d, Def::Fresh)) => Target::Fresh,
             Some([Def::Expr(x)]) => classify(x, cx, depth + 1),
+            // (Assigned on several paths: fresh when each assignment makes a
+            // fresh object.)
+            Some(ds) if !ds.is_empty() && ds.iter().all(|d| match d {
+                Def::Fresh => true,
+                Def::Expr(x) => matches!(classify(x, cx, depth + 1), Target::Fresh),
+                Def::Other => false,
+            }) => Target::Fresh,
             _ => Target::Unknown,
         },
         _ => Target::Unknown,
