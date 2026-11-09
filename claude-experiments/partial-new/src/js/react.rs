@@ -392,6 +392,46 @@ const LIFECYCLE: &[&str] = &[
 ];
 
 /// The root whose model body is being made.
+/// `e === undefined`.
+fn undefined_test(e: &RExpr) -> RExpr {
+    RExpr::Bin(Bop::Eq, Box::new(e.clone()), Box::new(RExpr::Undef))
+}
+
+/// Where an element of component `f` with key `key` is, to React, at
+/// `slot` among its siblings: its key when it has one, else its place;
+/// apart, as React keeps an element's key apart from a place. A runtime
+/// key (a string, or `undefined` for none: see `create_element`) or slot
+/// makes it a runtime string.
+fn key_here(f: &str, key: &Abs, slot: &Abs) -> Abs {
+    let at = || match slot {
+        Abs::Num(n) => Abs::Str(format!("pe{f}@{}", n.to_js_string())),
+        Abs::Dyn(e) => Abs::Dyn(RExpr::Bin(Bop::Add, Box::new(RExpr::Str(format!("pe{f}@"))), Box::new(e.clone()))),
+        _ => unreachable!("a slot is a number"),
+    };
+    match key {
+        Abs::Str(k) => Abs::Str(format!("pe{f}#{k}")),
+        Abs::Num(k) => Abs::Str(format!("pe{f}#{}", k.to_js_string())),
+        Abs::Dyn(k) => {
+            let keyed = RExpr::Bin(Bop::Add, Box::new(RExpr::Str(format!("pe{f}#"))), Box::new(k.clone()));
+            Abs::Dyn(RExpr::Opaque("?:".into(), vec![undefined_test(k), at().to_rexpr(), keyed]))
+        }
+        _ => at(),
+    }
+}
+
+/// The key of what stands for an element at `here` (`key_here`), what it
+/// rendered having key `key` (`Null` for none): `here.key`, or `here`.
+fn key_join(here: &Abs, key: &Abs) -> Abs {
+    let dot = |h: &RExpr, k: RExpr| RExpr::Bin(Bop::Add, Box::new(RExpr::Bin(Bop::Add, Box::new(h.clone()), Box::new(RExpr::Str(".".into())))), Box::new(k));
+    match (here, key) {
+        (_, Abs::Null) => here.clone(),
+        (Abs::Str(h), Abs::Str(k)) => Abs::Str(format!("{h}.{k}")),
+        (Abs::Str(h), Abs::Num(k)) => Abs::Str(format!("{h}.{}", k.to_js_string())),
+        (h, Abs::Dyn(k)) => Abs::Dyn(RExpr::Opaque("?:".into(), vec![undefined_test(k), h.to_rexpr(), dot(&h.to_rexpr(), k.clone())])),
+        (h, k) => Abs::Dyn(dot(&h.to_rexpr(), k.to_rexpr())),
+    }
+}
+
 fn react_root(js: &Js) -> usize {
     js.react.as_ref().and_then(|r| r.root.get()).expect("a component renders in place only in a root's body")
 }
@@ -473,7 +513,12 @@ impl Js {
         let HeapObj::Builtin { data, .. } = &heap[&addr] else { unreachable!("an element") };
         match k {
             "type" => Some(data[E_TYPE].clone()),
-            "key" => Some(data[E_KEY].clone()),
+            // (A runtime key is a string, or `undefined` for none: React's
+            // is `null` then.)
+            "key" => Some(match &data[E_KEY] {
+                Abs::Dyn(k) => Abs::Dyn(RExpr::Opaque("??".into(), vec![k.clone(), RExpr::Null])),
+                k => k.clone(),
+            }),
             "ref" => Some(data[E_REF].clone()),
             "props" if data[E_PROPS_KNOWN] == Abs::Bool(true) => Some(data[E_PROPS].clone()),
             _ => None,
@@ -654,7 +699,7 @@ impl Js {
         let v = match &s.heap[a] {
             HeapObj::Builtin { kind, data } if kind == CREATE_ELEMENT => {
                 let module = data[0].clone();
-                let made = self.create_element(s, module, args);
+                let made = self.create_element(s, module, args, pc, out);
                 if made.is_none() && env_flag!("REACT_DEBUG") {
                     eprintln!("[REACT] createElement not modeled: {:?}", args.iter().map(|a| match a { Abs::Ref(x) => format!("ref {:?}", s.heap.get(x).map(|o| format!("{o:?}").chars().take(60).collect::<String>())), o => format!("{o:?}") }).collect::<Vec<_>>());
                 }
@@ -836,7 +881,7 @@ impl Js {
                     Abs::Bool(r)
                 }
                 KEYED => {
-                    let (Some(v), Some(node), Some(Abs::Num(slot))) = (args.first(), args.get(1), args.get(2)) else {
+                    let (Some(v), Some(node), Some(slot @ (Abs::Num(_) | Abs::Dyn(_)))) = (args.first(), args.get(1), args.get(2)) else {
                         unreachable!("__pe_react_keyed(rendered, element, slot)")
                     };
                     // (Only an element or an array is keyed: anything else, a
@@ -849,10 +894,12 @@ impl Js {
                         return Some(Step::Continue);
                     }
                     // (What it stands for: its component, or the context of
-                    // the Consumer it is.)
-                    let f = match self.element_component(s, node) {
-                        Some(f) => f.to_string(),
-                        None => format!("c{}", self.consumer_context(s, node).expect("__pe_react_keyed of an element rendered in place")),
+                    // the Consumer or Provider it is.)
+                    let f = match (self.element_component(s, node), self.consumer_context(s, node), self.provider_context(s, node)) {
+                        (Some(f), _, _) => f.to_string(),
+                        (None, Some(c), _) => format!("c{c}"),
+                        (None, None, Some(p)) => format!("p{p}"),
+                        _ => unreachable!("__pe_react_keyed of an element rendered in place"),
                     };
                     // (Where the element is, to React: its key when it has
                     // one, else its place among its siblings; apart, as
@@ -864,8 +911,9 @@ impl Js {
                     // own, only the element's, should it have one.)
                     if self.first_render_root() {
                         let outer = match &nd[E_KEY] {
-                            Abs::Str(k) => Some(k.clone()),
-                            Abs::Num(k) => Some(k.to_js_string()),
+                            Abs::Str(k) => Some(Abs::Str(k.clone())),
+                            Abs::Num(k) => Some(Abs::Str(k.to_js_string())),
+                            k @ Abs::Dyn(_) => Some(k.clone()),
                             _ => None,
                         };
                         let module = nd[E_MODULE].clone();
@@ -873,7 +921,17 @@ impl Js {
                             (Some(k), Abs::Ref(e)) if Js::is_element(&s.heap, Some(v)) => {
                                 let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!() };
                                 let mut nd = data.to_vec();
-                                nd[E_KEY] = Abs::Str(k);
+                                nd[E_KEY] = match k {
+                                    // (A runtime key, when there is one: else its own.)
+                                    Abs::Dyn(k) => {
+                                        let own = match &data[E_KEY] {
+                                            Abs::Null => RExpr::Undef,
+                                            o => o.to_rexpr(),
+                                        };
+                                        Abs::Dyn(RExpr::Opaque("?:".into(), vec![undefined_test(&k), own, k]))
+                                    }
+                                    k => k,
+                                };
                                 Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
                             }
                             (Some(k), a) if array => self.keyed_fragment(s, module, k, a.clone()),
@@ -883,20 +941,13 @@ impl Js {
                         self.finish_call(s, v, Abs::Undef, ret, pc, out);
                         return Some(Step::Continue);
                     }
-                    let here = match &nd[E_KEY] {
-                        Abs::Str(k) => format!("pe{f}#{k}"),
-                        Abs::Num(k) => format!("pe{f}#{}", k.to_js_string()),
-                        _ => format!("pe{f}@{}", slot.to_js_string()),
-                    };
+                    let here = key_here(&f, &nd[E_KEY], slot);
                     let module = nd[E_MODULE].clone();
                     match v {
                         Abs::Ref(e) if Js::is_element(&s.heap, Some(v)) => {
                             let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!() };
                             let mut nd = data.to_vec();
-                            nd[E_KEY] = Abs::Str(match &data[E_KEY] {
-                                Abs::Str(k) => format!("{here}.{k}"),
-                                _ => here,
-                            });
+                            nd[E_KEY] = key_join(&here, &data[E_KEY]);
                             Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
                         }
                         // (An array a component rendered: its elements keyed
@@ -1218,7 +1269,7 @@ impl Js {
         let first = self.first_render_root();
         // (A forwardRef's function is given the ref.)
         let forwards = self.forward_ref(s, &data[E_TYPE]).is_some();
-        if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)) || (data[E_REF] != Abs::Null && !first && !forwards) {
+        if kind != ELEMENT || !matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_) | Abs::Dyn(_)) || (data[E_REF] != Abs::Null && !first && !forwards) {
             return false;
         }
         // (A forwardRef's element: its function called with its props and
@@ -1655,7 +1706,7 @@ impl Js {
 
     /// The array `items` with each element's key prefixed with `here`
     /// (`here.k`), when each is an element with a static key of its own.
-    fn rekeyed_items(&self, s: &mut State, items: &Abs, here: &str) -> Option<Abs> {
+    fn rekeyed_items(&self, s: &mut State, items: &Abs, here: &Abs) -> Option<Abs> {
         let Abs::Ref(a) = items else { return None };
         let Some(HeapObj::Array(arr)) = s.heap.get(a).cloned() else { return None };
         let mut out = Vec::with_capacity(arr.elems.len());
@@ -1671,13 +1722,13 @@ impl Js {
             if kind != ELEMENT {
                 return None;
             }
-            let k = match &data[E_KEY] {
-                Abs::Str(k) => k.clone(),
-                Abs::Num(n) => n.to_js_string(),
-                _ => return None,
-            };
+            // (A key of its own, known: a runtime one may be none, which
+            // would leave it keyed as its siblings are.)
+            if !matches!(&data[E_KEY], Abs::Str(_) | Abs::Num(_)) {
+                return None;
+            }
             let mut nd = data.to_vec();
-            nd[E_KEY] = Abs::Str(format!("{here}.{k}"));
+            nd[E_KEY] = key_join(here, &data[E_KEY]);
             out.push(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() })));
         }
         if !arr.props.is_empty() || !arr.holes.is_empty() {
@@ -1704,12 +1755,12 @@ impl Js {
 
     /// `<React.Fragment key={key}>{...items}</React.Fragment>` of React's
     /// module `module` (its handle), the array `items` its children.
-    fn keyed_fragment(&self, s: &mut State, module: Abs, key: String, items: Abs) -> Abs {
+    fn keyed_fragment(&self, s: &mut State, module: Abs, key: Abs, items: Abs) -> Abs {
         let Abs::Ref(m) = &module else { unreachable!("an element's module is a handle") };
         let HeapObj::Builtin { data: md, .. } = &s.heap[m] else { unreachable!("an element's module is a handle") };
         let ty = Abs::Dyn(RExpr::Get(Box::new(module_value(md)), "Fragment".into()));
         let props = s.alloc(HeapObj::Object { props: vec![Prop::data("children".into(), items)], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
-        let data = vec![module, ty, Abs::Str(key), Abs::Null, Abs::Ref(props), Abs::Bool(true), Abs::Bool(true), Abs::Undef];
+        let data = vec![module, ty, key, Abs::Null, Abs::Ref(props), Abs::Bool(true), Abs::Bool(true), Abs::Undef];
         Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() }))
     }
 
@@ -2017,7 +2068,25 @@ impl Js {
 
     /// `React.createElement(type, config, ...children)` as an element, when
     /// what it does is known (see the module comment); `None` otherwise.
-    fn create_element(&self, s: &mut State, module: Abs, args: &[Abs]) -> Option<Abs> {
+    fn create_element(&self, s: &mut State, module: Abs, args: &[Abs], pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
+        // (A config's runtime key, as React takes it, once, when the element
+        // is made: a string, or `undefined` for none.)
+        let key = match args.get(1) {
+            Some(Abs::Ref(c)) => match s.heap.get(c).and_then(|o| o.own("key")).map(|p| (p.attrs & ENUMERABLE != 0, p.val.clone())) {
+                Some((true, PVal::Data(Abs::Dyn(e)))) => Some((self.aux_var(64, pc, 0), e)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let made = self.create_element_keyed(s, module, args, key.as_ref().map(|(k, _)| Abs::Dyn(RExpr::Var(*k))))?;
+        if let Some((k, e)) = key {
+            let coerced = RExpr::Bin(Bop::Add, Box::new(RExpr::Str(String::new())), Box::new(e.clone()));
+            self.emit_temp(s, k, RExpr::Opaque("?:".into(), vec![undefined_test(&e), RExpr::Undef, coerced]), pc, out);
+        }
+        Some(made)
+    }
+
+    fn create_element_keyed(&self, s: &mut State, module: Abs, args: &[Abs], runtime_key: Option<Abs>) -> Option<Abs> {
         let ty = args.first().cloned().unwrap_or(Abs::Undef);
         // (A type chosen at runtime, `c ? A : B`: the element of each, chosen
         // by the condition; each made of the same config and children.)
@@ -2035,7 +2104,7 @@ impl Js {
                     };
                     let mut xs = args.to_vec();
                     xs[0] = t;
-                    js.create_element(s, module.clone(), &xs)
+                    js.create_element_keyed(s, module.clone(), &xs, runtime_key.clone())
                 };
                 let a = side(self, s, a)?;
                 let b = side(self, s, b)?;
@@ -2123,11 +2192,13 @@ impl Js {
                         continue;
                     }
                     match p.key.as_str() {
-                        // (`'' + key`: a static key only.)
+                        // (`'' + key`: a static key, or a runtime one, taken
+                        // already.)
                         "key" => match v {
                             Abs::Undef => {}
                             Abs::Str(_) => key = v.clone(),
                             Abs::Num(n) => key = Abs::Str(n.to_js_string()),
+                            Abs::Dyn(_) => key = runtime_key.clone().expect("a runtime key is taken first"),
                             _ => return None,
                         },
                         "ref" => {

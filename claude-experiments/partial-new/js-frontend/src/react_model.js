@@ -68,8 +68,9 @@ function __pe_react_reconcile(node, slot, env, unkeyed) {
     var inner = { context: provided, value: node.props.value, next: env };
     var within = node.props.children;
     var done = __pe_react_is_static(within) ? __pe_react_reconcile(within, 0, inner) : within;
-    // (Nothing left below it that reads a context at runtime: it goes.)
-    return __pe_react_needs_no_context(done) ? done : __pe_react_with_children(node, done);
+    // (Nothing left below it that reads a context at runtime: it goes, what
+    // it rendered keyed for it and its slot, as a component's.)
+    return __pe_react_needs_no_context(done) ? __pe_react_keyed(done, node, slot) : __pe_react_with_children(node, done);
   }
   // A context's Consumer under a Provider of it rendered here: what its
   // render prop returns for that Provider's value (React calls it with no
