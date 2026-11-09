@@ -107,10 +107,17 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
     // (An entry function the script declares; other top-level code.)
     let explicit_main = module.body.iter().any(|i| matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(f))) if &*f.ident.sym == entry));
     let top_code = module.body.iter().any(|i| !matches!(i, ast::ModuleItem::Stmt(ast::Stmt::Decl(ast::Decl::Fn(_)) | ast::Stmt::Empty(_))));
-    if explicit_main && (top_code || entry != "main") {
+    // (A name of a function the script declares that some code assigns: its
+    // binding is a variable, the function object only its first value.)
+    let writes_function_binding = {
+        let stmts: Vec<ast::Stmt> = module.body.iter().filter_map(|i| if let ast::ModuleItem::Stmt(st) = i { Some(st.clone()) } else { None }).collect();
+        let info = crate::scope::analyze(&[], crate::scope::Body::Stmts(&stmts), false);
+        stmts.iter().any(|st| matches!(st, ast::Stmt::Decl(ast::Decl::Fn(f)) if info.assigned.contains(&*f.ident.sym) || info.var_initialized.contains(&*f.ident.sym)))
+    };
+    if (explicit_main && (top_code || entry != "main")) || writes_function_binding {
         // A whole script: its top-level code runs first, then `main(input)`.
         // (Also a script of nothing but a named entry: its residual entry
-        // keeps that name.)
+        // keeps that name; and one that assigns a function's name.)
         // The script is one function (top-level declarations are its locals
         // and nested functions), ending in `return main(input)`.
         let mut c = Compiler { closed_script, trust_types, react_roots, ..Compiler::default() };
@@ -129,12 +136,14 @@ pub fn compile_full_opts(src: &str, entry: &str, opts: &LowerOpts) -> R<(Vec<Fun
             args: vec![ast::ExprOrSpread { spread: None, expr: Box::new(ast::Expr::Ident(ident(SCRIPT_INPUT))) }],
             type_args: None,
         });
-        stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(call)) }));
+        if explicit_main {
+            stmts.push(ast::Stmt::Return(ast::ReturnStmt { span: Default::default(), arg: Some(Box::new(call)) }));
+        }
         // (The script body is `main` to the engine, but no name in the script
         // refers to it: a global `main` the script defines is its own.)
         c.decls.push(DeclFn { name: "main".to_string(), strict: script_strict, function: None, module_body: Some(stmts) });
         c.script_input = true;
-        c.script_entry = Some(entry.to_string());
+        c.script_entry = explicit_main.then(|| entry.to_string());
         c.add_prelude()?;
         if opts.react {
             c.add_model(REACT_MODEL)?;

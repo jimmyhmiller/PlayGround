@@ -3590,10 +3590,13 @@ enum VarKey {
     Residual(u8, usize, usize),
     /// A temp for a purpose `(tag, a, b)` (`Js::aux_var`).
     Aux(u8, usize, usize),
-    /// A primitive field of a heap object, by (creation pc, field index).
-    HeapField(usize, usize),
+    /// A primitive field of a heap object, by (creation pc, address, field
+    /// index). (Two live objects made at one site, the cells of two closures
+    /// one factory made, are two fields; an object keeps its address across
+    /// a loop's iterations.)
+    HeapField(usize, usize, usize),
     /// The parallel-update scratch of such a field.
-    HeapFieldTmp(usize, usize),
+    HeapFieldTmp(usize, usize, usize),
     /// The pre-write value of a location read by a live value, by (pc, location).
     Clobber(usize, ClobberLoc),
 }
@@ -3701,6 +3704,13 @@ pub struct Js {
     /// them; see `pristine`), and whether that holds for all of them.
     unpristine: std::cell::RefCell<std::collections::BTreeSet<String>>,
     all_unpristine: std::cell::Cell<bool>,
+    /// Global bindings the program defines on the global object with
+    /// `Object.defineProperty` and kin (an accessor, a read-only value): a
+    /// write to one is the runtime's (a setter runs, a read-only one keeps
+    /// its value), never a tracked value. `defined_globals_all`: a
+    /// definition whose key is not static (any global may be one).
+    defined_globals: std::cell::RefCell<std::collections::BTreeSet<String>>,
+    defined_globals_all: std::cell::Cell<bool>,
     /// Built-in names the specialization assumed standard.
     assumed_pristine: std::cell::RefCell<std::collections::BTreeSet<String>>,
     /// Counter for the fresh variables of `freeze_readers` outside the top frame.
@@ -4610,6 +4620,8 @@ impl Js {
             lengths: program.iter().map(|f| f.length).collect(),
             is_async: program.iter().map(|f| f.is_async).collect(),
             unpristine: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+            defined_globals: std::cell::RefCell::new(std::collections::BTreeSet::new()),
+            defined_globals_all: std::cell::Cell::new(false),
             // (`PE_NO_PRISTINE`: assume nothing about built-ins, for debugging.)
             all_unpristine: std::cell::Cell::new(env_flag!("PE_NO_PRISTINE")),
             assumed_pristine: std::cell::RefCell::new(std::collections::BTreeSet::new()),
@@ -4890,6 +4902,42 @@ impl Js {
     /// binding that is not a property of the global object)?
     fn is_lexical_global(&self, name: &str) -> bool {
         self.script_decls.iter().any(|(n, lexical)| *lexical && n == name)
+    }
+
+    /// Does function `fid`'s own code read `new.target`?
+    fn reads_new_target(&self, fid: usize) -> bool {
+        let hi = self.entries.get(fid + 1).copied().unwrap_or(self.code.len());
+        self.code[self.entries[fid]..hi].iter().any(|i| matches!(i, Instr::PushNewTarget))
+    }
+
+    /// Can a write to global `name` be tracked as its value? Not one the
+    /// program defined on the global object (see `defined_globals`). (A
+    /// script's `let`/`const`/`class` binding is no property of it.)
+    fn global_write_tracked(&self, name: &str) -> bool {
+        self.is_lexical_global(name) || !(self.defined_globals_all.get() || self.defined_globals.borrow().contains(name))
+    }
+
+    /// Note a definition on the global object a runtime call makes:
+    /// `Object.defineProperty(globalThis, k, d)`, `Reflect.defineProperty`,
+    /// `Object.defineProperties(globalThis, ds)`.
+    fn note_global_definition(&self, s: &State, callee: &Abs, args: &[Abs]) {
+        let Abs::Dyn(RExpr::Get(o, m)) = callee else { return };
+        let RExpr::Global(g) = &**o else { return };
+        let one = matches!((g.as_str(), m.as_str()), ("Object" | "Reflect", "defineProperty"));
+        let many = g == "Object" && m == "defineProperties";
+        if !(one || many) || !args.first().is_some_and(is_global_object) {
+            return;
+        }
+        match args.get(1) {
+            Some(Abs::Str(k)) if one => {
+                self.defined_globals.borrow_mut().insert(k.clone());
+            }
+            Some(Abs::Ref(a)) if many => match s.heap.get(a).and_then(|o| o.props()) {
+                Some(props) => self.defined_globals.borrow_mut().extend(props.iter().filter_map(|p| p.key.as_str().map(str::to_string))),
+                None => self.defined_globals_all.set(true),
+            },
+            _ => self.defined_globals_all.set(true),
+        }
     }
 
     pub fn residual_fns(&self) -> std::cell::Ref<'_, Vec<ResidualFn>> {
@@ -6560,6 +6608,10 @@ impl Js {
             return false;
         }
         let RExpr::Call(c, args) = e else { return false };
+        // (The prototype `new` gives an object: `typeof` tests only.)
+        if matches!(&**c, RExpr::Global(g) if g == "__pe_constructorPrototype") {
+            return true;
+        }
         // A declared unknown value (`__abstract(type, name)`): reading it
         // does nothing else.
         if let RExpr::Global(g) = &**c {
@@ -8985,6 +9037,9 @@ impl Js {
         if fired && env_flag!("FACTS_DEBUG") {
             eprintln!("[FACTS] pc={} same_but_facts={} seen={:?}\n        cand={:?}", cand.top().pc, same_but_facts(seen, cand), seen.facts, cand.facts);
         }
+        if fired && env_flag!("WHISTLE_HEAP_DEBUG") {
+            eprintln!("[WHEAP] seen locals={:?}\n  seen heap={:?}\n  cand locals={:?}\n  cand heap={:?}", seen.top().locals, seen.heap, cand.top().locals, cand.heap);
+        }
         if fired && env_flag!("WHISTLE_DEBUG") {
             let frames: Vec<String> = cand.frames.iter().map(|f| self.names[f.func].to_string()).collect();
             eprintln!(
@@ -10032,7 +10087,7 @@ impl Js {
                 // `globalThis.x = v`: a tracked global (in the entry function).
                 // (Not a script's top-level `let`/`const`/`class` name: that
                 // global binding is no property of the global object.)
-                if is_global_object(&o) && !self.in_residual_body.get() && !self.is_lexical_global(k) {
+                if is_global_object(&o) && !self.in_residual_body.get() && !self.is_lexical_global(k) && self.global_write_tracked(k) {
                     s.globals.insert(k.clone(), (v, true));
                     return self.advance(s);
                 }
@@ -10329,7 +10384,7 @@ impl Js {
             // Only in the entry function (a residual function's globals are
             // the runtime's): the value is tracked, written out later.
             // (Inside a residual `try` a write is emitted in place, below.)
-            Instr::SetGlobalOp(name) if !self.in_residual_body.get() && !self.eager_stores.get() => {
+            Instr::SetGlobalOp(name) if !self.in_residual_body.get() && !self.eager_stores.get() && self.global_write_tracked(name) => {
                 let v = s.top_mut().ostack.pop().unwrap();
                 // (A value that may throw is evaluated here, in program order:
                 // the write itself is emitted later.)
@@ -10585,6 +10640,19 @@ impl Js {
                 // its properties unknown.
                 let v = match v {
                     Abs::Ref(_) => v,
+                    // (Its object is a runtime variable: that object, its
+                    // code known. A fresh object at each read made a loop
+                    // that reads it materialize another function object at
+                    // every iteration, never tying.)
+                    Abs::Dyn(RExpr::Var(identity)) => {
+                        let mut obj = HeapObj::closure(*fid, Vec::new());
+                        if let HeapObj::Closure { known, once, ident, .. } = &mut obj {
+                            *known = false;
+                            *once = true;
+                            *ident = Some(identity);
+                        }
+                        Abs::Ref(s.alloc(obj))
+                    }
                     _ => {
                         let mut obj = HeapObj::closure(*fid, Vec::new());
                         if let HeapObj::Closure { known, once, .. } = &mut obj {
@@ -11520,7 +11588,7 @@ impl Js {
         {
             Vec::new()
         } else {
-            self.heap_field_changes(&seen.heap, &from.heap).map(|(c, _)| c).unwrap_or_default()
+            self.heap_field_changes(&seen.heap, &from.heap, self.dynamically_controlled(from)).map(|(c, _)| c).unwrap_or_default()
         };
         if env_flag!("GEN_DEBUG") && !fields.is_empty() {
             for &(addr, idx) in &fields {
@@ -13887,7 +13955,7 @@ impl Js {
         if seen.frames[..fi] != cand.frames[..fi] {
             return false;
         }
-        match self.heap_field_changes(&seen.heap, &cand.heap) {
+        match self.heap_field_changes(&seen.heap, &cand.heap, false) {
             Some((_, heap_grew)) => grew || heap_grew,
             // Structures changed shape (an array grew, an object gained a
             // property). With static progress elsewhere (a counter, an
@@ -13984,10 +14052,14 @@ impl Js {
     /// a `Dyn` superterm (the growth signal, as for locals), or `None` when the
     /// heaps differ in structure (an added/removed object, a changed length, a
     /// changed reference), which is left to the existing materialization rules.
+    /// `dynamic`: the loop is under runtime control, so a field moving between
+    /// two static values bounds nothing (a closure's counter a constructor
+    /// bumps in a loop of a runtime count) and generalizes too.
     fn heap_field_changes(
         &self,
         seen: &Heap,
         cand: &Heap,
+        dynamic: bool,
     ) -> Option<(Vec<(usize, usize)>, bool)> {
         if seen.len() != cand.len() {
             return None;
@@ -14021,8 +14093,9 @@ impl Js {
                 // A field moving between two STATIC values may be what bounds the
                 // loop (a Brainfuck tape cell counted down by `while (tape[p])`),
                 // the heap analogue of a loop guard; which fields the condition
-                // reads isn't tracked, so keep unrolling, as before.
-                if !a.is_dynamic() && !b.is_dynamic() {
+                // reads isn't tracked, so keep unrolling, as before. (Not
+                // under runtime control: no static value bounds that loop.)
+                if !dynamic && !a.is_dynamic() && !b.is_dynamic() {
                     return None;
                 }
                 if let (Abs::Dyn(x), Abs::Dyn(y)) = (a, b) {
@@ -14368,6 +14441,22 @@ impl Js {
         Op::Eval { dst: self.aux_var(53, addr, 1), expr: RExpr::Call(Box::new(set), vec![RExpr::Var(dst), proto_r]) }
     }
 
+    /// The [[Prototype]] `new` gives an object from `new.target.prototype`
+    /// `p` (GetPrototypeFromConstructor): `p` if it is an object, else the
+    /// realm's `Object.prototype`. A runtime value not known to be an object
+    /// goes through `__pe_constructorPrototype` (`runtime.js`).
+    fn ctor_prototype(&self, s: &mut State, p: Abs, pc: usize, which: usize, out: &mut Vec<Op>) -> Abs {
+        let Abs::Dyn(e) = &p else { return p };
+        let object = crate::facts::T_OBJ | crate::facts::T_FUNC;
+        if self.info_abs(s, &p).is_some_and(|i| i.types != 0 && i.types & !object == 0) {
+            return p;
+        }
+        let t = self.aux_var(70, pc, which);
+        let call = RExpr::Call(Box::new(RExpr::Global("__pe_constructorPrototype".into())), vec![e.clone()]);
+        self.emit_temp(s, t, call, pc, out);
+        Abs::Dyn(RExpr::Var(t))
+    }
+
     fn object_shell(&self, dst: usize, proto: &Abs, proto_r: RExpr) -> Op {
         if *proto == INTRINSIC_PROTO {
             // `Object.create(Object.prototype)` is `{}`.
@@ -14378,12 +14467,18 @@ impl Js {
         } else {
             proto_r
         };
-        let create = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "create".to_string());
+        // (A program that replaces `Object` gets the realm's own
+        // `Object.create`, captured before it runs.)
+        let create = if self.pristine("Object") {
+            RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "create".to_string())
+        } else {
+            RExpr::Global("__pe_objectCreate".to_string())
+        };
         Op::Eval { dst, expr: RExpr::Call(Box::new(create), vec![proto_r]) }
     }
 
-    fn heap_field_id(&self, cpc: usize, idx: usize) -> usize {
-        self.var_id(VarKey::HeapField(cpc, idx))
+    fn heap_field_id(&self, cpc: usize, addr: usize, idx: usize) -> usize {
+        self.var_id(VarKey::HeapField(cpc, addr, idx))
     }
 
     fn push(&self, s: &mut State, v: Abs) -> Step<Js> {
@@ -16370,8 +16465,11 @@ impl Js {
             },
             _ => callee,
         };
+        // (A class constructor called without `new` throws a TypeError:
+        // at runtime, as a call of a non-callable value does.)
+        let class_called = |fid: usize| matches!(self.fn_kinds[fid], FnKind::ClassCtor { .. }) && matches!(ret, RetMode::Value | RetMode::Discard);
         let (fid, captured) = match &callee {
-            Abs::Ref(addr) if matches!(&s.heap[addr], HeapObj::Closure { .. }) => {
+            Abs::Ref(addr) if matches!(&s.heap[addr], HeapObj::Closure { fid, .. } if !class_called(*fid)) => {
                 match &s.heap[addr] {
                     HeapObj::Closure { fid, captured, .. } => (*fid, captured.clone()),
                     _ => unreachable!(),
@@ -16381,8 +16479,9 @@ impl Js {
             //   - a dynamic (unmodeled) callee — an opaque, possibly effectful
             //     call;
             //   - a non-callable value (a non-closure heap object like `({})()`,
-            //     or a primitive like `(5)()` / `undefined()`), which throws
-            //     `TypeError` at runtime — the residual throws identically.
+            //     or a primitive like `(5)()` / `undefined()`), or a class
+            //     constructor called without `new`, which throws `TypeError`
+            //     at runtime — the residual throws identically.
             // The call is bound to a temp once, in program order, so it is never
             // duplicated; the callee and any heap-object arguments escape (the
             // callee may read or mutate them).
@@ -16394,6 +16493,7 @@ impl Js {
                 // effect; only the throw-into-the-catch concern is waived.
                 // (What is known of `Object.assign`'s result, from its
                 // arguments as they are before the call: it only reads them.)
+                self.note_global_definition(s, &callee, &args);
                 let assign_info = self.object_assign_info(s, &callee, &args).or_else(|| self.react_call_result_info(s, &callee));
                 let nonthrow = matches!(&callee, Abs::Dyn(e) if self.call_nonthrowing(s, e, &args));
                 let symbol_call = matches!(&callee, Abs::Dyn(e) if self.is_symbol_call(e, &args)) && this == Abs::Undef;
@@ -16562,8 +16662,10 @@ impl Js {
             let keep = self.caps_kept(rfid, captured.len());
             let caps: Vec<RExpr> =
                 captured.iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| self.operand_rexpr(s, c, &mut escaped, out)).collect();
+            // (A construction whose code reads `new.target`: see below.)
+            let construct = matches!(ret, RetMode::Construct | RetMode::SuperConstruct) && self.reads_new_target(fid);
             let this_r = match &this {
-                _ if self.fn_kinds[fid] == FnKind::Arrow => None,
+                _ if self.fn_kinds[fid] == FnKind::Arrow || construct => None,
                 Abs::Undef => None,
                 t => Some(self.operand_rexpr(s, t, &mut escaped, out)),
             };
@@ -16588,6 +16690,24 @@ impl Js {
                 call_args.push(self.operand_rexpr(s, &Abs::Ref(a), &mut escaped, out));
             }
             call_args.extend(arg_rs);
+            // A construction whose code reads `new.target` is one at runtime
+            // too (`.call` would give it none): `Reflect.construct`, which
+            // makes the object as `new` does.
+            if construct {
+                let nt_r = self.operand_rexpr(s, &new_target, &mut escaped, out);
+                let construct = RExpr::Get(Box::new(RExpr::Global("Reflect".into())), "construct".into());
+                let list = self.aux_var(71, pc, 0);
+                out.push(Op::NewArray { dst: list, elems: call_args });
+                let dst = self.opaque_call_var(pc);
+                self.emit_temp(s, dst, RExpr::Call(Box::new(construct), vec![fref, RExpr::Var(list), nt_r]), pc, out);
+                s.top_mut().pc += 1;
+                let made = Abs::Dyn(RExpr::Var(dst));
+                if ret == RetMode::SuperConstruct {
+                    s.top_mut().this = made.clone();
+                }
+                s.top_mut().ostack.push(made);
+                return Step::Continue;
+            }
             let expr = match this_r {
                 None => RExpr::Call(Box::new(fref), call_args),
                 Some(t) => {
@@ -18213,6 +18333,7 @@ impl Js {
                             }
                             _ => INTRINSIC_PROTO,
                         };
+                        let proto = self.ctor_prototype(s, proto, pc, 0, out);
                         let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
                         self.creation_pc.borrow_mut().insert(obj, pc);
                         let nt = s.top().new_target.clone();
@@ -18270,6 +18391,7 @@ impl Js {
             }
             _ => INTRINSIC_PROTO,
         };
+        let proto = self.ctor_prototype(s, proto, pc, 1, out);
         match s.heap.get_mut(&made) {
             Some(HeapObj::Array(a)) => a.proto = proto,
             Some(HeapObj::Builtin { ext, .. }) => *ext = Some(Box::new(BuiltinExt { props: Vec::new(), proto })),
@@ -18735,6 +18857,7 @@ impl Js {
                                 }
                                 _ => INTRINSIC_PROTO,
                             };
+                            let proto = self.ctor_prototype(s, proto, pc, 2, out);
                             let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
                             self.creation_pc.borrow_mut().insert(obj, pc);
                             s.top_mut().ostack.push(callee);
@@ -21674,7 +21797,7 @@ impl Js {
             let creation = self.creation_pc.borrow().clone();
             for &(addr, idx) in fields {
                 if let Some(&cpc) = creation.get(&addr) {
-                    ids.push(self.heap_field_id(cpc, idx));
+                    ids.push(self.heap_field_id(cpc, addr, idx));
                 }
             }
             let skip: Vec<(usize, usize)> = slots.iter().map(|&sl| (fi, sl)).collect();
@@ -21779,7 +21902,7 @@ impl Js {
         }
         for &(addr, idx) in fields {
             let Some(&cpc) = self.creation_pc.borrow().get(&addr) else { continue };
-            let id = self.heap_field_id(cpc, idx);
+            let id = self.heap_field_id(cpc, addr, idx);
             let cell: Option<&mut Abs> = match ns.heap.get_mut(&addr) {
                 Some(o @ (HeapObj::Array(_) | HeapObj::Object { .. })) => o.children_mut().into_iter().nth(idx),
                 _ => None,
@@ -21789,7 +21912,7 @@ impl Js {
                 continue;
             }
             if *cell != Abs::Dyn(RExpr::Var(id)) {
-                updates.push((self.var_id(VarKey::HeapFieldTmp(cpc, idx)), id, cell.to_rexpr()));
+                updates.push((self.var_id(VarKey::HeapFieldTmp(cpc, addr, idx)), id, cell.to_rexpr()));
             }
             *cell = Abs::Dyn(RExpr::Var(id));
         }

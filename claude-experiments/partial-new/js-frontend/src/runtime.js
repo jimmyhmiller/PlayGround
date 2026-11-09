@@ -159,3 +159,21 @@ function __pe_reactProps(config, children, n, defaults) {
   }
   return props;
 }
+
+// helper: __pe_constructorPrototype
+// The [[Prototype]] `new` gives an object from its constructor's
+// `prototype` value (GetPrototypeFromConstructor): that value if it is an
+// object, else the realm's Object.prototype (reached without the `Object`
+// binding, which the program may have replaced).
+var __pe_constructorPrototype = (function(objectPrototype) {
+  return function(value) {
+    return value !== null && (typeof value === "object" || typeof value === "function") ? value : objectPrototype;
+  };
+})(({}).constructor.prototype);
+
+// helper: __pe_objectCreate
+// The realm's Object.create, captured before the program can replace the
+// `Object` binding.
+var __pe_objectCreate = (function(create) {
+  return function(prototype) { return create(prototype); };
+})(({}).constructor.create);
