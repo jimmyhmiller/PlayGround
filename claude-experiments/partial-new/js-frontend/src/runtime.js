@@ -22,6 +22,13 @@ function __pe_privateSet() {
   return new WeakSet();
 }
 
+// helper: __pe_superGet
+// `super[k]` in a method whose home object is `home`: `k` read from its
+// prototype with `recv` (the method's `this`) as the receiver.
+function __pe_superGet(home, k, recv) {
+  return Reflect.get(Object.getPrototypeOf(home), k, recv);
+}
+
 // helper: __pe_args
 // A fresh (sloppy) arguments object of the arguments given.
 function __pe_args() {

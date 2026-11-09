@@ -126,7 +126,7 @@ impl Js {
             .heap
             .iter()
             .filter_map(|(_, o)| match o {
-                HeapObj::Builtin { kind, data } if kind == MODULE => Some(module_value(data)),
+                HeapObj::Builtin { kind, data, .. } if kind == MODULE => Some(module_value(data)),
                 _ => None,
             })
             .collect();
@@ -606,7 +606,7 @@ fn react_root(js: &Js) -> usize {
 fn react_module(heap: &Heap, v: &Abs) -> Option<usize> {
     let Abs::Ref(a) = v else { return None };
     match heap.get(a) {
-        Some(HeapObj::Builtin { kind, data }) if kind == MODULE && NAMES.iter().any(|n| data[0] == Abs::Str((*n).into())) => Some(*a),
+        Some(HeapObj::Builtin { kind, data, .. }) if kind == MODULE && NAMES.iter().any(|n| data[0] == Abs::Str((*n).into())) => Some(*a),
         _ => None,
     }
 }
@@ -620,7 +620,7 @@ impl Js {
         if g != "require" || !NAMES.contains(&name.as_str()) {
             return None;
         }
-        let m = s.alloc(HeapObj::Builtin { kind: MODULE.into(), data: vec![Abs::Str(name.clone()), Abs::Dyn(RExpr::Var(dst))].into() });
+        let m = s.alloc(HeapObj::Builtin { kind: MODULE.into(), data: vec![Abs::Str(name.clone()), Abs::Dyn(RExpr::Var(dst))].into(), ext: None });
         Some(Abs::Ref(m))
     }
 
@@ -636,23 +636,23 @@ impl Js {
             return Abs::Dyn(read);
         }
         if k == "createElement" {
-            let c = s.alloc(HeapObj::Builtin { kind: CREATE_ELEMENT.into(), data: vec![Abs::Ref(addr)].into() });
+            let c = s.alloc(HeapObj::Builtin { kind: CREATE_ELEMENT.into(), data: vec![Abs::Ref(addr)].into(), ext: None });
             return Abs::Ref(c);
         }
         if k == "createContext" {
-            let c = s.alloc(HeapObj::Builtin { kind: CREATE_CONTEXT.into(), data: vec![Abs::Ref(addr)].into() });
+            let c = s.alloc(HeapObj::Builtin { kind: CREATE_CONTEXT.into(), data: vec![Abs::Ref(addr)].into(), ext: None });
             return Abs::Ref(c);
         }
         if k == "cloneElement" {
-            let c = s.alloc(HeapObj::Builtin { kind: CLONE_ELEMENT.into(), data: vec![Abs::Ref(addr)].into() });
+            let c = s.alloc(HeapObj::Builtin { kind: CLONE_ELEMENT.into(), data: vec![Abs::Ref(addr)].into(), ext: None });
             return Abs::Ref(c);
         }
         if k == "Children" {
-            let c = s.alloc(HeapObj::Builtin { kind: REACT_CHILDREN.into(), data: vec![Abs::Ref(addr)].into() });
+            let c = s.alloc(HeapObj::Builtin { kind: REACT_CHILDREN.into(), data: vec![Abs::Ref(addr)].into(), ext: None });
             return Abs::Ref(c);
         }
         if k == "forwardRef" {
-            let c = s.alloc(HeapObj::Builtin { kind: FORWARD_REF_FN.into(), data: vec![Abs::Ref(addr)].into() });
+            let c = s.alloc(HeapObj::Builtin { kind: FORWARD_REF_FN.into(), data: vec![Abs::Ref(addr)].into(), ext: None });
             return Abs::Ref(c);
         }
         let types = match k {
@@ -892,7 +892,7 @@ impl Js {
         let react = self.react.as_ref()?;
         let Abs::Ref(a) = callee else { return None };
         let v = match &s.heap[a] {
-            HeapObj::Builtin { kind, data } if kind == CREATE_ELEMENT => {
+            HeapObj::Builtin { kind, data, .. } if kind == CREATE_ELEMENT => {
                 let module = data[0].clone();
                 let made = self.create_element(s, module, args, pc, out);
                 if made.is_none() && env_flag!("REACT_DEBUG") {
@@ -902,7 +902,7 @@ impl Js {
             }
             // (`f.bind(this)` of a `this` made here: made at runtime when it
             // escapes, see `LAZY_BOUND`.)
-            HeapObj::Builtin { kind, data }
+            HeapObj::Builtin { kind, data, .. }
                 if kind == BIND_FN
                     && args.len() == 1
                     && !matches!(args[0], Abs::Dyn(_))
@@ -910,11 +910,11 @@ impl Js {
                     && matches!(&data[0], Abs::Ref(f) if matches!(s.heap.get(f), Some(HeapObj::Closure { known: true, ident: None, .. }))) =>
             {
                 let (f, this) = (data[0].clone(), args[0].clone());
-                Abs::Ref(s.alloc(HeapObj::Builtin { kind: LAZY_BOUND.into(), data: vec![f, this].into() }))
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind: LAZY_BOUND.into(), data: vec![f, this].into(), ext: None }))
             }
             // (`f.bind(this)`: made at runtime as written, its value a handle
             // of `f` as made and that `this`.)
-            HeapObj::Builtin { kind, data } if kind == BIND_FN && args.len() == 1 && self.react_trusts_statics() && self.pristine("Function") => {
+            HeapObj::Builtin { kind, data, .. } if kind == BIND_FN && args.len() == 1 && self.react_trusts_statics() && self.pristine("Function") => {
                 let f = data[0].clone();
                 let mut escaped = std::collections::HashSet::new();
                 let fr = self.operand_rexpr(s, &f, &mut escaped, out);
@@ -934,10 +934,10 @@ impl Js {
                     Abs::Ref(_) => Abs::Dyn(tr),
                     t => t.clone(),
                 };
-                Abs::Ref(s.alloc(HeapObj::Builtin { kind: BOUND.into(), data: vec![target, this, v].into() }))
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind: BOUND.into(), data: vec![target, this, v].into(), ext: None }))
             }
             // (A call of what `bind` made: its function with its `this`.)
-            HeapObj::Builtin { kind, data } if kind == BOUND || kind == LAZY_BOUND => {
+            HeapObj::Builtin { kind, data, .. } if kind == BOUND || kind == LAZY_BOUND => {
                 let (f, this) = (data[0].clone(), data[1].clone());
                 let f = match f {
                     Abs::Dyn(_) => self.known_callee(s, f),
@@ -950,7 +950,7 @@ impl Js {
                 self.probing_known_call.set(saved);
                 return Some(step);
             }
-            HeapObj::Builtin { kind, data } if kind == CHILDREN_MAP => {
+            HeapObj::Builtin { kind, data, .. } if kind == CHILDREN_MAP => {
                 let Abs::Ref(ch) = &data[0] else { unreachable!("React.Children.map of React.Children") };
                 let HeapObj::Builtin { data: cd, .. } = &s.heap[ch] else { unreachable!("React.Children") };
                 let module = cd[0].clone();
@@ -963,7 +963,7 @@ impl Js {
                 }
                 made?
             }
-            HeapObj::Builtin { kind, data } if kind == CREATE_CONTEXT => {
+            HeapObj::Builtin { kind, data, .. } if kind == CREATE_CONTEXT => {
                 // (Made at runtime, as written: its value a context handle,
                 // told apart from others by an id.)
                 let m = data[0].clone();
@@ -973,10 +973,10 @@ impl Js {
                 let v = self.runtime_call(s, callee, rargs, pc, out);
                 let id = react.contexts.get();
                 react.contexts.set(id + 1);
-                let c = s.alloc(HeapObj::Builtin { kind: CONTEXT.into(), data: vec![Abs::Num(JsNum::int(id as i64)), v].into() });
+                let c = s.alloc(HeapObj::Builtin { kind: CONTEXT.into(), data: vec![Abs::Num(JsNum::int(id as i64)), v].into(), ext: None });
                 Abs::Ref(c)
             }
-            HeapObj::Builtin { kind, data } if kind == FORWARD_REF_FN => {
+            HeapObj::Builtin { kind, data, .. } if kind == FORWARD_REF_FN => {
                 // (Made at runtime, as written: its value a handle holding
                 // the function it was given, when that is one whose code is
                 // known, which an element of it renders: see `forward_ref`.)
@@ -1024,7 +1024,7 @@ impl Js {
                         return Some(Step::Continue);
                     }
                 };
-                Abs::Ref(s.alloc(HeapObj::Builtin { kind: FORWARD_REF.into(), data: vec![render, v].into() }))
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind: FORWARD_REF.into(), data: vec![render, v].into(), ext: None }))
             }
             HeapObj::Closure { fid, .. } => match react.model_fn(*fid)? {
                 IS_ARRAY => Abs::Bool(matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Array(_))))),
@@ -1087,7 +1087,7 @@ impl Js {
                         let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!("an element") };
                         let mut nd = data.to_vec();
                         nd[E_KEY] = Abs::Str(k.clone());
-                        Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+                        Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into(), ext: None }))
                     }
                     other => unreachable!("__pe_react_with_key of an element and a key the specializer knows: {other:?}"),
                 },
@@ -1105,7 +1105,7 @@ impl Js {
                         Some(HeapObj::Choice { a, b, .. }) => {
                             let key = |v: &Abs| match v {
                                 Abs::Ref(e) => match s.heap.get(e) {
-                                    Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => Some(data[E_KEY].clone()),
+                                    Some(HeapObj::Builtin { kind, data, .. }) if kind == ELEMENT => Some(data[E_KEY].clone()),
                                     _ => None,
                                 },
                                 _ => None,
@@ -1232,7 +1232,7 @@ impl Js {
                                     }
                                     k => k,
                                 };
-                                Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+                                Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into(), ext: None }))
                             }
                             (Some(k), a) if array => self.keyed_fragment(s, module, k, a.clone()),
                             (_, v) => v.clone(),
@@ -1248,7 +1248,7 @@ impl Js {
                             let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!() };
                             let mut nd = data.to_vec();
                             nd[E_KEY] = key_join(&here, &data[E_KEY]);
-                            Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+                            Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into(), ext: None }))
                         }
                         // (An array a component rendered: its elements keyed
                         // so, each `here.k`, when each has a key of its own,
@@ -1281,7 +1281,7 @@ impl Js {
                         let mut nd = data.to_vec();
                         nd[E_CHILDREN] = c.clone();
                         nd[E_SPREAD] = Abs::Bool(matches!(c, Abs::Ref(x) if matches!(s.heap.get(x), Some(HeapObj::Array(_)))));
-                        let el = Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }));
+                        let el = Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into(), ext: None }));
                         s.top_mut().pc += 1;
                         self.finish_call(s, el, Abs::Undef, ret, pc, out);
                         return Some(Step::Continue);
@@ -1303,7 +1303,7 @@ impl Js {
                     if !matches!(c, Abs::Ref(x) if matches!(s.heap.get(x), Some(HeapObj::Array(_)))) {
                         nd[E_SPREAD] = Abs::Bool(false);
                     }
-                    Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+                    Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into(), ext: None }))
                 }
                 // (A component is called with no `this`; a callback's item
                 // version calls it with its own, which `map` gives it or a
@@ -1432,7 +1432,7 @@ impl Js {
     /// code is known.
     fn element_component(&self, s: &State, e: &Abs) -> Option<usize> {
         let Abs::Ref(e) = e else { return None };
-        let Some(HeapObj::Builtin { kind, data }) = s.heap.get(e) else { return None };
+        let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(e) else { return None };
         if kind != ELEMENT {
             return None;
         }
@@ -1454,7 +1454,7 @@ impl Js {
             "Consumer" => CONSUMER,
             _ => return Abs::Dyn(read),
         };
-        Abs::Ref(s.alloc(HeapObj::Builtin { kind: kind.into(), data: vec![id, Abs::Dyn(read)].into() }))
+        Abs::Ref(s.alloc(HeapObj::Builtin { kind: kind.into(), data: vec![id, Abs::Dyn(read)].into(), ext: None }))
     }
 
     /// Whether nothing in element `v` reads a context at runtime: host
@@ -1468,7 +1468,7 @@ impl Js {
             Abs::Str(_) | Abs::Num(_) | Abs::Bool(_) | Abs::Null | Abs::Undef => true,
             Abs::Ref(a) => match heap.get(a) {
                 Some(HeapObj::Array(xs)) => (0..xs.len()).all(|i| xs.get(i).is_none_or(|x| Js::reads_no_context(heap, x, depth + 1))),
-                Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => {
+                Some(HeapObj::Builtin { kind, data, .. }) if kind == ELEMENT => {
                     if !Js::renders_children(heap, data) || data[E_PROPS_KNOWN] != Abs::Bool(true) || matches!(&data[E_TYPE], Abs::Ref(_)) {
                         return false;
                     }
@@ -1492,13 +1492,13 @@ impl Js {
     /// The context (its id) whose handle of kind `kind` an element's type is.
     fn context_of(s: &State, e: &Abs, kind: &str) -> Option<usize> {
         let Abs::Ref(e) = e else { return None };
-        let Some(HeapObj::Builtin { kind: ek, data }) = s.heap.get(e) else { return None };
+        let Some(HeapObj::Builtin { kind: ek, data, .. }) = s.heap.get(e) else { return None };
         if ek != ELEMENT {
             return None;
         }
         let Abs::Ref(t) = &data[E_TYPE] else { return None };
         match s.heap.get(t)? {
-            HeapObj::Builtin { kind: tk, data: td } if tk == kind => match &td[0] {
+            HeapObj::Builtin { kind: tk, data: td, .. } if tk == kind => match &td[0] {
                 Abs::Num(n) => Some(n.f() as usize),
                 _ => None,
             },
@@ -1542,7 +1542,7 @@ impl Js {
     /// ref and no key or a known one.
     fn inlinable(&self, s: &State, e: Option<&Abs>) -> bool {
         let Some(Abs::Ref(e)) = e else { return false };
-        let Some(HeapObj::Builtin { kind, data }) = s.heap.get(e) else { return false };
+        let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(e) else { return false };
         // (A key known: what it renders is keyed by it, see `KEYED`. A first
         // render attaches no ref.)
         let first = self.first_render_root();
@@ -1599,7 +1599,7 @@ impl Js {
                 // (What `bind` made: its function's code, called with its
                 // `this`, as React calls it; an object of its own, holding
                 // nothing React reads, see `BOUND` and `LAZY_BOUND`.)
-                HeapObj::Builtin { kind, data } if kind == BOUND || kind == LAZY_BOUND => {
+                HeapObj::Builtin { kind, data, .. } if kind == BOUND || kind == LAZY_BOUND => {
                     // (Its function: a closure, or, in a body it is given to,
                     // the variable it arrives in, see `Shape::Handle`.)
                     let fid = match &data[0] {
@@ -1742,7 +1742,7 @@ impl Js {
     /// element's, whose attributes are rendered as they are.)
     fn first_render_element(&self, s: &mut State, node: Abs) -> Abs {
         let Abs::Ref(e) = &node else { return node };
-        let Some(HeapObj::Builtin { kind, data }) = s.heap.get(e) else { return node };
+        let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(e) else { return node };
         if kind != ELEMENT {
             return node;
         }
@@ -1779,7 +1779,7 @@ impl Js {
         if !changed {
             return node;
         }
-        Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+        Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into(), ext: None }))
     }
 
     /// Whether what `bind` made at `a`, not yet made at runtime
@@ -1869,7 +1869,7 @@ impl Js {
     /// value.
     fn forward_ref(&self, s: &State, t: &Abs) -> Option<(usize, Abs)> {
         let Abs::Ref(h) = t else { return None };
-        let Some(HeapObj::Builtin { kind, data }) = s.heap.get(h) else { return None };
+        let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(h) else { return None };
         if kind != FORWARD_REF {
             return None;
         }
@@ -2103,7 +2103,7 @@ impl Js {
         // inside the choice.)
         let el = match node {
             Abs::Ref(e) => match s.heap.get(e).cloned() {
-                Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => {
+                Some(HeapObj::Builtin { kind, data, .. }) if kind == ELEMENT => {
                     let heap = s.heap.clone();
                     let mut pre = Vec::new();
                     let mut parts = Vec::new();
@@ -2142,7 +2142,7 @@ impl Js {
                 out.push(self.rekeyed_items(s, e, here)?);
                 continue;
             }
-            let Some(HeapObj::Builtin { kind, data }) = s.heap.get(x).cloned() else { return None };
+            let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(x).cloned() else { return None };
             if kind != ELEMENT {
                 return None;
             }
@@ -2153,12 +2153,12 @@ impl Js {
             }
             let mut nd = data.to_vec();
             nd[E_KEY] = key_join(here, &data[E_KEY]);
-            out.push(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() })));
+            out.push(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into(), ext: None })));
         }
         if !arr.props.is_empty() || !arr.holes.is_empty() {
             return None;
         }
-        Some(Abs::Ref(s.alloc(HeapObj::Array(ArrayObj { elems: out.into_iter().collect(), props: Vec::new(), holes: Default::default() }))))
+        Some(Abs::Ref(s.alloc(HeapObj::Array(ArrayObj::from(out.into_iter().collect::<Vec<_>>())))))
     }
 
     /// Whether a component's value `v` renders in place as React renders
@@ -2185,7 +2185,7 @@ impl Js {
         let ty = Abs::Dyn(RExpr::Get(Box::new(module_value(md)), "Fragment".into()));
         let props = s.alloc(HeapObj::Object { props: vec![Prop::data("children".into(), items)], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() });
         let data = vec![module, ty, key, Abs::Null, Abs::Ref(props), Abs::Bool(true), Abs::Bool(true), Abs::Undef];
-        Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() }))
+        Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into(), ext: None }))
     }
 
     /// Whether `v` is a runtime value known to be one React renders in place
@@ -2587,7 +2587,7 @@ impl Js {
             react.props_vars.borrow_mut().insert(p);
         }
         let data = vec![module.clone(), ty, Abs::Dyn(RExpr::Var(k)), Abs::Dyn(RExpr::Var(r)), Abs::Dyn(RExpr::Var(p)), Abs::Bool(false), Abs::Bool(true), Abs::Undef];
-        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })))
+        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into(), ext: None })))
     }
 
     fn create_element_keyed(&self, s: &mut State, module: Abs, args: &[Abs], runtime_key: Option<Abs>) -> Option<Abs> {
@@ -2658,11 +2658,11 @@ impl Js {
             let (kids, spread) = if children.len() == 1 {
                 (children[0].clone(), false)
             } else {
-                let arr = s.alloc(HeapObj::Array(ArrayObj { elems: children.iter().cloned().collect(), props: Vec::new(), holes: Default::default() }));
+                let arr = s.alloc(HeapObj::Array(ArrayObj::from(children.iter().cloned().collect::<Vec<_>>())));
                 (Abs::Ref(arr), true)
             };
             let data = vec![module, ty, Abs::Null, Abs::Null, Abs::Dyn(RExpr::Var(*c)), Abs::Bool(spread), Abs::Bool(false), Abs::Undef, kids];
-            return Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })));
+            return Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into(), ext: None })));
         }
         if let (Some(Abs::Dyn(RExpr::Var(c))), 2) = (args.get(1), args.len()) {
             let undef = |k: &str| {
@@ -2681,7 +2681,7 @@ impl Js {
             };
             let data =
                 vec![module, ty, Abs::Null, Abs::Null, Abs::Dyn(RExpr::Var(*c)), Abs::Bool(false), Abs::Bool(props_known && defaults.is_empty()), defaults_obj];
-            return Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })));
+            return Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into(), ext: None })));
         }
         match args.get(1).cloned().unwrap_or(Abs::Undef) {
             Abs::Null | Abs::Undef => {}
@@ -2726,7 +2726,7 @@ impl Js {
                 props.push(Prop::data("children".into(), children[0].clone()));
             }
             _ => {
-                let arr = s.alloc(HeapObj::Array(ArrayObj { elems: children.iter().cloned().collect(), props: Vec::new(), holes: Default::default() }));
+                let arr = s.alloc(HeapObj::Array(ArrayObj::from(children.iter().cloned().collect::<Vec<_>>())));
                 props.retain(|p| p.key != "children");
                 props.push(Prop::data("children".into(), Abs::Ref(arr)));
             }
@@ -2741,7 +2741,7 @@ impl Js {
         }
         let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() });
         let data = vec![module, ty, key, r, Abs::Ref(p), Abs::Bool(spread), Abs::Bool(props_known), Abs::Undef];
-        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })))
+        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into(), ext: None })))
     }
 
     /// `React.Children.map(children, func, context)` of children all
@@ -2788,7 +2788,7 @@ impl Js {
         match v {
             Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => true,
             Abs::Ref(a) if depth < 16 => match s.heap.get(a) {
-                Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)),
+                Some(HeapObj::Builtin { kind, data, .. }) if kind == ELEMENT => matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)),
                 Some(HeapObj::Array(arr)) => arr.props.is_empty() && arr.holes.is_empty() && arr.elems.iter().all(|e| self.known_children(s, e, depth + 1)),
                 _ => false,
             },
@@ -2820,7 +2820,7 @@ impl Js {
 
     fn clone_element_keyed(&self, s: &mut State, args: &[Abs], runtime_key: Option<Abs>) -> Option<Abs> {
         let Some(Abs::Ref(e)) = args.first() else { return None };
-        let HeapObj::Builtin { kind, data } = s.heap.get(e).cloned()? else { return None };
+        let HeapObj::Builtin { kind, data, .. } = s.heap.get(e).cloned()? else { return None };
         if kind != ELEMENT || data.len() > E_CHILDREN || data[E_PROPS_KNOWN] != Abs::Bool(true) {
             return None;
         }
@@ -2896,7 +2896,7 @@ impl Js {
             let kids = if children.len() == 1 {
                 children[0].clone()
             } else {
-                Abs::Ref(s.alloc(HeapObj::Array(ArrayObj { elems: children.iter().cloned().collect(), props: Vec::new(), holes: Default::default() })))
+                Abs::Ref(s.alloc(HeapObj::Array(ArrayObj::from(children.iter().cloned().collect::<Vec<_>>()))))
             };
             spread = Abs::Bool(children.len() > 1);
             match props.iter_mut().find(|x| x.key == "children") {
@@ -2906,7 +2906,7 @@ impl Js {
         }
         let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() });
         let nd = vec![data[E_MODULE].clone(), data[E_TYPE].clone(), key, r, Abs::Ref(p), spread, Abs::Bool(true), Abs::Undef];
-        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() })))
+        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into(), ext: None })))
     }
 
     /// `__pe_react_root(props, context)` in a root's model body: the root
@@ -3553,7 +3553,7 @@ impl Js {
         if self.facts_off || env_flag!("PE_NO_REACT_ELEMENT_SHAPES") || path.len() > 16 {
             return None;
         }
-        let Some(HeapObj::Builtin { kind, data }) = heap.get(&addr) else { return None };
+        let Some(HeapObj::Builtin { kind, data, .. }) = heap.get(&addr) else { return None };
         if kind != ELEMENT || data.len() > E_CHILDREN {
             return None;
         }
@@ -4177,7 +4177,7 @@ impl Js {
             return;
         }
         let Some(Abs::Ref(e)) = e else { return };
-        let Some(HeapObj::Builtin { kind, data }) = s.heap.get(e) else { return };
+        let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(e) else { return };
         if kind != ELEMENT {
             return;
         }

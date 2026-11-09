@@ -768,12 +768,22 @@ impl Prop {
 /// An array's elements (it dereferences to them) and named own properties.
 /// `holes` are the indices below the length with no element (a hole reads
 /// as `undefined` but is not a property: `k in a` is false, the iteration
-/// methods skip it); their `elems` entry is `undefined`.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Default)]
+/// methods skip it); their `elems` entry is `undefined`. `proto`: its
+/// `[[Prototype]]`, `INTRINSIC_PROTO` for `%Array.prototype%`, else a
+/// modeled object (an instance of a class extending `Array`, made by its
+/// `super(...)`: see `Js::builtin_super`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct ArrayObj {
     elems: Vec<Abs>,
     props: Vec<Prop>,
     holes: std::collections::BTreeSet<usize>,
+    proto: Abs,
+}
+
+impl Default for ArrayObj {
+    fn default() -> Self {
+        ArrayObj { elems: Vec::new(), props: Vec::new(), holes: Default::default(), proto: INTRINSIC_PROTO }
+    }
 }
 
 impl ArrayObj {
@@ -802,9 +812,14 @@ impl ArrayObj {
         k < self.elems.len() && !self.holes.contains(&k)
     }
 
+    /// Is its prototype `%Array.prototype%` (not a subclass's)?
+    fn standard(&self) -> bool {
+        self.proto == INTRINSIC_PROTO
+    }
+
     /// An array of `n` holes (`new Array(n)`).
     fn holes(n: usize) -> ArrayObj {
-        ArrayObj { elems: vec![Abs::Undef; n], props: Vec::new(), holes: (0..n).collect() }
+        ArrayObj { elems: vec![Abs::Undef; n], holes: (0..n).collect(), ..Default::default() }
     }
 }
 
@@ -821,7 +836,7 @@ impl std::ops::DerefMut for ArrayObj {
 }
 impl From<Vec<Abs>> for ArrayObj {
     fn from(elems: Vec<Abs>) -> Self {
-        ArrayObj { elems, props: Vec::new(), holes: Default::default() }
+        ArrayObj { elems, ..Default::default() }
     }
 }
 
@@ -837,6 +852,18 @@ impl From<Vec<Abs>> for ArrayObj {
 struct PrivEntry {
     store: usize,
     val: Option<Abs>,
+}
+
+/// The own properties and `[[Prototype]]` of a modeled built-in's instance
+/// made by a class extending the built-in (`class Q extends Set`: its
+/// `super(...)`, see `Js::builtin_super`): `proto` the subclass's
+/// prototype, `props` what its constructor defined on it (its fields). The
+/// built-in's own instances have neither (`HeapObj::Builtin::ext` is
+/// `None`).
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct BuiltinExt {
+    props: Vec<Prop>,
+    proto: Abs,
 }
 
 /// The default prototype of an object, meaning the realm's intrinsic one:
@@ -881,7 +908,9 @@ enum HeapObj {
     /// `data` carries any captured static state. Built-ins fold at
     /// specialization time when their inputs are static; they have no residual
     /// form, so one reaching a runtime (escape) context is a hard error.
-    Builtin { kind: String, data: BData },
+    ///
+    /// `ext`: an instance of a class extending the built-in (see `BuiltinExt`).
+    Builtin { kind: String, data: BData, ext: Option<Box<BuiltinExt>> },
     /// A generator object: its suspended activation (`None` while running or
     /// once completed) and state (`GEN_START`, `GEN_SUSPENDED`, `GEN_RUNNING`,
     /// `GEN_DONE`). Its prototype is `%GeneratorPrototype%`.
@@ -1308,8 +1337,15 @@ impl HeapObj {
             HeapObj::Array(a) => {
                 out.extend(a.elems.iter());
                 props(&a.props, &mut out);
+                out.push(&a.proto);
             }
-            HeapObj::Builtin { data: xs, .. } => out.extend(xs.iter()),
+            HeapObj::Builtin { data: xs, ext, .. } => {
+                out.extend(xs.iter());
+                if let Some(e) = ext {
+                    props(&e.props, &mut out);
+                    out.push(&e.proto);
+                }
+            }
             HeapObj::Closure { captured, props: ps, proto, .. } => {
                 out.extend(captured.iter());
                 props(ps, &mut out);
@@ -1354,8 +1390,15 @@ impl HeapObj {
             HeapObj::Array(a) => {
                 out.extend(a.elems.iter_mut());
                 props(&mut a.props, &mut out);
+                out.push(&mut a.proto);
             }
-            HeapObj::Builtin { data: xs, .. } => out.extend(xs.iter_mut()),
+            HeapObj::Builtin { data: xs, ext, .. } => {
+                out.extend(xs.iter_mut());
+                if let Some(e) = ext {
+                    props(&mut e.props, &mut out);
+                    out.push(&mut e.proto);
+                }
+            }
             HeapObj::Closure { captured, props: ps, proto, .. } => {
                 out.extend(captured.iter_mut());
                 props(ps, &mut out);
@@ -1380,11 +1423,11 @@ impl HeapObj {
     /// Whether it holds no runtime value (`Abs::Dyn`): a built-in's
     /// elements counted, not listed.
     fn holds_no_dyn(&self) -> bool {
-        matches!(self, HeapObj::Builtin { data, .. } if !data.has_dyns())
+        matches!(self, HeapObj::Builtin { data, ext: None, .. } if !data.has_dyns())
     }
     /// The heap addresses this object references directly.
     fn child_refs(&self) -> Vec<usize> {
-        if let HeapObj::Builtin { data, .. } = self {
+        if let HeapObj::Builtin { data, ext: None, .. } = self {
             if !data.has_refs() {
                 return Vec::new();
             }
@@ -1408,12 +1451,15 @@ impl HeapObj {
         match self {
             HeapObj::Object { props, .. } | HeapObj::Closure { props, .. } => Some(props),
             HeapObj::Array(a) => Some(&a.props),
+            HeapObj::Builtin { ext: Some(e), .. } => Some(&e.props),
             _ => None,
         }
     }
     fn props_mut(&mut self) -> Option<&mut Vec<Prop>> {
         match self {
             HeapObj::Object { props, .. } | HeapObj::Closure { props, .. } => Some(props),
+            HeapObj::Array(a) => Some(&mut a.props),
+            HeapObj::Builtin { ext: Some(e), .. } => Some(&mut e.props),
             _ => None,
         }
     }
@@ -1784,7 +1830,7 @@ impl State {
                 if !live.contains(a) || !weak(o) {
                     continue;
                 }
-                let HeapObj::Builtin { kind, data } = o else { continue };
+                let HeapObj::Builtin { kind, data, .. } = o else { continue };
                 let stride = collection_stride(kind);
                 for c in data.chunks(stride) {
                     if c[stride - 1] != Abs::Bool(true) {
@@ -1810,7 +1856,7 @@ impl State {
         }
         let addrs: Vec<usize> = self.heap.iter().filter(|(_, o)| weak(o)).map(|(a, _)| *a).collect();
         for a in addrs {
-            if let Some(HeapObj::Builtin { kind, data }) = self.heap.get_mut(&a) {
+            if let Some(HeapObj::Builtin { kind, data, .. }) = self.heap.get_mut(&a) {
                 let stride = collection_stride(kind);
                 for i in (0..data.len()).step_by(stride) {
                     if matches!(&data[i], Abs::Ref(k) if !live.contains(k)) {
@@ -4476,6 +4522,17 @@ impl Js {
     /// where a key absent down to an intrinsic prototype is `Missing` only
     /// while that prototype is the standard one (an assumption made here).
     fn lookup_prop(&self, heap: &Heap, addr: usize, k: &str) -> Found {
+        // (An instance of a class extending a built-in: its subclass's
+        // members, before the built-in's.)
+        if let Some(proto) = Js::subclass_proto(&heap[&addr]) {
+            let base = Js::subclass_base(&heap[&addr]);
+            let own = heap[&addr].own(k).is_some() || (base == "Array" && (k == "length" || array_index_key(k).is_some()));
+            if !own {
+                if let Some(f) = self.subclass_member(heap, proto, base, k) {
+                    return f;
+                }
+            }
+        }
         match lookup_prop_chain(heap, addr, k) {
             Chain::MissingPastIntrinsic { function } => {
                 if self.intrinsic_protos_pristine(function) {
@@ -4486,6 +4543,89 @@ impl Js {
             }
             Chain::Found(f) => f,
         }
+    }
+
+    /// `k` looked up past the own properties of a built-in's instance whose
+    /// `[[Prototype]]` is `proto`, a subclass's (`class S extends Array`:
+    /// see `ArrayObj::proto`): what the modeled objects of the chain have,
+    /// or `None` when the chain reaches `%base.prototype%` (the standard
+    /// one) without `k`, where the instance has the intrinsic's member as
+    /// any instance of `base` has.
+    fn subclass_member(&self, heap: &Heap, proto: &Abs, base: &str, k: &str) -> Option<Found> {
+        let mut cur = proto.clone();
+        for _ in 0..10_000 {
+            match &cur {
+                // (The built-in's own prototype: an instance whose subclass
+                // had no object `prototype`.)
+                Abs::Undef => return None,
+                Abs::Ref(p) => match &heap[p] {
+                    o @ HeapObj::Object { proto: next, .. } => {
+                        if let Some(prop) = o.own(k) {
+                            return Some(match &prop.val {
+                                PVal::Data(v) => Found::Data(v.clone()),
+                                PVal::Accessor { get, set } => Found::Accessor { get: get.clone(), set: set.clone() },
+                            });
+                        }
+                        // (A prototype inheriting `Object.prototype`: the
+                        // chain has left `base`'s.)
+                        if *next == INTRINSIC_PROTO {
+                            return Some(self.lookup_prop(heap, *p, k));
+                        }
+                        cur = next.clone();
+                    }
+                    _ => return Some(Found::Unknown),
+                },
+                Abs::Dyn(e) if is_intrinsic_proto(e, base) && self.pristine(base) => return None,
+                Abs::Null => return Some(Found::Missing),
+                _ => return Some(Found::Unknown),
+            }
+        }
+        panic!("prototype chain too long (a cycle?)")
+    }
+
+    /// Does an instance whose `[[Prototype]]` is `proto` iterate as `base`'s
+    /// own instances do: the chain modeled objects down to the standard
+    /// `%base.prototype%` (a modeled object has no symbol-keyed property:
+    /// defining one makes it a runtime value, so none overrides
+    /// `@@iterator`)?
+    fn subclass_iterates(&self, heap: &Heap, proto: &Abs, base: &str) -> bool {
+        let mut cur = proto.clone();
+        for _ in 0..10_000 {
+            match &cur {
+                Abs::Undef => return true,
+                Abs::Ref(p) => match &heap[p] {
+                    HeapObj::Object { proto: next, .. } if *next != INTRINSIC_PROTO => cur = next.clone(),
+                    _ => return false,
+                },
+                Abs::Dyn(e) => return is_intrinsic_proto(e, base) && self.pristine(base),
+                _ => return false,
+            }
+        }
+        panic!("prototype chain too long (a cycle?)")
+    }
+
+    /// The elements an array yields when iterated (`[...a]`, `new Set(a)`):
+    /// its elements, unless it is a subclass's whose iteration is not
+    /// known to be `Array`'s (`subclass_iterates`).
+    fn iterated_elems(&self, heap: &Heap, a: &ArrayObj) -> Option<Vec<Abs>> {
+        (a.standard() || self.subclass_iterates(heap, &a.proto, "Array")).then(|| a.elems.clone())
+    }
+
+    /// Does the array at `addr` convert to a primitive with the standard
+    /// methods (`Array.prototype.toString`, which joins with
+    /// `Array.prototype.join`, `Object.prototype.valueOf`): none of them its
+    /// own or its subclass's?
+    fn array_converts_standard(&self, heap: &Heap, addr: usize) -> bool {
+        let o = &heap[&addr];
+        let HeapObj::Array(a) = o else { return false };
+        ["toString", "valueOf", "join"].iter().all(|k| o.own(k).is_none() && self.subclass_lacks(heap, &a.proto, "Array", k))
+    }
+
+    /// Is `k` absent from the modeled part of the subclass prototype chain
+    /// `proto` of a `base` instance (`subclass_member`), so the instance
+    /// behaves as `base`'s own instances do for it?
+    fn subclass_lacks(&self, heap: &Heap, proto: &Abs, base: &str, k: &str) -> bool {
+        *proto == INTRINSIC_PROTO || self.subclass_member(heap, proto, base, k).is_none()
     }
 
     /// Are Object.prototype (and, `function`, Function.prototype) the
@@ -5506,13 +5646,13 @@ impl Js {
                 // arrives in, see `Shape::Handle`.)
                 let mut data: Vec<Abs> = statics.iter().map(|x| Abs::from_const_rexpr(x).unwrap_or_else(|| Abs::Dyn(x.clone()))).collect();
                 data.push(Abs::Dyn(e));
-                Abs::Ref(s.alloc(HeapObj::Builtin { kind, data: data.into() }))
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind, data: data.into(), ext: None }))
             }
             // (An element made again, the runtime one it is: see
             // `react_element_ident`.)
             KnownVal::Element(parts, here) => {
                 let data: Vec<Abs> = parts.into_iter().map(|p| self.known_abs(s, p)).collect();
-                let a = s.alloc(HeapObj::Builtin { kind: react::ELEMENT.into(), data: data.into() });
+                let a = s.alloc(HeapObj::Builtin { kind: react::ELEMENT.into(), data: data.into(), ext: None });
                 self.react_note_element_ident(a, here);
                 Abs::Ref(a)
             }
@@ -5521,8 +5661,8 @@ impl Js {
                 Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }))
             }
             KnownVal::List(items) => {
-                let elems = items.into_iter().map(|p| self.known_abs(s, p)).collect();
-                Abs::Ref(s.alloc(HeapObj::Array(ArrayObj { elems, props: Vec::new(), holes: Default::default() })))
+                let elems: Vec<Abs> = items.into_iter().map(|p| self.known_abs(s, p)).collect();
+                Abs::Ref(s.alloc(HeapObj::Array(ArrayObj::from(elems))))
             }
         }
     }
@@ -5976,7 +6116,7 @@ impl Js {
             attrs: WRITABLE | CONFIGURABLE,
         });
         if strict {
-            let t = Abs::Ref(s.alloc(HeapObj::Builtin { kind: "%ThrowTypeError%".into(), data: vec![].into() }));
+            let t = Abs::Ref(s.alloc(HeapObj::Builtin { kind: "%ThrowTypeError%".into(), data: vec![].into(), ext: None }));
             props.push(Prop { key: "callee".into(), val: PVal::Accessor { get: t.clone(), set: t }, attrs: 0 });
         } else {
             props.push(Prop { key: "callee".into(), val: PVal::Data(callee.clone()), attrs: WRITABLE | CONFIGURABLE });
@@ -6558,6 +6698,57 @@ enum Found {
     Unknown,
 }
 
+/// The keys and attributes of a subclass instance's own properties (its
+/// `BuiltinExt`), as `HeapObj::children` lists their cells.
+fn ext_shape(e: &Option<Box<BuiltinExt>>) -> Option<Vec<(&str, u8, bool)>> {
+    e.as_ref().map(|e| e.props.iter().map(|p| (p.key.as_str(), p.attrs, matches!(p.val, PVal::Accessor { .. }))).collect())
+}
+
+/// The number of live entries of a modeled collection of `kind`.
+fn collection_size(kind: &str, data: &BData) -> usize {
+    let stride = collection_stride(kind);
+    data.chunks(stride).iter().filter(|c| c[stride - 1] == Abs::Bool(true)).count()
+}
+
+/// The methods of a modeled collection of `kind`.
+fn collection_methods(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "Map" => &["get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries"],
+        "Set" => &["add", "has", "delete", "clear", "forEach", "keys", "values", "entries"],
+        "WeakMap" | "PrivateMap" => &["get", "set", "has", "delete"],
+        _ => &["add", "has", "delete"],
+    }
+}
+
+/// Does the array method `m` make its result with ArraySpeciesCreate (the
+/// receiver's `constructor[Symbol.species]`): of a subclass's instance, an
+/// instance of the subclass, made by running its constructor?
+fn uses_species(m: &str) -> bool {
+    matches!(m, "concat" | "filter" | "flat" | "flatMap" | "map" | "slice" | "splice")
+}
+
+/// `a.pop()` / `a.shift()` on a modeled array (with no holes for `shift`,
+/// which would move them): the element removed (`undefined` from a hole or
+/// an empty array).
+fn array_pop_shift(a: &mut ArrayObj, m: &str) -> Abs {
+    match m {
+        "pop" => {
+            let Some(v) = a.elems.pop() else { return Abs::Undef };
+            if a.holes.remove(&a.elems.len()) { Abs::Undef } else { v }
+        }
+        "shift" => {
+            assert!(a.holes.is_empty(), "shift of an array with holes moves them: not modeled");
+            if a.elems.is_empty() { Abs::Undef } else { a.elems.remove(0) }
+        }
+        _ => unreachable!("not pop or shift: {m}"),
+    }
+}
+
+/// Is `e` `%base.prototype%` (`base.prototype`, `base` a global)?
+fn is_intrinsic_proto(e: &RExpr, base: &str) -> bool {
+    matches!(e, RExpr::Get(g, k) if k == "prototype" && matches!(&**g, RExpr::Global(n) if n == base))
+}
+
 /// What `lookup_prop_chain` finds: a property (or `Unknown`, or `Missing`
 /// past a null prototype), or no such property down to an intrinsic
 /// prototype (Object.prototype; of a function, Function.prototype too) that
@@ -6729,6 +6920,12 @@ fn define_own(o: &mut HeapObj, k: &str, val: PVal, attrs: u8) {
         }
         None => props.push(Prop { key: k.to_string(), val, attrs }),
     }
+}
+
+/// Is `k` an array's element or `length` (not one of its `props`), `o`
+/// an array?
+fn array_element_key(o: &HeapObj, k: &str) -> bool {
+    matches!(o, HeapObj::Array(_)) && (k == "length" || array_index_key(k).is_some())
 }
 
 /// Is `k` a canonical array index ("0", "1", ... below 2^32 - 1)? Such keys
@@ -6986,7 +7183,7 @@ fn ta_convert_expr(ctor: &str, e: RExpr) -> Option<RExpr> {
 /// A view's parts `(ctor, buffer, offset, length)`, or `None` when its
 /// buffer is a runtime value (escaped).
 fn ta_view(heap: &Heap, addr: usize) -> Option<(String, usize, usize, usize)> {
-    let HeapObj::Builtin { kind, data } = &heap[&addr] else { return None };
+    let HeapObj::Builtin { kind, data, .. } = &heap[&addr] else { return None };
     if kind != "TypedArray" {
         return None;
     }
@@ -7209,7 +7406,9 @@ fn builtin_prototype_typeof(g: &str) -> Option<&'static str> {
 /// element below it a data property (or absent: `undefined`).
 fn array_like_elems(heap: &Heap, a: usize) -> Option<Vec<Abs>> {
     match &heap[&a] {
-        HeapObj::Array(xs) => Some(xs.elems.clone()),
+        // (A subclass's instance reads a hole from its prototype chain.)
+        HeapObj::Array(xs) if xs.standard() || xs.holes.is_empty() => Some(xs.elems.clone()),
+        HeapObj::Array(_) => None,
         o @ HeapObj::Object { class: ObjClass::Arguments { .. }, .. } => {
             let n = match o.own("length")? {
                 Prop { val: PVal::Data(Abs::Num(n)), .. } => n.as_index()?,
@@ -7326,6 +7525,11 @@ pub const SLOPPY_ARGUMENTS_HELPER: &str = "__pe_args";
 /// name (see `PrivEntry`).
 pub const PRIVATE_MAP_HELPER: &str = "__pe_privateMap";
 pub const PRIVATE_SET_HELPER: &str = "__pe_privateSet";
+/// The runtime helper (`runtime.js`) `super[k]` lowers to:
+/// `__pe_superGet(home, k, this)` reads `k` from the home object's
+/// prototype with the method's `this` as the receiver (see
+/// `Js::super_get`).
+pub const SUPER_GET_HELPER: &str = "__pe_superGet";
 pub const STRICT_ARGUMENTS_HELPER: &str = "__pe_strictArgs";
 
 fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
@@ -7618,7 +7822,7 @@ fn skel_of(heap: &Heap, v: &Abs, depth: usize) -> Skel {
 /// as opposed to a structure that also shrank or changed.)
 fn pure_growth(old: &HeapObj, new: &HeapObj) -> bool {
     match (old, new) {
-        (HeapObj::Array(a), HeapObj::Array(b)) => b.len() > a.len() && b[..a.len()] == a[..],
+        (HeapObj::Array(a), HeapObj::Array(b)) => a.proto == b.proto && b.len() > a.len() && b[..a.len()] == a[..],
         (HeapObj::Object { props: a, proto: pa, class: ca, private: xa }, HeapObj::Object { props: b, proto: pb, class: cb, private: xb }) => {
             pa == pb
                 && ca == cb
@@ -7626,8 +7830,8 @@ fn pure_growth(old: &HeapObj, new: &HeapObj) -> bool {
                 && a.iter().all(|p| b.contains(p))
                 && xa.iter().all(|e| xb.contains(e))
         }
-        (HeapObj::Builtin { kind: k1, data: a }, HeapObj::Builtin { kind: k2, data: b }) => {
-            k1 == k2 && b.len() > a.len() && b.slice(0..a.len()) == a.to_vec()
+        (HeapObj::Builtin { kind: k1, data: a, ext: e1 }, HeapObj::Builtin { kind: k2, data: b, ext: e2 }) => {
+            k1 == k2 && e1 == e2 && b.len() > a.len() && b.slice(0..a.len()) == a.to_vec()
         }
         _ => false,
     }
@@ -8200,6 +8404,7 @@ impl Js {
                 let r = s.alloc(HeapObj::Builtin {
                     kind: "RegExp".into(),
                     data: vec![Abs::Str(source.clone()), Abs::Str(flags.clone()), Abs::Num(JsNum::int(0))].into(),
+                    ext: None,
                 });
                 self.creation_pc.borrow_mut().insert(r, pc);
                 self.push(s, Abs::Ref(r))
@@ -8395,6 +8600,13 @@ impl Js {
                 // (`+[]` → 0, `[]+[]` → "", `![]+[]` → "false", ...).
                 if let Some(folded) = self.try_fold_bin_coerced(s, *op, &a, &b) {
                     return self.push(s, folded);
+                }
+                // (Two values of the same intrinsic method are one function,
+                // however each was read.)
+                if matches!(op, Bop::Eq | Bop::Ne) && (matches!(a, Abs::Ref(_)) || matches!(b, Abs::Ref(_))) {
+                    if let (Some(x), Some(y)) = (self.intrinsic_identity(&s.heap, &a), self.intrinsic_identity(&s.heap, &b)) {
+                        return self.push(s, Abs::Bool((x == y) == (*op == Bop::Eq)));
+                    }
                 }
                 // Strict (in)equality with an object is identity: decided here
                 // when the other side is static, without escaping either.
@@ -8603,7 +8815,7 @@ impl Js {
                         && MODELED_OBJECT_PROTO_METHODS.contains(&k.as_str())
                         && self.pristine("Object")
                     {
-                        let b = s.alloc(HeapObj::Builtin { kind: format!("Object.prototype.{k}"), data: vec![].into() });
+                        let b = s.alloc(HeapObj::Builtin { kind: format!("Object.prototype.{k}"), data: vec![].into(), ext: None });
                         return self.push(s, Abs::Ref(b));
                     }
                 }
@@ -8611,7 +8823,7 @@ impl Js {
                 if let Abs::Ref(a) = &o {
                     if let HeapObj::Builtin { kind, .. } = &s.heap[a] {
                         if intrinsic_method_expr(kind).is_some() && (k == "call" || k == "apply") && self.pristine("Function") {
-                            let b = s.alloc(HeapObj::Builtin { kind: format!("Function.prototype.{k}"), data: vec![].into() });
+                            let b = s.alloc(HeapObj::Builtin { kind: format!("Function.prototype.{k}"), data: vec![].into(), ext: None });
                             return self.push(s, Abs::Ref(b));
                         }
                         // Any other property of an intrinsic function value
@@ -8638,9 +8850,9 @@ impl Js {
                         }
                         // (`React.Children.map`: see `react_children_map`; its
                         // other members read at runtime.)
-                        HeapObj::Builtin { kind, data } if kind == react::REACT_CHILDREN => {
+                        HeapObj::Builtin { kind, data, .. } if kind == react::REACT_CHILDREN => {
                             let v = if k == "map" {
-                                Abs::Ref(s.alloc(HeapObj::Builtin { kind: react::CHILDREN_MAP.into(), data: vec![Abs::Ref(addr)].into() }))
+                                Abs::Ref(s.alloc(HeapObj::Builtin { kind: react::CHILDREN_MAP.into(), data: vec![Abs::Ref(addr)].into(), ext: None }))
                             } else {
                                 let Abs::Ref(m) = &data[0] else { unreachable!("React.Children of a module") };
                                 let HeapObj::Builtin { data: md, .. } = &s.heap[m] else { unreachable!("a module handle") };
@@ -8673,11 +8885,39 @@ impl Js {
                     if k == "prototype" {
                         self.ensure_prototype(s, addr);
                     }
+                    // (An instance of a class extending a built-in: its
+                    // subclass's members, before the built-in's.)
+                    if let Some(proto) = Js::subclass_proto(&s.heap[&addr]).cloned() {
+                        let base = Js::subclass_base(&s.heap[&addr]);
+                        if !array_element_key(&s.heap[&addr], k) {
+                            let own = s.heap[&addr].own(k).map(|p| match &p.val {
+                                PVal::Data(v) => Found::Data(v.clone()),
+                                PVal::Accessor { get, set } => Found::Accessor { get: get.clone(), set: set.clone() },
+                            });
+                            match own.or_else(|| self.subclass_member(&s.heap, &proto, base, k)) {
+                                None => {}
+                                Some(Found::Data(v)) => return self.push(s, v),
+                                Some(Found::Missing) => return self.push(s, Abs::Undef),
+                                Some(Found::Accessor { get, .. }) => {
+                                    if get == Abs::Undef {
+                                        return self.push(s, Abs::Undef);
+                                    }
+                                    s.top_mut().ostack.push(get);
+                                    return self.do_call(s, 0, pc, out, Abs::Ref(addr), RetMode::Value, Abs::Undef);
+                                }
+                                Some(Found::Unknown) => {
+                                    let mut escaped = std::collections::HashSet::new();
+                                    let base_r = self.escape(s, addr, &mut escaped, out);
+                                    return self.push(s, Abs::Dyn(RExpr::Get(Box::new(base_r), k.clone())));
+                                }
+                            }
+                        }
+                    }
                     let needs_escape = match &s.heap[&addr] {
                         HeapObj::Choice { .. } | HeapObj::Log { .. } => true,
                         // A generator's `next`/`return`/`throw`.
                         HeapObj::Generator { .. } if matches!(k.as_str(), "next" | "return" | "throw") => {
-                            let b = s.alloc(HeapObj::Builtin { kind: format!("Generator.prototype.{k}"), data: vec![].into() });
+                            let b = s.alloc(HeapObj::Builtin { kind: format!("Generator.prototype.{k}"), data: vec![].into(), ext: None });
                             return self.push(s, Abs::Ref(b));
                         }
                         HeapObj::Generator { .. } => match self.lookup_prop(&s.heap, addr, k) {
@@ -8698,10 +8938,11 @@ impl Js {
                             // marker so the call site can fold them on a static
                             // array (keeps a worklist-driven loop static — the
                             // self-application memo driver). Anything else escapes.
-                            if matches!(k.as_str(), "pop" | "shift") && self.pristine("Array") {
+                            if (k == "pop" || (k == "shift" && matches!(&s.heap[&addr], HeapObj::Array(a) if a.holes.is_empty()))) && self.pristine("Array") {
                                 let baddr = s.alloc(HeapObj::Builtin {
                                     kind: format!("Array.{k}"),
                                     data: vec![Abs::Ref(addr)].into(),
+                                    ext: None,
                                 });
                                 return self.push(s, Abs::Ref(baddr));
                             }
@@ -8720,7 +8961,7 @@ impl Js {
                             // without bound (a specializer running over an
                             // unknown program walks its static tables this way).
                             if self.array_prelude.contains_key(k.as_str()) && self.may_fold_builtins(s) && self.pristine("Array") {
-                                let baddr = s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{k}"), data: vec![].into() });
+                                let baddr = s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{k}"), data: vec![].into(), ext: None });
                                 return self.push(s, Abs::Ref(baddr));
                             }
                             // (An own property, or a miss on standard
@@ -8748,14 +8989,14 @@ impl Js {
                                     return self.push(s, v);
                                 }
                                 if TYPED_ARRAY_METHODS.contains(&k.as_str()) && self.pristine(&ctor) {
-                                    let b = s.alloc(HeapObj::Builtin { kind: format!("TypedArray.prototype.{k}"), data: vec![].into() });
+                                    let b = s.alloc(HeapObj::Builtin { kind: format!("TypedArray.prototype.{k}"), data: vec![].into(), ext: None });
                                     return self.push(s, Abs::Ref(b));
                                 }
                                 true
                             }
                             None => true,
                         },
-                        HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
+                        HeapObj::Builtin { kind, data, .. } if kind == "ArrayBuffer" => {
                             if k == "byteLength" {
                                 let n = data.len() - 1;
                                 let bytes = match &data[0] {
@@ -8766,7 +9007,7 @@ impl Js {
                             }
                             true
                         }
-                        HeapObj::Builtin { kind, data } if kind == "RegExp" => {
+                        HeapObj::Builtin { kind, data, .. } if kind == "RegExp" => {
                             let (Abs::Str(src), Abs::Str(flags)) = (&data[0], &data[1]) else { unreachable!() };
                             let flag = |c: char| Abs::Bool(flags.contains(c));
                             let v = match k.as_str() {
@@ -8788,7 +9029,7 @@ impl Js {
                                 return self.push(s, v);
                             }
                             if matches!(k.as_str(), "exec" | "test") {
-                                let b = s.alloc(HeapObj::Builtin { kind: format!("RegExp.prototype.{k}"), data: vec![].into() });
+                                let b = s.alloc(HeapObj::Builtin { kind: format!("RegExp.prototype.{k}"), data: vec![].into(), ext: None });
                                 return self.push(s, Abs::Ref(b));
                             }
                             // A key no one has: a modeled RegExp's only own
@@ -8801,20 +9042,13 @@ impl Js {
                             true
                         }
                         // A modeled Map/Set: `size`, and its methods.
-                        HeapObj::Builtin { kind, data } if is_collection(kind) => {
-                            let stride = collection_stride(kind);
+                        HeapObj::Builtin { kind, data, .. } if is_collection(kind) => {
                             if k == "size" && !is_weak(kind) {
-                                let n = data.chunks(stride).iter().filter(|c| c[stride - 1] == Abs::Bool(true)).count();
+                                let n = collection_size(kind, data);
                                 return self.push(s, Abs::Num(JsNum::int(n as i64)));
                             }
-                            let methods: &[&str] = match kind.as_str() {
-                                "Map" => &["get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries"],
-                                "Set" => &["add", "has", "delete", "clear", "forEach", "keys", "values", "entries"],
-                                "WeakMap" | "PrivateMap" => &["get", "set", "has", "delete"],
-                                _ => &["add", "has", "delete"],
-                            };
-                            if methods.contains(&k.as_str()) {
-                                let b = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.{k}"), data: vec![].into() });
+                            if collection_methods(kind).contains(&k.as_str()) {
+                                let b = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.{k}"), data: vec![].into(), ext: None });
                                 return self.push(s, Abs::Ref(b));
                             }
                             true
@@ -8823,7 +9057,7 @@ impl Js {
                         // as `this`). Any other member is read at runtime.
                         HeapObj::Builtin { kind, .. } if is_iterator_kind(kind) => {
                             if k == "next" {
-                                let baddr = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.next"), data: vec![].into() });
+                                let baddr = s.alloc(HeapObj::Builtin { kind: format!("{kind}.prototype.next"), data: vec![].into(), ext: None });
                                 return self.push(s, Abs::Ref(baddr));
                             }
                             true
@@ -8831,10 +9065,11 @@ impl Js {
                         // (Any other member of a model's value: read at
                         // runtime from it.)
                         HeapObj::Builtin { kind, .. } if kind == react::ELEMENT || react::is_handle(kind) || react::is_callable_model(kind) => true,
-                        HeapObj::Builtin { kind, data } => {
+                        HeapObj::Builtin { kind, data, .. } => {
                             let bound = HeapObj::Builtin {
                                 kind: format!("{kind}.{k}"),
                                 data: data.clone(),
+                                ext: None,
                             };
                             let baddr = s.alloc(bound);
                             return self.push(s, Abs::Ref(baddr));
@@ -8859,7 +9094,7 @@ impl Js {
                                     // (`f.bind` of a function of known code, with
                                     // React's model: see `react::BOUND`.)
                                     if is_fn && k == "bind" && self.react.is_some() && self.pristine("Function") && matches!(&s.heap[&addr], HeapObj::Closure { known: true, ident: None, .. }) {
-                                        let b = s.alloc(HeapObj::Builtin { kind: react::BIND_FN.into(), data: vec![Abs::Ref(addr)].into() });
+                                        let b = s.alloc(HeapObj::Builtin { kind: react::BIND_FN.into(), data: vec![Abs::Ref(addr)].into(), ext: None });
                                         return self.push(s, Abs::Ref(b));
                                     }
                                     let kind = if is_fn && MODELED_FUNCTION_PROTO_METHODS.contains(&k.as_str()) && self.pristine("Function") {
@@ -8874,7 +9109,7 @@ impl Js {
                                     };
                                     match kind {
                                         Some(kind) => {
-                                            let b = s.alloc(HeapObj::Builtin { kind, data: vec![].into() });
+                                            let b = s.alloc(HeapObj::Builtin { kind, data: vec![].into(), ext: None });
                                             return self.push(s, Abs::Ref(b));
                                         }
                                         None => true,
@@ -8926,7 +9161,7 @@ impl Js {
                 // A RegExp's `lastIndex` is a plain writable property.
                 if let Abs::Ref(addr) = &o {
                     if k == "lastIndex" {
-                        if let Some(HeapObj::Builtin { kind, data }) = s.heap.get_mut(addr) {
+                        if let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get_mut(addr) {
                             if kind == "RegExp" {
                                 data.set(2, v);
                                 return self.advance(s);
@@ -9452,7 +9687,7 @@ impl Js {
                 let obj = s.top().ostack.last().cloned().unwrap();
                 let v = self.emit_if_maythrow(s, pc, 0, v, out);
                 if let (Abs::Ref(a), Some(k)) = (&obj, self.prop_key_static(s, &key)) {
-                    if s.heap[a].props().is_some() && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. }) {
+                    if s.heap[a].props().is_some() && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. }) && !array_element_key(&s.heap[a], &k) {
                         if k == "prototype" {
                             self.ensure_prototype(s, *a);
                         }
@@ -9478,7 +9713,7 @@ impl Js {
                 let key = s.top_mut().ostack.pop().unwrap();
                 let obj = s.top().ostack.last().cloned().unwrap();
                 if let (Abs::Ref(a), Some(k)) = (&obj, self.prop_key_static(s, &key)) {
-                    if s.heap[a].props().is_some() && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. }) {
+                    if s.heap[a].props().is_some() && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. }) && !array_element_key(&s.heap[a], &k) {
                         let o = s.heap.get_mut(a).unwrap();
                         let (get, set) = match o.own(&k).map(|p| &p.val) {
                             Some(PVal::Accessor { get, set }) => (get.clone(), set.clone()),
@@ -9576,7 +9811,11 @@ impl Js {
                         HeapObj::Object { proto, .. } => Some(proto.clone()),
                         HeapObj::Closure { known: true, proto: Abs::Undef, .. } => Some(intrinsic("Function")),
                         HeapObj::Closure { known: true, proto, .. } => Some(proto.clone()),
-                        HeapObj::Array(_) => Some(intrinsic("Array")),
+                        HeapObj::Array(a) if a.standard() => Some(intrinsic("Array")),
+                        HeapObj::Array(a) => Some(a.proto.clone()),
+                        HeapObj::Builtin { kind, ext: Some(e), .. } => {
+                            Some(if e.proto == INTRINSIC_PROTO { intrinsic(collection_ctor(kind)) } else { e.proto.clone() })
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -9602,15 +9841,23 @@ impl Js {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let it = match &v {
                     // (An arguments object's `@@iterator` is `%Array.prototype.values%`.)
-                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Array(_)) || ta_view(&s.heap, *a).is_some() || is_arguments_obj(&s.heap, *a) => {
-                        Some(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![v.clone(), Abs::Num(JsNum::int(0))].into() })
+                    Abs::Ref(a)
+                        if matches!(&s.heap[a], HeapObj::Array(arr) if self.iterated_elems(&s.heap, arr).is_some())
+                            || ta_view(&s.heap, *a).is_some()
+                            || is_arguments_obj(&s.heap, *a) =>
+                    {
+                        Some(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![v.clone(), Abs::Num(JsNum::int(0))].into(), ext: None })
                     }
                     Abs::Str(_) => Some(HeapObj::Builtin {
                         kind: "StringIterator".into(),
                         data: vec![v.clone(), Abs::Num(JsNum::int(0)), Abs::Num(JsNum::int(0))].into(),
+                        ext: None,
                     }),
                     // A Map iterates its entries; a Set its values.
-                    Abs::Ref(a) if matches!(&s.heap[a], HeapObj::Builtin { kind, .. } if kind == "Map" || kind == "Set") => {
+                    Abs::Ref(a)
+                        if matches!(&s.heap[a], HeapObj::Builtin { kind, ext, .. } if (kind == "Map" || kind == "Set")
+                            && ext.as_ref().is_none_or(|e| self.subclass_iterates(&s.heap, &e.proto, kind))) =>
+                    {
                         let (ik, mode) = match &s.heap[a] {
                             HeapObj::Builtin { kind, .. } if kind == "Map" => ("MapIterator", "entries"),
                             _ => ("SetIterator", "values"),
@@ -9618,6 +9865,7 @@ impl Js {
                         Some(HeapObj::Builtin {
                             kind: ik.into(),
                             data: vec![v.clone(), Abs::Num(JsNum::int(0)), Abs::Str(mode.into()), Abs::Num(JsNum::int(0))].into(),
+                            ext: None,
                         })
                     }
                     // An iterator (a generator too) is its own iterable.
@@ -10766,7 +11014,7 @@ impl Js {
         let Abs::Ref(f) = &stack[len - n - 1] else { return false };
         let array = |v: &Abs| matches!(v, Abs::Ref(r) if matches!(st.heap.get(r), Some(HeapObj::Array(_))) && !st.escaped.contains(r));
         match st.heap.get(f) {
-            Some(HeapObj::Builtin { kind, data }) if kind == "Array.pop" || kind == "Array.shift" => data.first().is_some_and(array),
+            Some(HeapObj::Builtin { kind, data, .. }) if kind == "Array.pop" || kind == "Array.shift" => data.first().is_some_and(array),
             Some(HeapObj::Builtin { kind, .. }) if method && kind.starts_with("Array.prototype.") => {
                 let m = &kind["Array.prototype.".len()..];
                 let Abs::Ref(recv) = stack[len - n - 2] else { return false };
@@ -11121,7 +11369,7 @@ impl Js {
                         }
                         Some((RExpr::ObjectLit(fields), true))
                     }
-                    HeapObj::Array(arr) if arr.props.is_empty() => {
+                    HeapObj::Array(arr) if arr.props.is_empty() && arr.standard() => {
                         let mut elems = Vec::with_capacity(arr.elems.len());
                         for (i, e) in arr.elems.iter().enumerate() {
                             if arr.holes.contains(&i) {
@@ -11375,7 +11623,8 @@ impl Js {
                 if let Some(i) = JsNum::parse(k).as_index().filter(|i| JsNum::int(*i as i64).to_js_string() == k) {
                     return Some(ChoiceRead::Val(if i < arr.len() && !arr.holes.contains(&i) { arr.elems[i].clone() } else { Abs::Undef }));
                 }
-                (self.array_prelude.contains_key(k) && self.may_fold_builtins(s) && self.pristine("Array")).then(|| ChoiceRead::Method(k.to_string()))
+                (self.array_prelude.contains_key(k) && self.may_fold_builtins(s) && self.pristine("Array") && self.subclass_lacks(&s.heap, &arr.proto, "Array", k))
+                    .then(|| ChoiceRead::Method(k.to_string()))
             }
             _ => None,
         }
@@ -11423,7 +11672,7 @@ impl Js {
     fn build_choice_read(&self, s: &mut State, r: ChoiceRead) -> Option<Abs> {
         match r {
             ChoiceRead::Val(v) => Some(v),
-            ChoiceRead::Method(m) => Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{m}"), data: vec![].into() }))),
+            ChoiceRead::Method(m) => Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{m}"), data: vec![].into(), ext: None }))),
             ChoiceRead::Pick(c, x, y) => match (*x, *y) {
                 // (The same method whichever side: that method.)
                 (x, y) if x.method().is_some() && x.method() == y.method() => self.build_choice_read(s, ChoiceRead::Method(x.method().unwrap().to_string())),
@@ -11866,7 +12115,7 @@ impl Js {
                 }
                 Some(Abs::Ref(s.alloc(HeapObj::object(kept))))
             }
-            HeapObj::Array(arr) if arr.props.is_empty() => {
+            HeapObj::Array(arr) if arr.props.is_empty() && self.subclass_lacks(&s.heap, &arr.proto, "Array", "toJSON") => {
                 let mut elems = Vec::with_capacity(arr.len());
                 for (i, e) in arr.elems.iter().enumerate() {
                     elems.push(if arr.holes.contains(&i) || *e == Abs::Undef || is_fn(s, e) { Abs::Null } else { self.json_copy(s, e, stack)? });
@@ -12692,8 +12941,8 @@ impl Js {
             }
             let same_shape = match (s, c) {
                 (HeapObj::Array(a), HeapObj::Array(b)) => a.len() == b.len(),
-                (HeapObj::Builtin { kind: k1, data: d1 }, HeapObj::Builtin { kind: k2, data: d2 }) => {
-                    k1 == k2 && d1.len() == d2.len()
+                (HeapObj::Builtin { kind: k1, data: d1, ext: e1 }, HeapObj::Builtin { kind: k2, data: d2, ext: e2 }) => {
+                    k1 == k2 && d1.len() == d2.len() && ext_shape(e1) == ext_shape(e2)
                 }
                 (HeapObj::Object { .. }, HeapObj::Object { .. }) | (HeapObj::Closure { .. }, HeapObj::Closure { .. }) => {
                     obj_cell_labels(s) == obj_cell_labels(c)
@@ -12733,10 +12982,12 @@ impl Js {
                 }
                 // (A typed array's buffer whose elements changed: written by
                 // the loop, it is a runtime buffer from here.)
-                (HeapObj::Builtin { kind: k1, data: d1 }, HeapObj::Builtin { kind: k2, data: d2 }) if k1 == "ArrayBuffer" && k2 == "ArrayBuffer" => {
+                (HeapObj::Builtin { kind: k1, data: d1, .. }, HeapObj::Builtin { kind: k2, data: d2, .. }) if k1 == "ArrayBuffer" && k2 == "ArrayBuffer" => {
                     d1 != d2
                 }
-                (HeapObj::Builtin { kind: k1, data: d1 }, HeapObj::Builtin { kind: k2, data: d2 }) => k1 != k2 || d1.len() != d2.len(),
+                (HeapObj::Builtin { kind: k1, data: d1, ext: e1 }, HeapObj::Builtin { kind: k2, data: d2, ext: e2 }) => {
+                    k1 != k2 || d1.len() != d2.len() || ext_shape(e1) != ext_shape(e2)
+                }
                 // A generator that moved on (another state or suspension
                 // point, other values in its activation): a runtime generator
                 // from here (rebuilt by its resume function when suspended).
@@ -12774,7 +13025,7 @@ impl Js {
                 continue;
             }
             let pairs: Vec<(&Abs, &Abs)> = match (s, c) {
-                (HeapObj::Array(a), HeapObj::Array(b)) if a.len() == b.len() && a.props == b.props => {
+                (HeapObj::Array(a), HeapObj::Array(b)) if a.len() == b.len() && a.props == b.props && a.proto == b.proto => {
                     a.iter().zip(b.iter()).collect()
                 }
                 (HeapObj::Object { .. }, HeapObj::Object { .. }) if obj_cell_labels(s) == obj_cell_labels(c) => {
@@ -12829,13 +13080,15 @@ impl Js {
             HeapObj::Object { props, .. } => (props, &kids[kids.len() - 1], 0),
             HeapObj::Array(a) => (&a.props, &RExpr::Undef, a.elems.len()),
             HeapObj::Closure { captured, props, .. } => (props, &kids[kids.len() - 1], captured.len()),
+            HeapObj::Builtin { data, ext: Some(e), .. } => (&e.props, &RExpr::Undef, data.len()),
             _ => return,
         };
         // (Assignment defines an own data property exactly when nothing up
         // the prototype chain intercepts it: see `assignment_defines`.)
         let proto = match obj {
             HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto,
-            HeapObj::Array(_) => &INTRINSIC_PROTO,
+            HeapObj::Array(a) => &a.proto,
+            HeapObj::Builtin { ext: Some(e), .. } => &e.proto,
             _ => unreachable!(),
         };
         let chain_clear = |key: &str| self.assignment_defines(heap, matches!(obj, HeapObj::Closure { .. }), proto, key);
@@ -12870,7 +13123,10 @@ impl Js {
                     && matches!(p.val, PVal::Data(_))
                     && p.key != "__proto__"
                     && chain_clear(&p.key)
-                    && !matches!(obj, HeapObj::Closure { .. } if matches!(p.key.as_str(), "name" | "length")));
+                    && !matches!(obj, HeapObj::Closure { .. } if matches!(p.key.as_str(), "name" | "length"))
+                    // (A built-in's prototype has accessors, `size`: its
+                    // instance's own properties are defined.)
+                    && !matches!(obj, HeapObj::Builtin { .. }));
             let mut fields: Vec<(String, RExpr)> = Vec::new();
             match p.val {
                 PVal::Data(_) => {
@@ -13054,6 +13310,38 @@ impl Js {
     }
 
     /// The shell of a non-plain ordinary object: `Object.create(proto)`.
+    /// The `[[Prototype]]` of an instance of a class extending a built-in
+    /// (an array or a collection whose prototype is not the intrinsic's: see
+    /// `ArrayObj::proto`), and the built-in (`subclass_base`).
+    fn subclass_proto(o: &HeapObj) -> Option<&Abs> {
+        match o {
+            HeapObj::Array(a) if !a.standard() => Some(&a.proto),
+            HeapObj::Builtin { ext: Some(e), .. } => Some(&e.proto),
+            _ => None,
+        }
+    }
+
+    fn subclass_base(o: &HeapObj) -> &'static str {
+        match o {
+            HeapObj::Array(_) => "Array",
+            HeapObj::Builtin { kind, .. } => match kind.as_str() {
+                "Map" => "Map",
+                "Set" => "Set",
+                "WeakMap" => "WeakMap",
+                "WeakSet" => "WeakSet",
+                k => unreachable!("a subclass instance of an unmodeled built-in: {k}"),
+            },
+            o => unreachable!("not a built-in's instance: {o:?}"),
+        }
+    }
+
+    /// `Object.setPrototypeOf(dst, proto_r)`: a built-in's instance made at
+    /// runtime given its subclass's prototype (see `ArrayObj::proto`).
+    fn set_proto_op(&self, dst: usize, addr: usize, proto_r: RExpr) -> Op {
+        let set = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "setPrototypeOf".to_string());
+        Op::Eval { dst: self.aux_var(53, addr, 1), expr: RExpr::Call(Box::new(set), vec![RExpr::Var(dst), proto_r]) }
+    }
+
     fn object_shell(&self, dst: usize, proto: &Abs, proto_r: RExpr) -> Op {
         if *proto == INTRINSIC_PROTO {
             // `Object.create(Object.prototype)` is `{}`.
@@ -13129,7 +13417,7 @@ impl Js {
                 // of the standard `Array.prototype` or `Object.prototype`:
                 // missing.)
                 Found::Unknown
-                    if matches!(s.heap.get(addr), Some(o @ HeapObj::Array(_)) if o.own(k).is_none())
+                    if matches!(s.heap.get(addr), Some(o @ HeapObj::Array(a)) if o.own(k).is_none() && self.subclass_lacks(&s.heap, &a.proto, "Array", k))
                         && !is_array_proto_member(k)
                         && !is_object_proto_member(k)
                         && k.parse::<f64>().is_err()
@@ -13228,7 +13516,7 @@ impl Js {
                 let out = match &s.heap[addr] {
                     // `Array.prototype.toString` is `join(",")`, where `null` and
                     // `undefined` elements stringify to the empty string.
-                    HeapObj::Array(elems) => {
+                    HeapObj::Array(elems) if self.array_converts_standard(&s.heap, *addr) => {
                         let parts: Option<Vec<String>> = elems
                             .iter()
                             .map(|e| match e {
@@ -13378,7 +13666,11 @@ impl Js {
         }
         match a {
             Abs::Ref(addr) => match (&s.heap[addr], i) {
-                (HeapObj::Array(_), Abs::Num(n)) => n.as_index().is_some(),
+                // (An index a subclass's instance has no element at reads
+                // and writes through its prototype chain.)
+                (HeapObj::Array(a), Abs::Num(n)) => {
+                    n.as_index().is_some_and(|k| a.has(k) || self.subclass_lacks(&s.heap, &a.proto, "Array", &k.to_string()))
+                }
                 // Any number reads a typed array statically (an element, or
                 // `undefined`), while its buffer is modeled.
                 (HeapObj::Builtin { kind, .. }, Abs::Num(_)) if kind == "TypedArray" => ta_view(&s.heap, *addr).is_some(),
@@ -13444,10 +13736,10 @@ impl Js {
                     Some(v @ (Abs::Str(_) | Abs::Num(_) | Abs::Bool(_) | Abs::Undef | Abs::Null)) => self.to_string_static(s, v)?,
                     _ => return None,
                 };
-                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "StringObject".into(), data: vec![Abs::Str(text)].into() })))
+                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "StringObject".into(), data: vec![Abs::Str(text)].into(), ext: None })))
             }
             "TextDecoder" => {
-                let addr = s.alloc(HeapObj::Builtin { kind: "TextDecoder".into(), data: vec![].into() });
+                let addr = s.alloc(HeapObj::Builtin { kind: "TextDecoder".into(), data: vec![].into(), ext: None });
                 Some(Abs::Ref(addr))
             }
             // `new Uint8Array(arr | length)` -> a static byte array (modeled as a
@@ -13472,13 +13764,13 @@ impl Js {
                 };
                 let mut data = vec![Abs::Str(String::new())];
                 data.extend(std::iter::repeat_n(Abs::Num(JsNum::int(0)), n));
-                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data: data.into() })))
+                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data: data.into(), ext: None })))
             }
             // `new RegExp(pattern, flags)` with static strings (or a RegExp).
             "RegExp" => {
                 let (src, mut flags) = match args.first() {
                     Some(Abs::Ref(r)) => match &s.heap[r] {
-                        HeapObj::Builtin { kind, data } if kind == "RegExp" => (data[0].clone(), data[1].clone()),
+                        HeapObj::Builtin { kind, data, .. } if kind == "RegExp" => (data[0].clone(), data[1].clone()),
                         _ => return None,
                     },
                     None | Some(Abs::Undef) => (Abs::Str(String::new()), Abs::Str(String::new())),
@@ -13492,7 +13784,7 @@ impl Js {
                 }
                 let (Abs::Str(sv), Abs::Str(fv)) = (&src, &flags) else { return None };
                 crate::jsregex::Re::new(sv, fv)?; // an invalid pattern throws at runtime
-                let addr = s.alloc(HeapObj::Builtin { kind: "RegExp".into(), data: vec![src, flags, Abs::Num(JsNum::int(0))].into() });
+                let addr = s.alloc(HeapObj::Builtin { kind: "RegExp".into(), data: vec![src, flags, Abs::Num(JsNum::int(0))].into(), ext: None });
                 Some(Abs::Ref(addr))
             }
             // `new Map(entries)` / `new Set(values)` from nothing or a static
@@ -13503,7 +13795,7 @@ impl Js {
                 let items: Vec<Abs> = match args.first() {
                     None | Some(Abs::Undef) | Some(Abs::Null) => vec![],
                     Some(Abs::Ref(a)) => match &s.heap[a] {
-                        HeapObj::Array(xs) => xs.elems.clone(),
+                        HeapObj::Array(xs) => self.iterated_elems(&s.heap, xs)?,
                         _ => return None,
                     },
                     _ => return None,
@@ -13537,7 +13829,7 @@ impl Js {
                     }
                 }
                 let kind = if weak { format!("Weak{name}") } else { name.to_string() };
-                let addr = s.alloc(HeapObj::Builtin { kind, data: data.into() });
+                let addr = s.alloc(HeapObj::Builtin { kind, data: data.into(), ext: None });
                 Some(Abs::Ref(addr))
             }
             _ => None,
@@ -13550,10 +13842,11 @@ impl Js {
         let n = elems.len();
         let mut data = vec![Abs::Str(ctor.to_string())];
         data.extend(elems);
-        let buf = s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data: data.into() });
+        let buf = s.alloc(HeapObj::Builtin { kind: "ArrayBuffer".into(), data: data.into(), ext: None });
         let view = s.alloc(HeapObj::Builtin {
             kind: "TypedArray".into(),
             data: vec![Abs::Str(ctor.to_string()), Abs::Ref(buf), Abs::Num(JsNum::int(0)), Abs::Num(JsNum::int(n as i64))].into(),
+            ext: None,
         });
         Abs::Ref(view)
     }
@@ -13572,13 +13865,13 @@ impl Js {
             Some(Abs::Ref(a)) => {
                 let a = *a;
                 let src: Vec<Abs> = match &s.heap[&a] {
-                    HeapObj::Array(xs) => xs.elems.clone(),
+                    HeapObj::Array(xs) => self.iterated_elems(&s.heap, xs)?,
                     HeapObj::Builtin { kind, .. } if kind == "TypedArray" => {
                         let (_, buf, off, len) = ta_view(&s.heap, a)?;
                         let HeapObj::Builtin { data, .. } = &s.heap[&buf] else { return None };
                         data.slice(1 + off..1 + off + len)
                     }
-                    HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
+                    HeapObj::Builtin { kind, data, .. } if kind == "ArrayBuffer" => {
                         // A view of an existing buffer.
                         let bpe = ta_bpe(ctor);
                         let Abs::Str(ek) = &data[0] else { return None };
@@ -13591,7 +13884,7 @@ impl Js {
                             let n = bytes / bpe;
                             let mut nd = vec![Abs::Str(ctor.to_string())];
                             nd.extend(std::iter::repeat_n(Abs::Num(JsNum::int(0)), n));
-                            *s.heap.get_mut(&a).unwrap() = HeapObj::Builtin { kind: "ArrayBuffer".into(), data: nd.into() };
+                            *s.heap.get_mut(&a).unwrap() = HeapObj::Builtin { kind: "ArrayBuffer".into(), data: nd.into(), ext: None };
                             n
                         } else if ek == ctor {
                             bytes
@@ -13615,6 +13908,7 @@ impl Js {
                         let view = s.alloc(HeapObj::Builtin {
                             kind: "TypedArray".into(),
                             data: vec![Abs::Str(ctor.to_string()), Abs::Ref(a), Abs::Num(JsNum::int(off as i64)), Abs::Num(JsNum::int(len as i64))].into(),
+                            ext: None,
                         });
                         return Some(Abs::Ref(view));
                     }
@@ -13666,6 +13960,7 @@ impl Js {
                 let view = s.alloc(HeapObj::Builtin {
                     kind: "TypedArray".into(),
                     data: vec![Abs::Str(ctor.clone()), Abs::Ref(buf), Abs::Num(JsNum::int((off + b) as i64)), Abs::Num(JsNum::int(n as i64))].into(),
+                    ext: None,
                 });
                 self.creation_pc.borrow_mut().insert(view, pc);
                 Some(Abs::Ref(view))
@@ -14413,7 +14708,8 @@ impl Js {
                     // array; under dynamic control a data-driven loop or
                     // recursion could keep building fresh static arrays
                     // through it, so the call stays a runtime call.)
-                    if let (Some(&fid), true, false) = (self.array_prelude.get(m), self.may_fold_builtins(s), native_only) {
+                    let species = uses_species(m) && matches!(&s.heap[&recv], HeapObj::Array(a) if !a.standard());
+                    if let (Some(&fid), true, false, false) = (self.array_prelude.get(m), self.may_fold_builtins(s), native_only, species) {
                       if self.prelude_unfolds(s, fid, &args, &this, pc) {
                         let f = s.alloc(HeapObj::closure(fid, vec![]));
                         let n = args.len();
@@ -14596,9 +14892,11 @@ impl Js {
                         }
                     }
                     // `f.call(t, ...args)` / `f.apply(t, [args])` on a modeled
-                    // function: an ordinary call of `f` with `this = t`.
+                    // function or an intrinsic method (`super.m(...)` of a
+                    // class extending a built-in): an ordinary call of `f`
+                    // with `this = t`.
                     if let Abs::Ref(f) = &this {
-                        if matches!(&s.heap[f], HeapObj::Closure { .. }) {
+                        if matches!(&s.heap[f], HeapObj::Closure { .. }) || self.intrinsic_serves(s, f, args.first()) {
                             let new_this = args.first().cloned().unwrap_or(Abs::Undef);
                             let spread: Option<Vec<Abs>> = match method {
                                 "call" => Some(args.iter().skip(1).cloned().collect()),
@@ -14629,7 +14927,7 @@ impl Js {
         // A modeled built-in bound method (e.g. `TextDecoder.decode`): fold to a
         // constant when its arguments are static.
         if let Abs::Ref(addr) = &callee {
-            if let HeapObj::Builtin { kind, data } = &s.heap[addr].clone() {
+            if let HeapObj::Builtin { kind, data, .. } = &s.heap[addr].clone() {
               // (A model's value it did not make the call of is a runtime call.)
               if intrinsic_method_expr(kind).is_none() && !is_model_value(kind) {
                 let (kind, data) = (kind.clone(), data.clone());
@@ -14640,13 +14938,8 @@ impl Js {
                 if let Some(method) = kind.strip_prefix("Array.") {
                     if let Some(Abs::Ref(arr_addr)) = data.first() {
                         let arr_addr = *arr_addr;
-                        let v = match (s.heap.get_mut(&arr_addr), method) {
-                            (Some(HeapObj::Array(elems)), "pop") => {
-                                elems.pop().unwrap_or(Abs::Undef)
-                            }
-                            (Some(HeapObj::Array(elems)), "shift") => {
-                                if elems.is_empty() { Abs::Undef } else { elems.remove(0) }
-                            }
+                        let v = match s.heap.get_mut(&arr_addr) {
+                            Some(HeapObj::Array(a)) => array_pop_shift(a, method),
                             _ => panic!("bound array method on a non-array: {kind}"),
                         };
                         s.top_mut().pc += 1;
@@ -14764,10 +15057,30 @@ impl Js {
                 self.finish_call(s, v, Abs::Undef, ret, pc, out);
                 return Step::Continue;
             }
+            // (`super[k]`.)
+            if g == SUPER_GET_HELPER {
+                match self.super_get(s, &args) {
+                    Some(Found::Data(v)) => {
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                        return Step::Continue;
+                    }
+                    Some(Found::Missing) | Some(Found::Accessor { get: Abs::Undef, .. }) => {
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, Abs::Undef, Abs::Undef, ret, pc, out);
+                        return Step::Continue;
+                    }
+                    Some(Found::Accessor { get, .. }) => {
+                        s.top_mut().ostack.push(get);
+                        return self.do_call(s, 0, pc, out, args[2].clone(), ret, Abs::Undef);
+                    }
+                    Some(Found::Unknown) | None => {}
+                }
+            }
             // (A class's private store, empty.)
             if (g == PRIVATE_MAP_HELPER || g == PRIVATE_SET_HELPER) && args.is_empty() {
                 let kind = if g == PRIVATE_MAP_HELPER { "PrivateMap" } else { "PrivateSet" };
-                let a = s.alloc(HeapObj::Builtin { kind: kind.into(), data: vec![].into() });
+                let a = s.alloc(HeapObj::Builtin { kind: kind.into(), data: vec![].into(), ext: None });
                 s.top_mut().pc += 1;
                 self.finish_call(s, Abs::Ref(a), Abs::Undef, ret, pc, out);
                 return Step::Continue;
@@ -15227,13 +15540,22 @@ impl Js {
                 let proto = match &s.heap[&cur] {
                     HeapObj::Closure { known: false, .. } | HeapObj::Generator { .. } => return None,
                     HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. } => proto.clone(),
-                    HeapObj::Array(_) => return Some((out, Abs::Undef)),
+                    HeapObj::Array(a) if a.standard() => return Some((out, Abs::Undef)),
+                    HeapObj::Array(a) => a.proto.clone(),
+                    HeapObj::Builtin { ext: Some(e), .. } if e.proto != INTRINSIC_PROTO => e.proto.clone(),
                     HeapObj::Builtin { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => return None,
                 };
                 match proto {
                     Abs::Ref(p) => {
                         out.push(p);
                         cur = p;
+                    }
+                    // (A standard intrinsic prototype by name: a subclass's
+                    // prototype inheriting `%Array.prototype%`.)
+                    Abs::Dyn(e)
+                        if ["Object", "Array", "Function", "Map", "Set", "WeakMap", "WeakSet"].iter().any(|g| is_intrinsic_proto(&e, g) && self.pristine(g)) =>
+                    {
+                        return Some((out, Abs::Dyn(e)));
                     }
                     Abs::Dyn(_) => return None, // an escaped prototype
                     end => return Some((out, end)),
@@ -15270,6 +15592,9 @@ impl Js {
                 match (g.as_str(), end) {
                     (_, Abs::Null) => Some(false),
                     ("Object", _) => Some(true),
+                    // (`%G.prototype%` itself, which inherits
+                    // `Object.prototype`.)
+                    (k, Abs::Dyn(e)) => Some(is_intrinsic_proto(&e, k)),
                     (k, _) => {
                         // Any modeled object on the chain of another kind
                         // would need its own intrinsic: only the last one ends
@@ -15484,10 +15809,19 @@ impl Js {
     /// prelude (`prelude.js`).
     fn try_array_native(&self, s: &mut State, m: &str, recv: usize, args: &[Abs], pc: usize) -> Option<Abs> {
         let HeapObj::Array(xs) = s.heap[&recv].clone() else { return None };
+        // (A subclass's instance makes its results with its own
+        // constructor: see `uses_species`.)
+        if !xs.standard() && uses_species(m) {
+            return None;
+        }
         // With holes, only the methods that read a hole as `undefined` are
         // native; the others (which skip or move holes) run self-hosted.
-        if !xs.holes.is_empty() && !matches!(m, "join" | "toString" | "at" | "includes" | "toReversed" | "push") {
+        if !xs.holes.is_empty() && !matches!(m, "join" | "toString" | "at" | "includes" | "toReversed" | "push" | "pop") {
             return None;
+        }
+        if matches!(m, "pop" | "shift") {
+            let Some(HeapObj::Array(a)) = s.heap.get_mut(&recv) else { unreachable!() };
+            return Some(array_pop_shift(a, m));
         }
         let xs = xs.elems;
         let len = xs.len() as f64;
@@ -15743,6 +16077,7 @@ impl Js {
                 let it = s.alloc(HeapObj::Builtin {
                     kind: ik.into(),
                     data: vec![Abs::Ref(recv), Abs::Num(JsNum::int(0)), Abs::Str(m.into()), Abs::Num(JsNum::int(0))].into(),
+                    ext: None,
                 });
                 self.creation_pc.borrow_mut().insert(it, pc);
                 Some(Abs::Ref(it))
@@ -15803,6 +16138,7 @@ impl Js {
                 Prop::data("groups".into(), groups),
             ],
             holes: Default::default(),
+            proto: INTRINSIC_PROTO,
         }));
         self.creation_pc.borrow_mut().insert(arr, pc);
         Some(Abs::Ref(arr))
@@ -15892,7 +16228,7 @@ impl Js {
                 }
                 let a = s.alloc(HeapObj::Array(ArrayObj::from(results)));
                 self.creation_pc.borrow_mut().insert(a, pc);
-                let it = s.alloc(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![Abs::Ref(a), Abs::Num(JsNum::int(0))].into() });
+                let it = s.alloc(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![Abs::Ref(a), Abs::Num(JsNum::int(0))].into(), ext: None });
                 self.creation_pc.borrow_mut().insert(it, pc);
                 Some(Abs::Ref(it))
             }
@@ -15970,8 +16306,8 @@ impl Js {
             let proto = match &s.heap[&cur] {
                 HeapObj::Array(xs) => {
                     // (Holes are not keys; named own properties are not
-                    // modeled here.)
-                    if !xs.props.is_empty() {
+                    // modeled here, nor a subclass's prototype.)
+                    if !xs.props.is_empty() || !xs.standard() {
                         return None;
                     }
                     for i in (0..xs.len()).filter(|i| xs.has(*i)) {
@@ -16021,7 +16357,11 @@ impl Js {
                     HeapObj::Closure { .. } => return Some(false),
                     HeapObj::Builtin { .. } | HeapObj::Generator { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => return None,
                     HeapObj::Array(xs) => {
-                        // (Arrays have no own `toJSON`; `Array.prototype` has none.)
+                        // (`Array.prototype` has no `toJSON`; a subclass's
+                        // prototype or the array itself may.)
+                        if s.heap[a].own("toJSON").is_some() || !self.subclass_lacks(&s.heap, &xs.proto, "Array", "toJSON") {
+                            return None;
+                        }
                         stack.push(*a);
                         out.push('[');
                         for (i, x) in xs.iter().enumerate() {
@@ -16533,6 +16873,13 @@ impl Js {
                 }
             }
         }
+        // A standard built-in parent whose instances are modeled.
+        if let Some(this) = self.builtin_super(s, &parent, &args, pc, out) {
+            s.top_mut().pc += 1;
+            s.top_mut().this = this.clone();
+            s.top_mut().ostack.push(this);
+            return Step::Continue;
+        }
         // A runtime parent (a built-in like `Error`, or one not modeled):
         // `Reflect.construct(parent, args, new.target)`.
         let mut escaped = std::collections::HashSet::new();
@@ -16540,6 +16887,167 @@ impl Js {
         let arr = self.aux_var(12, pc, 0);
         out.push(Op::NewArray { dst: arr, elems: arg_rs });
         self.runtime_super(s, parent, RExpr::Var(arr), pc, out)
+    }
+
+    /// `super(args)` into a standard built-in constructor whose instances
+    /// are modeled (`class S extends Array`): the instance it makes with
+    /// these arguments, its prototype `new.target.prototype`
+    /// (GetPrototypeFromConstructor: the intrinsic's when that is no
+    /// object). `None` when the parent or the arguments are not modeled.
+    fn builtin_super(&self, s: &mut State, parent: &Abs, args: &[Abs], pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
+        let Abs::Dyn(RExpr::Global(name)) = parent else { return None };
+        if !matches!(name.as_str(), "Array" | "Map" | "Set" | "WeakMap" | "WeakSet") || !self.pristine(name) {
+            return None;
+        }
+        let nt = s.top().new_target.clone();
+        let Abs::Ref(ntaddr) = &*nt else { return None };
+        let ntaddr = *ntaddr;
+        if !matches!(&s.heap[&ntaddr], HeapObj::Closure { known: true, .. }) {
+            return None;
+        }
+        let Abs::Ref(made) = self.try_builtin_new(name, args, s)? else { unreachable!("a built-in's instance is an object") };
+        self.creation_pc.borrow_mut().insert(made, pc);
+        self.ensure_prototype(s, ntaddr);
+        let proto = match self.lookup_prop(&s.heap, ntaddr, "prototype") {
+            Found::Data(p @ (Abs::Ref(_) | Abs::Dyn(_))) => p,
+            Found::Unknown => {
+                let mut escaped = std::collections::HashSet::new();
+                let nt_r = self.operand_rexpr(s, &nt, &mut escaped, out);
+                let t = self.aux_var(11, pc, 1);
+                self.emit_temp(s, t, RExpr::Get(Box::new(nt_r), "prototype".into()), pc, out);
+                Abs::Dyn(RExpr::Var(t))
+            }
+            _ => INTRINSIC_PROTO,
+        };
+        match s.heap.get_mut(&made) {
+            Some(HeapObj::Array(a)) => a.proto = proto,
+            Some(HeapObj::Builtin { ext, .. }) => *ext = Some(Box::new(BuiltinExt { props: Vec::new(), proto })),
+            o => unreachable!("a modeled built-in's instance: {o:?}"),
+        }
+        Some(Abs::Ref(made))
+    }
+
+    /// The modeled method value `%C.prototype%[k]` (`e` is `C.prototype`,
+    /// `C` a standard built-in whose instances are modeled: `Array`, a
+    /// collection), as reading it from an instance gives (`super.m` in a
+    /// class extending `C`).
+    fn intrinsic_proto_method(&self, s: &mut State, e: &RExpr, k: &str) -> Option<Abs> {
+        let kind = if is_intrinsic_proto(e, "Array") {
+            (is_array_proto_member(k) && !matches!(k, "constructor" | "length") && self.pristine("Array")).then(|| format!("Array.prototype.{k}"))
+        } else if let Some(c) = ["Map", "Set", "WeakMap", "WeakSet"].into_iter().find(|c| is_intrinsic_proto(e, c)) {
+            (collection_methods(c).contains(&k) && self.pristine(c)).then(|| format!("{c}.prototype.{k}"))
+        } else if is_intrinsic_proto(e, "Object") {
+            (MODELED_OBJECT_PROTO_METHODS.contains(&k) && self.pristine("Object")).then(|| format!("Object.prototype.{k}"))
+        } else {
+            None
+        }?;
+        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind, data: vec![].into(), ext: None })))
+    }
+
+    /// `__pe_superGet(home, k, recv)` (`super[k]`, see `SUPER_GET_HELPER`):
+    /// `k` up the chain from the home object's prototype, an accessor's
+    /// `this` `recv`: its value, or the getter to call. `None` to read it at
+    /// runtime.
+    fn super_get(&self, s: &mut State, args: &[Abs]) -> Option<Found> {
+        let [Abs::Ref(home), key, recv] = args else { return None };
+        let k = self.prop_key_static(s, key)?;
+        // (From an object's intrinsic prototype: `Object.prototype`'s, or of a
+        // function `Function.prototype`'s, member or a miss.)
+        let intrinsic_end = |js: &Js, s: &mut State, function: bool| -> Option<Found> {
+            if function && is_function_own_or_proto_member(&k) {
+                return (MODELED_FUNCTION_PROTO_METHODS.contains(&k.as_str()) && js.pristine("Function")).then(|| {
+                    Found::Data(Abs::Ref(s.alloc(HeapObj::Builtin { kind: format!("Function.prototype.{k}"), data: vec![].into(), ext: None })))
+                });
+            }
+            if is_object_proto_member(&k) {
+                return (MODELED_OBJECT_PROTO_METHODS.contains(&k.as_str()) && js.pristine("Object")).then(|| {
+                    Found::Data(Abs::Ref(s.alloc(HeapObj::Builtin { kind: format!("Object.prototype.{k}"), data: vec![].into(), ext: None })))
+                });
+            }
+            js.intrinsic_protos_pristine(function).then_some(Found::Missing)
+        };
+        let (mut cur, home_fn) = match &s.heap[home] {
+            HeapObj::Object { proto, .. } => (proto.clone(), false),
+            HeapObj::Closure { known: true, proto, .. } => (proto.clone(), true),
+            _ => return None,
+        };
+        if cur == INTRINSIC_PROTO {
+            return intrinsic_end(self, s, home_fn);
+        }
+        for _ in 0..10_000 {
+            match cur {
+                Abs::Ref(p) => {
+                    let (next, function) = match &s.heap[&p] {
+                        HeapObj::Object { proto, .. } => (proto.clone(), false),
+                        HeapObj::Closure { known: true, proto, .. } => (proto.clone(), true),
+                        _ => return None,
+                    };
+                    if let Some(prop) = s.heap[&p].own(&k) {
+                        return Some(match &prop.val {
+                            PVal::Data(v) => Found::Data(v.clone()),
+                            PVal::Accessor { get, set } => Found::Accessor { get: get.clone(), set: set.clone() },
+                        });
+                    }
+                    if next == INTRINSIC_PROTO {
+                        return intrinsic_end(self, s, function);
+                    }
+                    cur = next;
+                }
+                Abs::Dyn(e) => {
+                    // (A collection's `size` of a modeled instance of it.)
+                    if k == "size" {
+                        if let (Some(c), Abs::Ref(r)) = (["Map", "Set"].into_iter().find(|c| is_intrinsic_proto(&e, c)), recv) {
+                            if let HeapObj::Builtin { kind, data, .. } = &s.heap[r] {
+                                if kind == c && self.pristine(c) {
+                                    return Some(Found::Data(Abs::Num(JsNum::int(collection_size(kind, data) as i64))));
+                                }
+                            }
+                        }
+                    }
+                    return self.intrinsic_proto_method(s, &e, &k).map(Found::Data);
+                }
+                _ => return None,
+            }
+        }
+        panic!("prototype chain too long (a cycle?)")
+    }
+
+    /// The intrinsic method `v` is a value of (`Object.prototype.toString` read
+    /// from an object, or read as such from a standard built-in; an array's
+    /// bound `pop`), by name: one function however many values of it were
+    /// made.
+    fn intrinsic_identity(&self, heap: &Heap, v: &Abs) -> Option<String> {
+        match v {
+            Abs::Ref(a) => {
+                let HeapObj::Builtin { kind, .. } = heap.get(a)? else { return None };
+                match kind.as_str() {
+                    "Array.pop" => Some("Array.prototype.pop".into()),
+                    "Array.shift" => Some("Array.prototype.shift".into()),
+                    k if intrinsic_method_expr(k).is_some() => Some(k.to_string()),
+                    _ => None,
+                }
+            }
+            Abs::Dyn(RExpr::Get(p, m)) => {
+                let RExpr::Get(g, pr) = &**p else { return None };
+                let RExpr::Global(g) = &**g else { return None };
+                let kind = format!("{g}.prototype.{m}");
+                (pr == "prototype" && self.pristine(g) && intrinsic_method_expr(&kind) == Some(RExpr::Get(p.clone(), m.clone()))).then_some(kind)
+            }
+            _ => None,
+        }
+    }
+
+    /// Is the intrinsic method value at `f` one a call serves on the modeled
+    /// receiver `this` (an array's method on an array, a collection's on a
+    /// collection of its kind), as when read from the receiver?
+    fn intrinsic_serves(&self, s: &State, f: &usize, this: Option<&Abs>) -> bool {
+        let (HeapObj::Builtin { kind, .. }, Some(Abs::Ref(t))) = (&s.heap[f], this) else { return false };
+        let Some((base, _)) = kind.split_once(".prototype.") else { return false };
+        match &s.heap[t] {
+            HeapObj::Array(_) => base == "Array",
+            HeapObj::Builtin { kind: ck, .. } => is_collection(ck) && base == ck,
+            _ => false,
+        }
     }
 
     /// `super(...)` at runtime: `this = Reflect.construct(parent, args, new.target)`.
@@ -16568,7 +17076,7 @@ impl Js {
     /// makes the call at runtime, which materializes the iterator).
     fn iterator_step(&self, s: &mut State, it: usize, pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
         let _ = out;
-        let HeapObj::Builtin { kind, data } = s.heap[&it].clone() else { return None };
+        let HeapObj::Builtin { kind, data, .. } = s.heap[&it].clone() else { return None };
         let (value, done) = match kind.as_str() {
             "ArrayIterator" => {
                 let Abs::Num(i) = data[1] else { return None };
@@ -16631,7 +17139,7 @@ impl Js {
                 let (Abs::Ref(c), Abs::Num(i), Abs::Str(mode), Abs::Num(n)) = (&data[0], &data[1], &data[2], &data[3]) else {
                     return None;
                 };
-                let HeapObj::Builtin { kind: ck, data: cd } = &s.heap[c] else { return None };
+                let HeapObj::Builtin { kind: ck, data: cd, .. } = &s.heap[c] else { return None };
                 let stride = collection_stride(ck);
                 let mut i = i.as_index()?;
                 // Skip deleted entries.
@@ -16725,12 +17233,13 @@ impl Js {
     /// prototype, is a modeled function; an array with such an element), or
     /// may it (a runtime value certainly an object: an escaped one)?
     fn user_conversion(&self, s: &State, v: &Abs) -> bool {
-        fn rec(s: &State, addr: usize, seen: &mut std::collections::HashSet<usize>) -> bool {
+        fn rec(js: &Js, s: &State, addr: usize, seen: &mut std::collections::HashSet<usize>) -> bool {
             if !seen.insert(addr) {
                 return false;
             }
             match &s.heap[&addr] {
-                HeapObj::Array(elems) => elems.iter().any(|e| matches!(e, Abs::Ref(a) if rec(s, *a, seen))),
+                HeapObj::Array(_) if !js.array_converts_standard(&s.heap, addr) => true,
+                HeapObj::Array(elems) => elems.iter().any(|e| matches!(e, Abs::Ref(a) if rec(js, s, *a, seen))),
                 HeapObj::Object { .. } | HeapObj::Closure { .. } => ["valueOf", "toString"]
                     .iter()
                     .any(|k| matches!(lookup_prop_chain(&s.heap, addr, k), Chain::Found(Found::Data(_) | Found::Accessor { .. }))),
@@ -16738,7 +17247,7 @@ impl Js {
             }
         }
         match v {
-            Abs::Ref(addr) => rec(s, *addr, &mut std::collections::HashSet::new()),
+            Abs::Ref(addr) => rec(self, s, *addr, &mut std::collections::HashSet::new()),
             Abs::Dyn(e) => self.known_object(e),
             _ => false,
         }
@@ -17166,7 +17675,7 @@ impl Js {
                 self.emit_props(dst, addr, &o, &kids, heap, out);
             }
             HeapObj::Array(arr) => {
-                let arr = arr.clone();
+                let mut arr = arr.clone();
                 // (A hole is an elision of the literal.)
                 let re: Vec<RExpr> = arr
                     .elems
@@ -17175,10 +17684,17 @@ impl Js {
                     .map(|(i, e)| if arr.holes.contains(&i) { RExpr::Hole } else { self.mat_inline(e, heap, out, seen) })
                     .collect();
                 out.push(Op::NewArray { dst, elems: re });
+                // (Its own properties, made along `%Array.prototype%`; then a
+                // subclass's prototype.)
+                let proto = std::mem::replace(&mut arr.proto, INTRINSIC_PROTO);
                 if !arr.props.is_empty() {
                     let o = HeapObj::Array(arr);
                     let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
                     self.emit_props(dst, addr, &o, &kids, heap, out);
+                }
+                if proto != INTRINSIC_PROTO {
+                    let p = self.mat_inline(&proto, heap, out, seen);
+                    out.push(self.set_proto_op(dst, addr, p));
                 }
             }
             // (A runtime function of known code: that function.)
@@ -17239,7 +17755,7 @@ impl Js {
                 self.emit_props(dst, addr, &o, &kids, heap, out);
             }
             // A module handle, or a value a host model made (see `react`).
-            HeapObj::Builtin { kind, data } if is_model_value(kind) => {
+            HeapObj::Builtin { kind, data, .. } if is_model_value(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let mut pre = Vec::new();
                 let expr = {
@@ -17250,13 +17766,13 @@ impl Js {
                 out.extend(pre);
                 out.push(Op::Eval { dst, expr });
             }
-            HeapObj::Builtin { kind, data } if is_iterator_kind(kind) => {
+            HeapObj::Builtin { kind, data, .. } if is_iterator_kind(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let data_r: Vec<RExpr> = data.iter().map(|d| self.mat_inline(d, heap, out, seen)).collect();
                 out.extend(self.iterator_rebuild(dst, addr, &kind, &data.to_vec(), &data_r));
             }
             // `new Map([[k, v], ...])` / `new Set([v, ...])` of the live entries.
-            HeapObj::Builtin { kind, data } if is_collection(kind) => {
+            HeapObj::Builtin { kind, data, .. } if is_collection(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let stride = collection_stride(&kind);
                 let mut items = Vec::new();
@@ -17280,6 +17796,18 @@ impl Js {
                 if is_private_store(&kind) {
                     self.private_store_vars.borrow_mut().insert((dst, self.current_body.get()), kind == "PrivateMap");
                 }
+                // (A subclass's instance: its own properties, then its
+                // prototype.)
+                if let HeapObj::Builtin { ext: Some(e), .. } = &heap[&addr] {
+                    let o = HeapObj::Builtin { kind: kind.clone(), data: data.clone(), ext: Some(Box::new(BuiltinExt { props: e.props.clone(), proto: INTRINSIC_PROTO })) };
+                    let proto = e.proto.clone();
+                    let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
+                    self.emit_props(dst, addr, &o, &kids, heap, out);
+                    if proto != INTRINSIC_PROTO {
+                        let p = self.mat_inline(&proto, heap, out, seen);
+                        out.push(self.set_proto_op(dst, addr, p));
+                    }
+                }
             }
             HeapObj::Builtin { kind, .. } if kind.ends_with("Iterator.prototype.next") => {
                 // `Object.getPrototypeOf([][Symbol.iterator]()).next` (or `""`).
@@ -17295,11 +17823,11 @@ impl Js {
                 out.push(Op::Eval { dst: proto, expr: RExpr::Call(Box::new(gp), vec![RExpr::Var(it)]) });
                 out.push(Op::Assign { var: dst, expr: RExpr::Get(Box::new(RExpr::Var(proto)), "next".into()) });
             }
-            HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
+            HeapObj::Builtin { kind, data, .. } if kind == "ArrayBuffer" => {
                 let expr = typed_buffer_expr(&data.to_vec());
                 out.push(Op::Eval { dst, expr });
             }
-            HeapObj::Builtin { kind, data } if kind == "TypedArray" => {
+            HeapObj::Builtin { kind, data, .. } if kind == "TypedArray" => {
                 let data = data.clone();
                 let Abs::Str(ctor) = &data[0] else { unreachable!() };
                 let (Abs::Num(off), Abs::Num(len)) = (&data[2], &data[3]) else { unreachable!() };
@@ -17327,10 +17855,10 @@ impl Js {
                     }
                 }
             }
-            HeapObj::Builtin { kind, data } if kind == "StringObject" => {
+            HeapObj::Builtin { kind, data, .. } if kind == "StringObject" => {
                 out.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global("String".into())), vec![data[0].to_rexpr()]) });
             }
-            HeapObj::Builtin { kind, data } if kind == "RegExp" => {
+            HeapObj::Builtin { kind, data, .. } if kind == "RegExp" => {
                 let data = data.clone();
                 // A literal: a fresh intrinsic RegExp whatever `RegExp` names.
                 let (Abs::Str(src), Abs::Str(flags)) = (&data[0], &data[1]) else {
@@ -17346,7 +17874,7 @@ impl Js {
                 }
                 out.extend(ops);
             }
-            HeapObj::Builtin { kind, data } => {
+            HeapObj::Builtin { kind, data, .. } => {
                 let expr = if let Some(e) = intrinsic_method_expr(kind) {
                     e
                 } else if let Some((base, method)) = kind.split_once('.') {
@@ -17667,7 +18195,10 @@ impl Js {
         }
         match &heap[&addr] {
             HeapObj::Array(arr) => {
-                let arr = arr.clone();
+                let mut arr = arr.clone();
+                // (Its own properties and elements, made along
+                // `%Array.prototype%`; then a subclass's prototype.)
+                let proto = std::mem::replace(&mut arr.proto, INTRINSIC_PROTO);
                 if !arr.props.is_empty() {
                     let o = HeapObj::Array(arr.clone());
                     let kids: Vec<RExpr> =
@@ -17695,6 +18226,10 @@ impl Js {
                         key: "length".into(),
                         val: RExpr::Num(JsNum::int(arr.elems.len() as i64)),
                     });
+                }
+                if proto != INTRINSIC_PROTO {
+                    let p = self.mat_value(&proto, heap, shells, fills, seen);
+                    fills.push(self.set_proto_op(dst, addr, p));
                 }
             }
             o @ HeapObj::Object { .. } => {
@@ -18066,7 +18601,7 @@ impl Js {
             // its runtime form (`new TextDecoder()`, a bound method, ...).
             // (Made with the shells: its parts' shells exist, and a value
             // made with it holds them by reference.)
-            HeapObj::Builtin { kind, data } if is_model_value(kind) => {
+            HeapObj::Builtin { kind, data, .. } if is_model_value(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let mut pre = Vec::new();
                 let expr = {
@@ -18077,13 +18612,13 @@ impl Js {
                 shells.extend(pre);
                 shells.push(Op::Eval { dst, expr });
             }
-            HeapObj::Builtin { kind, data } if is_iterator_kind(kind) => {
+            HeapObj::Builtin { kind, data, .. } if is_iterator_kind(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let data_r: Vec<RExpr> = data.iter().map(|d| self.mat_value(d, heap, shells, fills, seen)).collect();
                 fills.extend(self.iterator_rebuild(dst, addr, &kind, &data.to_vec(), &data_r));
             }
             // An empty `new Map()` / `new Set()` shell, filled entry by entry.
-            HeapObj::Builtin { kind, data } if is_collection(kind) => {
+            HeapObj::Builtin { kind, data, .. } if is_collection(kind) => {
                 let (kind, data) = (kind.clone(), data.clone());
                 let stride = collection_stride(&kind);
                 shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(collection_ctor(&kind).to_string())), vec![]) });
@@ -18105,15 +18640,30 @@ impl Js {
                         expr: RExpr::Call(Box::new(RExpr::Get(Box::new(RExpr::Var(dst)), m.into())), args),
                     });
                 }
+                // (A subclass's instance: its own properties, then its
+                // prototype, after its entries, made with the built-in's
+                // methods.)
+                if let HeapObj::Builtin { ext: Some(e), .. } = &heap[&addr] {
+                    let o = HeapObj::Builtin { kind: kind.clone(), data: data.clone(), ext: Some(Box::new(BuiltinExt { props: e.props.clone(), proto: INTRINSIC_PROTO })) };
+                    let proto = e.proto.clone();
+                    let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                    let mut ops = Vec::new();
+                    self.emit_props(dst, addr, &o, &kids, heap, &mut ops);
+                    fills.extend(ops);
+                    if proto != INTRINSIC_PROTO {
+                        let p = self.mat_value(&proto, heap, shells, fills, seen);
+                        fills.push(self.set_proto_op(dst, addr, p));
+                    }
+                }
             }
-            HeapObj::Builtin { kind, data } if kind == "ArrayBuffer" => {
+            HeapObj::Builtin { kind, data, .. } if kind == "ArrayBuffer" => {
                 let expr = typed_buffer_expr(&data.to_vec());
                 shells.push(Op::Eval { dst, expr });
             }
-            HeapObj::Builtin { kind, data } if kind == "StringObject" => {
+            HeapObj::Builtin { kind, data, .. } if kind == "StringObject" => {
                 shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global("String".into())), vec![data[0].to_rexpr()]) });
             }
-            HeapObj::Builtin { kind, data } if kind == "TypedArray" => {
+            HeapObj::Builtin { kind, data, .. } if kind == "TypedArray" => {
                 let data = data.clone();
                 let Abs::Str(ctor) = &data[0] else { unreachable!() };
                 let (Abs::Num(off), Abs::Num(len)) = (&data[2], &data[3]) else { unreachable!() };
@@ -18141,7 +18691,7 @@ impl Js {
                     }
                 }
             }
-            HeapObj::Builtin { kind, data } if kind == "RegExp" => {
+            HeapObj::Builtin { kind, data, .. } if kind == "RegExp" => {
                 let data = data.clone();
                 // A literal: a fresh intrinsic RegExp whatever `RegExp` names.
                 let (Abs::Str(src), Abs::Str(flags)) = (&data[0], &data[1]) else {
@@ -18157,7 +18707,7 @@ impl Js {
                 }
                 fills.extend(ops);
             }
-            HeapObj::Builtin { kind, data } => {
+            HeapObj::Builtin { kind, data, .. } => {
                 let expr = if let Some(e) = intrinsic_method_expr(kind) {
                     e
                 } else if let Some((base, method)) = kind.split_once('.') {
@@ -18201,7 +18751,7 @@ impl Js {
                 }
             }
             for p in reach.iter() {
-                let Some(HeapObj::Builtin { kind, data }) = s.heap.get(p) else { continue };
+                let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(p) else { continue };
                 if !is_private_store(kind) {
                     continue;
                 }
@@ -18226,7 +18776,7 @@ impl Js {
         let stores: Vec<usize> = reach.iter().copied().filter(|p| private_store(s.heap.get(p)) && !s.escaped.contains(p)).collect();
         let mut detached = Vec::new();
         for p in stores {
-            let Some(HeapObj::Builtin { kind, data }) = s.heap.get(&p).cloned() else { continue };
+            let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(&p).cloned() else { continue };
             let stride = collection_stride(&kind);
             let store = self.escape_var(p);
             let mut data = data.to_vec();
@@ -18355,7 +18905,7 @@ impl Js {
             s.heap
                 .iter()
                 .filter_map(|(b, o)| match o {
-                    HeapObj::Builtin { kind, data } if kind == react::LAZY_BOUND && !escaped.contains(b) && !s.escaped.contains(b) => match &data[0] {
+                    HeapObj::Builtin { kind, data, .. } if kind == react::LAZY_BOUND && !escaped.contains(b) && !s.escaped.contains(b) => match &data[0] {
                         Abs::Ref(f) => Some((*b, *f)),
                         _ => None,
                     },
@@ -18424,7 +18974,7 @@ impl Js {
             let forget: HashMap<usize, RExpr> = reach
                 .iter()
                 .filter_map(|a| match heap.get(a) {
-                    Some(HeapObj::Builtin { kind, data }) if react::handle_forgets_on_escape(kind) => Some((*a, react::handle_value(data))),
+                    Some(HeapObj::Builtin { kind, data, .. }) if react::handle_forgets_on_escape(kind) => Some((*a, react::handle_value(data))),
                     _ => None,
                 })
                 .collect();
@@ -18692,7 +19242,7 @@ impl Js {
     fn handle_parts(heap: &Heap, addr: usize) -> Option<(String, Vec<RExpr>)> {
         match heap.get(&addr)? {
             // (A value part stands for what is given: see `Shape::Handle`.)
-            HeapObj::Builtin { kind, data } if react::is_handle(kind) => {
+            HeapObj::Builtin { kind, data, .. } if react::is_handle(kind) => {
                 let parts = react::handle_value_parts(kind);
                 Some((kind.clone(), (0..data.len() - 1).map(|i| if parts.contains(&i) { RExpr::Undef } else { data[i].to_rexpr() }).collect()))
             }
@@ -18705,7 +19255,7 @@ impl Js {
     fn handle_expr(heap: &Heap, addr: usize) -> Option<RExpr> {
         match heap.get(&addr)? {
             HeapObj::Closure { ident: Some(v), .. } => Some(RExpr::Var(*v)),
-            HeapObj::Builtin { kind, data } if react::is_handle(kind) => Some(react::handle_value(data)),
+            HeapObj::Builtin { kind, data, .. } if react::is_handle(kind) => Some(react::handle_value(data)),
             HeapObj::Object { class: ObjClass::FinalCell { made: Some(v) }, .. } => Some(RExpr::Var(*v)),
             _ => None,
         }

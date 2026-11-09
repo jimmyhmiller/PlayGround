@@ -507,9 +507,11 @@ impl Visit for Collector {
     }
 
     // `super.x` reads through the method's home object, which the class
-    // binds as `%home`; `super(...)` constructs with `%super`.
+    // binds as `%home`, with `this` as the receiver; `super(...)` constructs
+    // with `%super`.
     fn visit_super_prop_expr(&mut self, sp: &ast::SuperPropExpr) {
         self.refs.insert("%home".to_string());
+        self.uses_this = true;
         if let ast::SuperProp::Computed(c) = &sp.prop {
             c.expr.visit_with(self);
         }

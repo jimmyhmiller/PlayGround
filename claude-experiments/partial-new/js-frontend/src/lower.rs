@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use partial::js::{
     Bop, Clause, Expr, FnKind, FuncDef, PropDef, PropKey, Stmt, ATTR_CONFIGURABLE, ATTR_ENUMERABLE, ATTR_WRITABLE,
-    PRIVATE_MAP_HELPER, PRIVATE_SET_HELPER, TEMPLATE_TO_STRING,
+    PRIVATE_MAP_HELPER, PRIVATE_SET_HELPER, SUPER_GET_HELPER, TEMPLATE_TO_STRING,
 };
 use partial::jsnum::JsNum;
 
@@ -4518,17 +4518,15 @@ impl Compiler {
                 self.lower_class(&c.class, name.as_deref(), ctx)
             }
             // `super.x` / `super[x]`: a read from the home object's prototype
-            // (with `this` as the receiver for an accessor).
+            // with `this` as the receiver (an accessor's `this`):
+            // `__pe_superGet(home, key, this)`.
             ast::Expr::SuperProp(sp) => {
                 let home = ctx.resolve("%home").ok_or("`super` property outside a method")?;
-                let base = Expr::ProtoOf(Box::new(Expr::Var(home)));
-                Ok(match &sp.prop {
-                    ast::SuperProp::Ident(id) => Expr::Get(Box::new(base), id.sym.to_string()),
-                    ast::SuperProp::Computed(c) => {
-                        let k = self.lower_expr(&c.expr, ctx)?;
-                        Expr::Index(Box::new(base), Box::new(k))
-                    }
-                })
+                let key = match &sp.prop {
+                    ast::SuperProp::Ident(id) => Expr::Str(id.sym.to_string()),
+                    ast::SuperProp::Computed(c) => self.lower_expr(&c.expr, ctx)?,
+                };
+                Ok(Expr::Call(Box::new(Expr::Global(SUPER_GET_HELPER.into())), vec![Expr::Var(home), key, self.lower_this(ctx)]))
             }
             ast::Expr::MetaProp(m) if matches!(m.kind, ast::MetaPropKind::NewTarget) => Ok(Expr::NewTarget),
             ast::Expr::Await(a) => {
