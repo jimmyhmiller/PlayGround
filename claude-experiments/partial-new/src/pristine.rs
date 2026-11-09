@@ -229,11 +229,34 @@ fn classify(e: &RExpr, cx: &Ctx, depth: usize) -> Target {
     }
 }
 
+/// Whether `e` is an object or array the residual made plainly (a literal,
+/// `{}`, `[]`, `Object.create(..)`), no function.
+fn plain_fresh(e: &RExpr, cx: &Ctx, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    match e {
+        RExpr::ArrayLit(_) | RExpr::ObjectLit(_) => true,
+        RExpr::Call(c, _) => matches!(&**c, RExpr::Get(o, m) if m == "create" && matches!(&**o, RExpr::Global(g) if g == "Object")) && cx.trust.contains("Object"),
+        RExpr::Var(v) => match cx.defs.get(v).map(|d| d.as_slice()) {
+            Some(ds) if !ds.is_empty() => ds.iter().all(|d| match d {
+                Def::Fresh => true,
+                Def::Expr(x) => plain_fresh(x, cx, depth + 1),
+                Def::Other => false,
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// Record a write of `key` (a static key, or `None` for a computed one) to
 /// `target`.
 fn write(target: &RExpr, key: Option<&str>, cx: &Ctx, w: &mut Writes) {
     let class = classify(target, cx, 0);
-    if let (false, Some(k)) = (matches!(class, Target::Fresh), key) {
+    // (A key written on anything but an object or array the residual made
+    // plainly: a function it made counts, see `Writes::keys`.)
+    if let (false, Some(k)) = (plain_fresh(target, cx, 0), key) {
         w.keys.insert(k.to_string());
     }
     match class {

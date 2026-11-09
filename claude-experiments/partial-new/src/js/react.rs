@@ -290,6 +290,10 @@ pub(super) struct React {
     /// instances may hold them after all (see `react_check_methods`).
     method_assumed: RefCell<std::collections::BTreeSet<(usize, String)>>,
     method_off: RefCell<std::collections::HashSet<usize>>,
+    /// Functions escaped only into React's API known as they were made, this
+    /// pass; and whether a pass found that wrong (see `react_as_made`).
+    statics_assumed: std::cell::Cell<bool>,
+    statics_off: std::cell::Cell<bool>,
 }
 
 /// A list made of a callback's values (see `Js::react_map_call`): in the
@@ -429,6 +433,8 @@ impl React {
             body_facts: RefCell::new(HashMap::new()),
             method_assumed: RefCell::new(Default::default()),
             method_off: RefCell::new(Default::default()),
+            statics_assumed: std::cell::Cell::new(false),
+            statics_off: std::cell::Cell::new(false),
         }
     }
 
@@ -455,6 +461,7 @@ impl React {
         self.item_bodies.borrow_mut().clear();
         self.body_facts.borrow_mut().clear();
         self.method_assumed.borrow_mut().clear();
+        self.statics_assumed.set(false);
     }
 }
 
@@ -915,6 +922,13 @@ impl Js {
                     _ => None,
                 };
                 let render = match known {
+                    // (What it holds as it was made, when React's contract is
+                    // trusted that far: see `react_as_made`.)
+                    Some((fid, captured, once, x)) if self.react_trusts_statics() => {
+                        let captured = captured.into_iter().map(|c| self.react_as_made(s, c, 0)).collect();
+                        react.statics_assumed.set(true);
+                        Abs::Ref(s.alloc(HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: false, once, ident: Some(x) }))
+                    }
                     Some((fid, captured, once, x)) => {
                         let captured = captured.into_iter().map(|c| self.escaped_known_fn(s, c, 0)).collect();
                         Abs::Ref(s.alloc(HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: false, once, ident: Some(x) }))
@@ -1497,8 +1511,9 @@ impl Js {
     /// runtime function of known code (`facts::KnownFn::object`).
     fn plain_function(&self, s: &State, t: &Abs) -> Option<(usize, Vec<(String, Abs)>)> {
         let (fid, object) = match t {
+            // (A runtime function known as made too: see `react_as_made`.)
             Abs::Ref(a) => match s.heap.get(a)? {
-                HeapObj::Closure { fid, known: true, ident: None, .. } => (*fid, self.fn_object(*a, &s.heap)),
+                HeapObj::Closure { fid, known: true, .. } => (*fid, self.fn_object(*a, &s.heap)),
                 _ => return None,
             },
             Abs::Dyn(RExpr::Var(v)) => {
@@ -1667,6 +1682,54 @@ impl Js {
             return node;
         }
         Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+    }
+
+    /// Whether a function React renders (a component), escaped only into
+    /// React's API, may be known to hold the statics React reads as it was
+    /// made: trusted, unless a pass found the residual writing one (see
+    /// `react_check_methods`).
+    fn react_trusts_statics(&self) -> bool {
+        self.react.as_ref().is_some_and(|r| !r.statics_off.get()) && !env_flag!("PE_NO_REACT_STATICS")
+    }
+
+    /// `v`, a capture of a function `React.forwardRef` was given, as what is
+    /// known of it after the escape that made it a runtime value, its
+    /// object as it was made (assumed: see `react_check_methods`): a
+    /// function that escaped is a closure of its code that is that runtime
+    /// value (`ident`), its properties as its abstract copy holds them, its
+    /// captures so too; a final cell that escaped, one holding what it
+    /// holds so, that is that runtime cell (`made`). Anything else as it is.
+    fn react_as_made(&self, s: &mut State, v: Abs, depth: usize) -> Abs {
+        if depth >= 16 {
+            return v;
+        }
+        match &v {
+            Abs::Dyn(RExpr::Var(x)) => {
+                let x = *x;
+                let Some(a) = x.checked_sub(Js::escape_var(0)).filter(|a| Js::escape_var(*a) == x && s.escaped.contains(a)) else { return v };
+                let Some(HeapObj::Closure { fid, captured, props, proto, once, ident: None, .. }) = s.heap.get(&a).cloned() else { return v };
+                let captured = captured.into_iter().map(|c| self.react_as_made(s, c, depth + 1)).collect();
+                Abs::Ref(s.alloc(HeapObj::Closure { fid, captured, props, proto, known: true, once, ident: Some(x) }))
+            }
+            Abs::Ref(c) => {
+                let c = *c;
+                let Some(HeapObj::Object { props, proto, class: ObjClass::FinalCell { .. } }) = s.heap.get(&c).cloned() else { return v };
+                if !s.escaped.contains(&c) {
+                    return v;
+                }
+                let props = props
+                    .into_iter()
+                    .map(|mut p| {
+                        if let PVal::Data(x) = p.val {
+                            p.val = PVal::Data(self.react_as_made(s, x, depth + 1));
+                        }
+                        p
+                    })
+                    .collect();
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto, class: ObjClass::FinalCell { made: Some(Js::escape_var(c)) } }))
+            }
+            _ => v,
+        }
     }
 
     /// `v` as what is known of it after the escape that made it a runtime
@@ -3239,6 +3302,16 @@ impl Js {
     pub(super) fn react_check_methods(&self, w: &crate::pristine::Writes) -> bool {
         let Some(react) = &self.react else { return false };
         let mut again = false;
+        // (A component known as made, escaped only into React's API: the
+        // statics React reads of one not written by the residual on an
+        // object not made fresh, nor any computed key. See `react_as_made`.)
+        const READ: &[&str] = &["defaultProps", "contextTypes", "contextType", "childContextTypes", "getDerivedStateFromProps", "getDerivedStateFromError", "prototype", "isReactComponent"];
+        if react.statics_assumed.get() && (w.wild || READ.iter().any(|k| w.keys.contains(*k))) && !react.statics_off.replace(true) {
+            if env_flag!("REACT_DEBUG") {
+                eprintln!("[REACT] a static React reads may be written: forwardRef's functions known as runtime values");
+            }
+            again = true;
+        }
         for (class, m) in react.method_assumed.borrow().iter() {
             if (w.wild || w.keys.contains(m)) && react.method_off.borrow_mut().insert(*class) {
                 if env_flag!("REACT_DEBUG") {

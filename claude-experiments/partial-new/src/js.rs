@@ -4818,7 +4818,8 @@ impl Js {
     /// What the function object at `addr` holds (see `facts::FnObject`).
     fn fn_object(&self, addr: usize, heap: &Heap) -> crate::facts::FnObject {
         use crate::facts::{FnObject, FnObjectValue};
-        let Some(HeapObj::Closure { props, ident: None, known: true, .. }) = heap.get(&addr) else {
+        // (A runtime function known as made too: see `react_as_made`.)
+        let Some(HeapObj::Closure { props, known: true, .. }) = heap.get(&addr) else {
             return FnObject { proto_as_made: false, props: vec![("?".into(), None)], parent: None, es5_class: false, class_proto: false };
         };
         let own = self.own_prototype(addr, heap, WRITABLE);
