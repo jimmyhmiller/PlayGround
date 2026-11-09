@@ -3367,6 +3367,7 @@ struct MatState {
     depth: usize,
     deferred: Vec<(usize, usize)>,
     in_progress: std::collections::HashSet<usize>,
+    pending: std::collections::HashSet<usize>,
     pending_proto: Option<usize>,
     proto_taken: bool,
 }
@@ -3549,6 +3550,11 @@ pub struct Js {
     mat_deferred: std::cell::RefCell<Vec<(usize, usize)>>,
     /// The closures whose captures are being materialized now.
     mat_in_progress: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// The objects whose residual variable is taken but whose shell is not
+    /// made yet (their prototype's, or their function's, making is under
+    /// way): an object inheriting from one cannot be `Object.create` of it
+    /// yet (see `mat_obj_now`).
+    mat_pending: std::cell::RefCell<std::collections::HashSet<usize>>,
     /// The objects of each class just defined (by its constructor's address:
     /// the constructor, its prototype, then its member functions), as its
     /// definition left them.
@@ -4405,6 +4411,7 @@ impl Js {
             probing_known_call: std::cell::Cell::new(false),
             mat_deferred: std::cell::RefCell::new(Vec::new()),
             mat_in_progress: std::cell::RefCell::new(std::collections::HashSet::new()),
+            mat_pending: std::cell::RefCell::new(std::collections::HashSet::new()),
             class_snapshots: std::cell::RefCell::new(HashMap::new()),
             shared_fn_objects: std::cell::RefCell::new(HashMap::new()),
             is_recursive,
@@ -4472,6 +4479,28 @@ impl Js {
     /// `crate::pristine`); the assumption is recorded so the driver can check
     /// it against the residual's writes. Names that are not built-ins carry no
     /// assumption.
+    /// `[[Get]]`'s lookup of `k` on heap object `addr` (`lookup_prop_chain`),
+    /// where a key absent down to an intrinsic prototype is `Missing` only
+    /// while that prototype is the standard one (an assumption made here).
+    fn lookup_prop(&self, heap: &Heap, addr: usize, k: &str) -> Found {
+        match lookup_prop_chain(heap, addr, k) {
+            Chain::MissingPastIntrinsic { function } => {
+                if self.intrinsic_protos_pristine(function) {
+                    Found::Missing
+                } else {
+                    Found::Unknown
+                }
+            }
+            Chain::Found(f) => f,
+        }
+    }
+
+    /// Are Object.prototype (and, `function`, Function.prototype) the
+    /// standard ones?
+    fn intrinsic_protos_pristine(&self, function: bool) -> bool {
+        self.pristine("Object") && (!function || self.pristine("Function"))
+    }
+
     fn pristine(&self, name: &str) -> bool {
         if !crate::pristine::tracked(name) {
             return true;
@@ -5117,6 +5146,7 @@ impl Js {
             depth: self.mat_closure_depth.replace(0),
             deferred: std::mem::take(&mut *self.mat_deferred.borrow_mut()),
             in_progress: std::mem::take(&mut *self.mat_in_progress.borrow_mut()),
+            pending: std::mem::take(&mut *self.mat_pending.borrow_mut()),
             pending_proto: self.pending_proto.replace(None),
             proto_taken: self.proto_taken.replace(false),
         }
@@ -5130,6 +5160,7 @@ impl Js {
         self.mat_closure_depth.set(s.depth);
         *self.mat_deferred.borrow_mut() = s.deferred;
         *self.mat_in_progress.borrow_mut() = s.in_progress;
+        *self.mat_pending.borrow_mut() = s.pending;
         self.pending_proto.set(s.pending_proto);
         self.proto_taken.set(s.proto_taken);
     }
@@ -6533,46 +6564,56 @@ enum Found {
     Unknown,
 }
 
+/// What `lookup_prop_chain` finds: a property (or `Unknown`, or `Missing`
+/// past a null prototype), or no such property down to an intrinsic
+/// prototype (Object.prototype; of a function, Function.prototype too) that
+/// does not have it in a fresh realm, which is `Missing` while those are
+/// pristine (see `Js::lookup_prop`).
+enum Chain {
+    Found(Found),
+    MissingPastIntrinsic { function: bool },
+}
+
 /// `[[Get]]`'s lookup of `k` starting at heap object `addr`: own property,
-/// then up the prototype chain.
-fn lookup_prop(heap: &Heap, addr: usize, k: &str) -> Found {
+/// then up the prototype chain (see `Js::lookup_prop`).
+fn lookup_prop_chain(heap: &Heap, addr: usize, k: &str) -> Chain {
     let mut cur = addr;
     for _ in 0..10_000 {
         let o = &heap[&cur];
         if matches!(o, HeapObj::Closure { known: false, .. }) {
-            return Found::Unknown;
+            return Chain::Found(Found::Unknown);
         }
         if let Some(p) = o.own(k) {
-            return match &p.val {
+            return Chain::Found(match &p.val {
                 PVal::Data(v) => Found::Data(v.clone()),
                 PVal::Accessor { get, set } => Found::Accessor { get: get.clone(), set: set.clone() },
-            };
+            });
         }
         let proto = match o {
             HeapObj::Object { proto, .. } => match proto {
                 Abs::Undef => {
-                    return if is_object_proto_member(k) { Found::Unknown } else { Found::Missing };
+                    return if is_object_proto_member(k) { Chain::Found(Found::Unknown) } else { Chain::MissingPastIntrinsic { function: false } };
                 }
                 p => p,
             },
             HeapObj::Closure { proto, .. } => match proto {
                 Abs::Undef => {
                     return if is_function_own_or_proto_member(k) || is_object_proto_member(k) {
-                        Found::Unknown
+                        Chain::Found(Found::Unknown)
                     } else {
-                        Found::Missing
+                        Chain::MissingPastIntrinsic { function: true }
                     };
                 }
                 p => p,
             },
             HeapObj::Array(elems) => {
-                return if k == "length" {
+                return Chain::Found(if k == "length" {
                     Found::Data(Abs::Num(JsNum::int(elems.len() as i64)))
                 } else {
                     Found::Unknown
-                };
+                });
             }
-            HeapObj::Builtin { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => return Found::Unknown,
+            HeapObj::Builtin { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => return Chain::Found(Found::Unknown),
             // `%GeneratorPrototype%` (next/return/throw, served by `GetProp`),
             // `%IteratorPrototype%` (its helpers) and `Object.prototype`.
             HeapObj::Generator { .. } => {
@@ -6581,14 +6622,14 @@ fn lookup_prop(heap: &Heap, addr: usize, k: &str) -> Found {
                     "next" | "return" | "throw" | "map" | "filter" | "take" | "drop" | "flatMap" | "reduce"
                         | "toArray" | "forEach" | "some" | "every" | "find" | "constructor"
                 );
-                return if iterator_helper || is_object_proto_member(k) { Found::Unknown } else { Found::Missing };
+                return if iterator_helper || is_object_proto_member(k) { Chain::Found(Found::Unknown) } else { Chain::MissingPastIntrinsic { function: false } };
             }
         };
         match proto {
-            Abs::Null => return Found::Missing,
+            Abs::Null => return Chain::Found(Found::Missing),
             Abs::Ref(p) => cur = *p,
             // A prototype that escaped is a runtime object: unknown here.
-            Abs::Dyn(_) => return Found::Unknown,
+            Abs::Dyn(_) => return Chain::Found(Found::Unknown),
             other => panic!("malformed [[Prototype]] {other:?}"),
         }
     }
@@ -6598,13 +6639,15 @@ fn lookup_prop(heap: &Heap, addr: usize, k: &str) -> Found {
 /// Does `[[Set]]` of `k` on heap object `addr` resolve without running code or
 /// consulting an unmodeled intrinsic? True when `k` is an own writable data
 /// property, or is absent all the way up a modeled chain (or shadows a
-/// writable data member of an intrinsic prototype, or of a runtime one known
-/// to be an ordinary function as made: `ordinary`, see
-/// `facts::Info::ordinary`), so the assignment just updates or creates an
-/// own data property. False for an accessor (a setter runs), a read-only
-/// property, `__proto__`, a function's `name`/`length` and
-/// `Function.prototype`'s `caller`/`arguments`.
-fn set_resolves_statically(heap: &Heap, addr: usize, k: &str, ordinary: &dyn Fn(&RExpr) -> bool) -> bool {
+/// writable data member of an intrinsic prototype while the intrinsic
+/// prototypes are the standard ones, `intrinsics_pristine` (given whether
+/// the object is a function), or of a runtime one known to be an ordinary
+/// function as made: `ordinary`, see `facts::Info::ordinary`), so the
+/// assignment just updates or creates an own data property. False for an
+/// accessor (a setter runs), a read-only property, `__proto__`, a
+/// function's `name`/`length` and `Function.prototype`'s
+/// `caller`/`arguments`.
+fn set_resolves_statically(heap: &Heap, addr: usize, k: &str, ordinary: &dyn Fn(&RExpr) -> bool, intrinsics_pristine: &dyn Fn(bool) -> bool) -> bool {
     if k == "__proto__" {
         return false;
     }
@@ -6637,8 +6680,10 @@ fn set_resolves_statically(heap: &Heap, addr: usize, k: &str, ordinary: &dyn Fn(
         match proto {
             // The intrinsic prototypes' members (other than `__proto__`, and
             // `Function.prototype`'s above) are writable data properties, so
-            // an assignment shadows them.
-            Abs::Undef | Abs::Null => return true,
+            // an assignment shadows them (while they are the standard ones:
+            // no setter added).
+            Abs::Undef => return intrinsics_pristine(matches!(o, HeapObj::Closure { .. })),
+            Abs::Null => return true,
             Abs::Ref(p) => cur = *p,
             Abs::Dyn(e) => return ordinary(e) && !matches!(k, "name" | "length" | "caller" | "arguments"),
             other => panic!("malformed [[Prototype]] {other:?}"),
@@ -8598,7 +8643,7 @@ impl Js {
                             let b = s.alloc(HeapObj::Builtin { kind: format!("Generator.prototype.{k}"), data: vec![].into() });
                             return self.push(s, Abs::Ref(b));
                         }
-                        HeapObj::Generator { .. } => match lookup_prop(&s.heap, addr, k) {
+                        HeapObj::Generator { .. } => match self.lookup_prop(&s.heap, addr, k) {
                             Found::Missing => return self.push(s, Abs::Undef),
                             _ => true,
                         },
@@ -8689,7 +8734,8 @@ impl Js {
                             let flag = |c: char| Abs::Bool(flags.contains(c));
                             let v = match k.as_str() {
                                 "lastIndex" => Some(data[2].clone()),
-                                "source" => Some(Abs::Str(if src.is_empty() { "(?:)".into() } else { src.clone() })),
+                                // (EscapeRegExpPattern: what a literal of it has.)
+                                "source" => Some(Abs::Str(regex_literal_source(src))),
                                 "flags" => Some(Abs::Str("dgimsuvy".chars().filter(|c| flags.contains(*c)).collect())),
                                 "global" => Some(flag('g')),
                                 "ignoreCase" => Some(flag('i')),
@@ -8762,7 +8808,7 @@ impl Js {
                         // makes the object escape so the read happens at
                         // runtime.
                         HeapObj::Object { .. } | HeapObj::Closure { .. } => {
-                            match lookup_prop(&s.heap, addr, k) {
+                            match self.lookup_prop(&s.heap, addr, k) {
                                 Found::Unknown => {
                                     // (Read from React's `Component`, as it
                                     // defines it.)
@@ -8900,7 +8946,7 @@ impl Js {
                 if let Abs::Ref(addr) = &o {
                     let addr = *addr;
                     if matches!(&s.heap[&addr], HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }) {
-                        if let Found::Accessor { set, .. } = lookup_prop(&s.heap, addr, k) {
+                        if let Found::Accessor { set, .. } = self.lookup_prop(&s.heap, addr, k) {
                             let strict = self.fn_strict[s.top().func];
                             if set != Abs::Undef {
                                 s.top_mut().ostack.push(set);
@@ -8922,7 +8968,7 @@ impl Js {
                                 if k == "prototype" {
                                     self.ensure_prototype(s, addr);
                                 }
-                                set_resolves_statically(&s.heap, addr, k, &|e| self.ordinary_value(e) || self.react_data_proto(s, e))
+                                set_resolves_statically(&s.heap, addr, k, &|e| self.ordinary_value(e) || self.react_data_proto(s, e), &|f| self.intrinsic_protos_pristine(f))
                             } =>
                     {
                         let v = self.emit_if_maythrow(s, pc, 0, v, out);
@@ -9872,7 +9918,7 @@ impl Js {
                             if k == "prototype" {
                                 self.ensure_prototype(s, *addr);
                             }
-                            let present = match lookup_prop(&s.heap, *addr, k) {
+                            let present = match self.lookup_prop(&s.heap, *addr, k) {
                                 Found::Data(_) | Found::Accessor { .. } => Some(true),
                                 Found::Missing => Some(false),
                                 // On an intrinsic prototype: present (those
@@ -11250,7 +11296,7 @@ impl Js {
                 let (rx, ry) = (self.choice_read(s, *x, k)?, self.choice_read(s, *y, k)?);
                 Some(ChoiceRead::Pick(cond.clone(), Box::new(rx), Box::new(ry)))
             }
-            HeapObj::Object { .. } => match lookup_prop(&s.heap, addr, k) {
+            HeapObj::Object { .. } => match self.lookup_prop(&s.heap, addr, k) {
                 Found::Data(v) => Some(ChoiceRead::Val(v)),
                 Found::Missing => Some(ChoiceRead::Val(Abs::Undef)),
                 _ => None,
@@ -13048,7 +13094,7 @@ impl Js {
     /// caller must residualize (or, in the loop probe, treat as dynamic).
     fn get_prop_opt(&self, s: &State, o: &Abs, k: &str) -> Option<Abs> {
         match o {
-            Abs::Ref(addr) => match lookup_prop(&s.heap, *addr, k) {
+            Abs::Ref(addr) => match self.lookup_prop(&s.heap, *addr, k) {
                 Found::Data(v) => Some(v),
                 Found::Missing => Some(Abs::Undef),
                 // (An array's key that is no index, nor its own, nor a member
@@ -13109,7 +13155,7 @@ impl Js {
             (HeapObj::Builtin { kind, .. }, Abs::Num(n)) if kind == "TypedArray" => {
                 self.ta_get(&s.heap, addr, *n).expect("index_is_static admits only modeled typed arrays")
             }
-            (HeapObj::Object { .. }, Abs::Str(k)) => match lookup_prop(&s.heap, addr, k) {
+            (HeapObj::Object { .. }, Abs::Str(k)) => match self.lookup_prop(&s.heap, addr, k) {
                 Found::Data(v) => v,
                 Found::Missing => Abs::Undef,
                 // `index_is_static` admits only data properties and misses.
@@ -13169,8 +13215,8 @@ impl Js {
                     // then: not folded).
                     // (Both conversions must resolve to `Object.prototype`'s.)
                     HeapObj::Object { .. }
-                        if matches!(lookup_prop(&s.heap, *addr, "toString"), Found::Unknown)
-                            && matches!(lookup_prop(&s.heap, *addr, "valueOf"), Found::Unknown) =>
+                        if matches!(self.lookup_prop(&s.heap, *addr, "toString"), Found::Unknown)
+                            && matches!(self.lookup_prop(&s.heap, *addr, "valueOf"), Found::Unknown) =>
                     {
                         match &s.heap[addr] {
                             HeapObj::Object { class: ObjClass::Arguments { .. }, .. } => "[object Arguments]".to_string(),
@@ -13308,7 +13354,7 @@ impl Js {
                 // Any number reads a typed array statically (an element, or
                 // `undefined`), while its buffer is modeled.
                 (HeapObj::Builtin { kind, .. }, Abs::Num(_)) if kind == "TypedArray" => ta_view(&s.heap, *addr).is_some(),
-                (o @ HeapObj::Object { .. }, Abs::Str(k)) => matches!(lookup_prop(&s.heap, *addr, k), Found::Data(_) | Found::Missing) && o.own(k).map_or(true, |p| matches!(p.val, PVal::Data(_))),
+                (o @ HeapObj::Object { .. }, Abs::Str(k)) => matches!(self.lookup_prop(&s.heap, *addr, k), Found::Data(_) | Found::Missing) && o.own(k).map_or(true, |p| matches!(p.val, PVal::Data(_))),
                 _ => false,
             },
             _ => true, // primitive/dynamic bases residualize purely
@@ -15135,7 +15181,7 @@ impl Js {
         match c {
             Abs::Ref(caddr) if matches!(&s.heap[caddr], HeapObj::Closure { .. }) => {
                 self.ensure_prototype(s, *caddr);
-                let Found::Data(Abs::Ref(p)) = lookup_prop(&s.heap, *caddr, "prototype") else {
+                let Found::Data(Abs::Ref(p)) = self.lookup_prop(&s.heap, *caddr, "prototype") else {
                     return None; // a non-object `prototype` throws at runtime
                 };
                 let (protos, _) = chain(s, o)?;
@@ -15275,7 +15321,7 @@ impl Js {
                 }
                 // `Object.assign` assigns (setters on the target run): only
                 // when every key assigns plainly.
-                if !all.iter().all(|(k, _)| set_resolves_statically(&s.heap, t, k, &|e| self.ordinary_value(e) || self.react_data_proto(s, e))) {
+                if !all.iter().all(|(k, _)| set_resolves_statically(&s.heap, t, k, &|e| self.ordinary_value(e) || self.react_data_proto(s, e), &|f| self.intrinsic_protos_pristine(f))) {
                     return None;
                 }
                 for (k, v) in all {
@@ -15927,7 +15973,7 @@ impl Js {
                         stack.pop();
                     }
                     o @ HeapObj::Object { props, .. } => {
-                        if !matches!(lookup_prop(&s.heap, *a, "toJSON"), Found::Missing) {
+                        if !matches!(self.lookup_prop(&s.heap, *a, "toJSON"), Found::Missing) {
                             return None;
                         }
                         let _ = o;
@@ -16402,7 +16448,7 @@ impl Js {
                     }
                     FnKind::Normal | FnKind::ClassCtor { derived: false } => {
                         self.ensure_prototype(s, ntaddr);
-                        let proto = match lookup_prop(&s.heap, ntaddr, "prototype") {
+                        let proto = match self.lookup_prop(&s.heap, ntaddr, "prototype") {
                             Found::Data(p @ (Abs::Ref(_) | Abs::Dyn(_))) => p,
                             Found::Unknown => {
                                 let mut escaped = std::collections::HashSet::new();
@@ -16624,7 +16670,7 @@ impl Js {
                 HeapObj::Array(elems) => elems.iter().any(|e| matches!(e, Abs::Ref(a) if rec(s, *a, seen))),
                 HeapObj::Object { .. } | HeapObj::Closure { .. } => ["valueOf", "toString"]
                     .iter()
-                    .any(|k| matches!(lookup_prop(&s.heap, addr, k), Found::Data(_) | Found::Accessor { .. })),
+                    .any(|k| matches!(lookup_prop_chain(&s.heap, addr, k), Chain::Found(Found::Data(_) | Found::Accessor { .. }))),
                 _ => false,
             }
         }
@@ -16692,7 +16738,7 @@ impl Js {
                         if matches!(self.fn_kinds[*fid], FnKind::Normal | FnKind::ClassCtor { derived: false }) {
                             let fid = *fid;
                             self.ensure_prototype(s, addr);
-                            let proto = match lookup_prop(&s.heap, addr, "prototype") {
+                            let proto = match self.lookup_prop(&s.heap, addr, "prototype") {
                                 Found::Data(p @ (Abs::Ref(_) | Abs::Dyn(_))) => p,
                                 // A function whose properties are not known
                                 // here: its runtime `prototype`, read now.
@@ -17269,7 +17315,9 @@ impl Js {
                 }
                 let dst = self.escape_var(*addr);
                 seen.insert(*addr, dst);
+                self.mat_pending.borrow_mut().insert(*addr);
                 self.mat_obj(dst, *addr, heap, shells, fills, seen);
+                self.mat_pending.borrow_mut().remove(addr);
                 RExpr::Var(dst)
             }
             _ => v.to_rexpr(),
@@ -17726,11 +17774,23 @@ impl Js {
                 if o.is_plain_object() {
                     shells.push(Op::NewObject { dst, fields: vec![] });
                 } else {
-                    // The prototype's shell exists before this one's (chains
-                    // are acyclic), so `Object.create` can name it.
+                    // The prototype's shell is made before this one's
+                    // (chains are acyclic), so `Object.create` can name it;
+                    // unless its making is still under way (what it reaches,
+                    // a function's captures, reached this object): then this
+                    // one is made plain and given its prototype first thing
+                    // in the fills (which follow every shell).
                     let proto_r = self.mat_value(proto, heap, shells, fills, seen);
-                    shells.push(self.object_shell(dst, proto, proto_r));
+                    let pending = matches!(proto, Abs::Ref(p) if self.mat_pending.borrow().contains(p));
+                    if pending {
+                        shells.push(Op::NewObject { dst, fields: vec![] });
+                        let set = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "setPrototypeOf".to_string());
+                        fills.push(Op::Eval { dst: self.aux_var(53, addr, 0), expr: RExpr::Call(Box::new(set), vec![RExpr::Var(dst), proto_r]) });
+                    } else {
+                        shells.push(self.object_shell(dst, proto, proto_r));
+                    }
                 }
+                self.mat_pending.borrow_mut().remove(&addr);
                 self.mat_contents(dst, addr, heap, shells, fills, seen);
             }
             HeapObj::Array(_) => {
@@ -17801,6 +17861,7 @@ impl Js {
                 };
                 if let Some(p) = reserved {
                     seen.insert(p, self.escape_var(p));
+                    self.mat_pending.borrow_mut().insert(p);
                 }
                 // (What the captures' objects hold waits until this function
                 // exists: see `mat_contents`.)
@@ -17882,6 +17943,7 @@ impl Js {
                             self.proto_taken.set(true);
                         }
                         shells.push(Op::Eval { dst: pvar, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(dst)), key: "prototype".into(), kind: 0 } });
+                        self.mat_pending.borrow_mut().remove(&p);
                         for (obj_addr, var, skip_key) in [(addr, dst, "prototype"), (p, pvar, "constructor")] {
                             let mut o2 = heap[&obj_addr].clone();
                             if let HeapObj::Object { props, .. } | HeapObj::Closure { props, .. } = &mut o2 {

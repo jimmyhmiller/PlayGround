@@ -575,9 +575,10 @@ pub fn info_of(e: &RExpr, lookup: Lookup, typed_fns: &[&str]) -> Info {
             }
             Info { lo: Bound::incl(min_len(o, lookup, typed_fns)), nan: false, ..Info::of_types(T_NUM) }
         }
-        RExpr::New(..) | RExpr::ArrayLit(_) | RExpr::ObjectLit(_) | RExpr::RegexLit(..) => {
-            Info { truthy: Some(true), ..Info::of_types(T_OBJ) }
-        }
+        RExpr::ArrayLit(_) | RExpr::ObjectLit(_) | RExpr::RegexLit(..) => Info { truthy: Some(true), ..Info::of_types(T_OBJ) },
+        // (`new` gives an object, which may be callable: `new Proxy(f, h)`,
+        // `new Function(..)`, a constructor that returns a function.)
+        RExpr::New(..) => Info { truthy: Some(true), ..Info::of_types(T_OBJ | T_FUNC) },
         RExpr::FnRef { .. } | RExpr::NewFn { .. } | RExpr::ClassSrc { .. } => Info { truthy: Some(true), ..Info::of_types(T_FUNC) },
         _ => Info::top(),
     }

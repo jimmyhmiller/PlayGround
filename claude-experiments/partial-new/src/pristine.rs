@@ -1,23 +1,23 @@
-//! Which built-ins a residual program may replace at runtime.
+//! Which built-ins a residual program visibly replaces at runtime.
 //!
 //! The specializer assumes the standard built-ins (`String`, `Math`,
 //! `Array.prototype.map`, ...) are what they are in a fresh realm, the way
-//! Prepack does, unless the program itself writes them. The program's runtime
-//! writes are exactly the residual program's writes, so this module scans a
-//! finished residual for them:
+//! Prepack does. It gives that up only for a built-in the residual program
+//! visibly writes; there is no attempt to prove the program writes none. A
+//! write counts when its target is evidently a built-in or the global object:
 //!
 //! - an assignment to a global variable that names a built-in;
-//! - a property write, delete or definition whose target is a built-in (a
-//!   global built-in, the global object, or anything reached from one, such as
-//!   `Array.prototype`), which makes that built-in's root name written (and,
-//!   on the global object, the key);
-//! - a write whose target is not provably a fresh object of the residual's
-//!   own making, with a static key naming a built-in global (the target could
-//!   be the global object);
-//! - a write with a computed key to such a target: it could write any name
-//!   on the global object ("wild");
-//! - a prototype change of a built-in (of any other object, the global one
-//!   included, it rebinds no built-in).
+//! - a property write, delete or definition (`Object.defineProperty`,
+//!   `Object.assign`, `Reflect.set`, ...) or a `push` whose target is a
+//!   built-in reached by name (`Array.prototype.x = ..`, also through a
+//!   variable holding one), which makes that built-in's root name written;
+//! - a write to the global object (`globalThis.Math = ..`) of a key naming a
+//!   built-in, or of a computed key ("wild": any of them);
+//! - a prototype change of a built-in.
+//!
+//! A write to anything else (a parameter, a call's result, a property of
+//! one) is taken to change no built-in, even if at runtime that value were
+//! one (monkey patching through an alias is not looked for).
 //!
 //! The driver re-specializes with the written names (all of them, when wild)
 //! treated as unknown runtime values until no assumption conflicts.
@@ -56,8 +56,8 @@ pub struct Writes {
     /// Built-in names written (a global variable, a property of the global
     /// object, or anything under a built-in's root).
     pub names: BTreeSet<String>,
-    /// A computed-key write to a target that could be the global object or a
-    /// built-in: any built-in may have changed.
+    /// A computed-key write to the global object: any built-in may have
+    /// changed.
     pub wild: bool,
     /// The static keys written to targets not known fresh (see
     /// `Js::react_check_methods`).
@@ -245,7 +245,7 @@ fn classify(e: &RExpr, cx: &Ctx, depth: usize) -> Target {
         }
         RExpr::Global(g) => {
             let head: String = g.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect();
-            if GLOBAL_OBJECT_NAMES.contains(&head.as_str()) {
+            if GLOBAL_OBJECT_NAMES.contains(&head.as_str()) && head.len() == g.len() {
                 Target::Builtin { root: head, global_object: true }
             } else if BUILTIN_GLOBALS.contains(&head.as_str()) {
                 Target::Builtin { root: head, global_object: false }
@@ -257,6 +257,7 @@ fn classify(e: &RExpr, cx: &Ctx, depth: usize) -> Target {
             Target::Builtin { root: _, global_object: true } => {
                 // A property of the global object: a built-in if its key names one.
                 match e {
+                    RExpr::Get(_, k) if GLOBAL_OBJECT_NAMES.contains(&k.as_str()) => Target::Builtin { root: k.clone(), global_object: true },
                     RExpr::Get(_, k) if tracked(k) => Target::Builtin { root: k.clone(), global_object: false },
                     _ => Target::Unknown,
                 }
@@ -327,14 +328,8 @@ fn write(target: &RExpr, key: Option<&str>, cx: &Ctx, w: &mut Writes) {
         Target::Builtin { root, global_object: false } => {
             w.names.insert(root);
         }
-        Target::Unknown => match key {
-            Some(k) => {
-                if tracked(k) {
-                    w.names.insert(k.to_string());
-                }
-            }
-            None => w.wild = true,
-        },
+        // (No evidence it is a built-in: taken to be none.)
+        Target::Unknown => {}
     }
 }
 
@@ -385,8 +380,12 @@ fn scan_program(prog: &Program<Op, Cond>, cx: &Ctx, w: &mut Writes) {
                     scan_expr(index, cx, w);
                 }
                 Op::PushOp { arr, val } => {
-                    // `arr.push(v)` writes indices and `length`, never a
-                    // built-in's name.
+                    // (`push` on a built-in, `Array.prototype.push(v)`, writes
+                    // it; on anything else, indices and `length`, never a
+                    // built-in's name.)
+                    if let Target::Builtin { root, global_object: false } = classify(arr, cx, 0) {
+                        w.names.insert(root);
+                    }
                     scan_expr(arr, cx, w);
                     scan_expr(val, cx, w);
                 }
