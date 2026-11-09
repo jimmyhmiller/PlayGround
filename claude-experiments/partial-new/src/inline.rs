@@ -443,7 +443,54 @@ fn inline_program(
 /// why a merely numeric operand does not qualify.
 pub fn drop_number_coercions(prog: &mut Program<Op, Cond>, keep: &HashSet<usize>) {
     let num = number_vars(prog, keep);
-    rewrite_program(prog, &num);
+    let int = int32_vars(prog, keep, &num);
+    rewrite_program(prog, &num, &int);
+}
+
+/// The variables of `prog` that certainly hold 32-bit integers (every
+/// definition an int32 expression, given the rest: the greatest fixpoint,
+/// as for `number_vars`).
+fn int32_vars(prog: &Program<Op, Cond>, keep: &HashSet<usize>, num: &HashSet<usize>) -> HashSet<usize> {
+    let mut defs: HashMap<usize, Vec<Option<RExpr>>> = HashMap::new();
+    collect_defs(prog, &mut defs);
+    let mut int: HashSet<usize> = defs
+        .iter()
+        .filter(|(v, ds)| !keep.contains(v) && ds.iter().all(|d| d.is_some()))
+        .map(|(v, _)| *v)
+        .collect();
+    loop {
+        let drop: Vec<usize> = int.iter().copied().filter(|v| defs[v].iter().any(|d| !is_int32(d.as_ref().unwrap(), num, &int))).collect();
+        if drop.is_empty() {
+            break;
+        }
+        for v in drop {
+            int.remove(&v);
+        }
+    }
+    int
+}
+
+/// Is `e` certainly a 32-bit integer (when it evaluates without throwing):
+/// an integer literal in range (not `-0`), a bitwise operator's result with
+/// a Number operand (with two BigInts it is a BigInt; mixing throws), or
+/// such a variable?
+fn is_int32(e: &RExpr, num: &HashSet<usize>, int: &HashSet<usize>) -> bool {
+    use crate::js::Bop;
+    match e {
+        RExpr::Num(n) => {
+            let f = n.f();
+            f.fract() == 0.0 && f >= -2147483648.0 && f <= 2147483647.0 && !(f == 0.0 && f.is_sign_negative())
+        }
+        RExpr::Var(v) => int.contains(v),
+        RExpr::Bin(Bop::BitOr | Bop::BitAnd | Bop::BitXor | Bop::Shl | Bop::Shr, a, b) => {
+            is_number(a, num) || is_number(b, num) || is_int32(a, num, int) || is_int32(b, num, int)
+        }
+        RExpr::Opaque(op, xs) => match (op.as_str(), xs.as_slice()) {
+            ("?:", [_, a, b]) => is_int32(a, num, int) && is_int32(b, num, int),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// The variables of `prog` that certainly hold Numbers (see
@@ -560,9 +607,18 @@ pub fn is_number(e: &RExpr, num: &HashSet<usize>) -> bool {
     }
 }
 
-fn rewrite(e: &mut RExpr, num: &HashSet<usize>) {
+fn rewrite(e: &mut RExpr, num: &HashSet<usize>, int: &HashSet<usize>) {
     use crate::js::Bop;
-    for_each_child_mut(e, &mut |c| rewrite(c, num));
+    for_each_child_mut(e, &mut |c| rewrite(c, num, int));
+    // `e | 0` (ToInt32) of a 32-bit integer is `e`.
+    if let RExpr::Bin(Bop::BitOr, a, b) = e {
+        let zero = |x: &RExpr| matches!(x, RExpr::Num(n) if n.f() == 0.0);
+        if zero(b) && is_int32(a, num, int) {
+            *e = std::mem::replace(&mut **a, RExpr::Undef);
+        } else if zero(a) && is_int32(b, num, int) {
+            *e = std::mem::replace(&mut **b, RExpr::Undef);
+        }
+    }
     if let RExpr::Bin(Bop::Sub, a, b) = e {
         if matches!(&**b, RExpr::Num(n) if n.f() == 0.0 && !n.f().is_sign_negative()) && is_number(a, num) {
             *e = std::mem::replace(&mut **a, RExpr::Undef);
@@ -616,22 +672,22 @@ fn for_each_child_mut(e: &mut RExpr, f: &mut dyn FnMut(&mut RExpr)) {
     }
 }
 
-fn rewrite_program(prog: &mut Program<Op, Cond>, num: &HashSet<usize>) {
+fn rewrite_program(prog: &mut Program<Op, Cond>, num: &HashSet<usize>, int: &HashSet<usize>) {
     for b in &mut prog.blocks {
         for op in b.ops.iter_mut() {
             if let Op::Try { body, catch_body, finally_body, .. } = op {
-                rewrite_program(body, num);
-                rewrite_program(catch_body, num);
+                rewrite_program(body, num, int);
+                rewrite_program(catch_body, num, int);
                 if let Some(f) = finally_body {
-                    rewrite_program(f, num);
+                    rewrite_program(f, num, int);
                 }
             }
             for e in op_exprs_mut(op) {
-                rewrite(e, num);
+                rewrite(e, num, int);
             }
         }
         if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &mut b.term {
-            rewrite(e, num);
+            rewrite(e, num, int);
         }
     }
 }

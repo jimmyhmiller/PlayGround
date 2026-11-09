@@ -4419,21 +4419,65 @@ impl Js {
         // STATIC at a control-flow join it must stay SPLIT (polyvariant) rather
         // than merge to one dynamic variable, or the dispatch (`a[slot]`) could
         // never fold and the interpreter never compiles away. Computed coarsely:
-        // a `Load(slot)` immediately preceding a `GetIndex` (the direct `a[slot]`
-        // shape). Missing a computed index (`a[slot+1]`) only forgoes a fold, so
-        // the approximation is safe.
+        // the slots an index (of a read `a[i]` or a write `a[i] = v`) is
+        // computed from by arithmetic within a straight-line run: `a[slot]`,
+        // and an asm.js heap address `H[(base + pc) << 2 >> 2]`. (A stack
+        // simulation that forgets at a leader and at any instruction it does
+        // not follow: missing an index only forgoes a fold, so the
+        // approximation is safe.)
         let drives_dispatch: Vec<Vec<bool>> = (0..program.len())
             .map(|fid| {
                 let lo = entries[fid];
                 let hi = entries.get(fid + 1).copied().unwrap_or(code.len());
                 let mut dd = vec![false; nslots[fid]];
-                for pc in (lo + 1)..hi {
-                    if matches!(code[pc], Instr::GetIndex) {
-                        if let Instr::Load(slot) = code[pc - 1] {
-                            if slot < dd.len() {
-                                dd[slot] = true;
-                            }
+                // (Each entry: the slots its value is computed from, or
+                // `None` for a value not so computed.)
+                let mut stack: Vec<Option<Vec<usize>>> = Vec::new();
+                let pop = |st: &mut Vec<Option<Vec<usize>>>| st.pop().flatten();
+                for pc in lo..hi {
+                    if leaders[pc] {
+                        stack.clear();
+                    }
+                    match &code[pc] {
+                        Instr::Load(slot) => stack.push(Some(vec![*slot])),
+                        Instr::PushNum(_) => stack.push(Some(Vec::new())),
+                        Instr::Dup => {
+                            let top = stack.last().cloned().flatten();
+                            stack.push(top);
                         }
+                        Instr::Bin(_) => {
+                            let (b, a) = (stack.pop(), stack.pop());
+                            stack.push(match (a.flatten(), b.flatten()) {
+                                (Some(mut x), Some(y)) => {
+                                    x.extend(y);
+                                    Some(x)
+                                }
+                                _ => None,
+                            });
+                        }
+                        Instr::GetIndex => {
+                            if let Some(slots) = pop(&mut stack) {
+                                for sl in slots {
+                                    if sl < dd.len() {
+                                        dd[sl] = true;
+                                    }
+                                }
+                            }
+                            stack.pop();
+                            stack.push(None);
+                        }
+                        Instr::SetIndexOp => {
+                            stack.pop();
+                            if let Some(slots) = pop(&mut stack) {
+                                for sl in slots {
+                                    if sl < dd.len() {
+                                        dd[sl] = true;
+                                    }
+                                }
+                            }
+                            stack.pop();
+                        }
+                        _ => stack.clear(),
                     }
                 }
                 dd
@@ -6914,6 +6958,14 @@ impl Js {
             (Str(x), Str(y)) if op == Bop::Ne => Bool(x != y),
             (Bool(x), Bool(y)) if op == Bop::Eq => Bool(x == y),
             (Bool(x), Bool(y)) if op == Bop::Ne => Bool(x != y),
+            // (`e | 0` of an `e` already a 32-bit integer, a bitwise
+            // operator's result: `e`. asm.js coerces each value so.)
+            (Dyn(RExpr::Bin(Bop::BitOr | Bop::BitAnd | Bop::BitXor | Bop::Shl | Bop::Shr, _, _)), Num(z))
+            | (Num(z), Dyn(RExpr::Bin(Bop::BitOr | Bop::BitAnd | Bop::BitXor | Bop::Shl | Bop::Shr, _, _)))
+                if op == Bop::BitOr && z.f() == 0.0 =>
+            {
+                if a.is_dynamic() { a.clone() } else { b.clone() }
+            }
             // Any dynamic operand: residualize. (Static prims convert to literals.)
             _ if a.is_dynamic() || b.is_dynamic() => {
                 Dyn(RExpr::Bin(op, Box::new(a.to_rexpr()), Box::new(b.to_rexpr())))
@@ -9700,6 +9752,12 @@ impl Js {
                     // `global.__optimize`: the intrinsic the environment
                     // defines (a data property of the global object).
                     if self.intrinsics.contains(&k.as_str()) {
+                        return self.push(s, Abs::Dyn(RExpr::Global(k.clone())));
+                    }
+                    // A standard global the program does not write
+                    // (`stdlib.Math` of an asm.js module given `globalThis`):
+                    // that global.
+                    if crate::pristine::BUILTIN_GLOBALS.contains(&k.as_str()) && crate::pristine::tracked(k) && self.pristine(k) {
                         return self.push(s, Abs::Dyn(RExpr::Global(k.clone())));
                     }
                 }
@@ -21734,6 +21792,15 @@ impl Js {
             }
             for slot in 0..ns.frames[fi].locals.len() {
                 if matches!(ns.frames[fi].locals[slot], Abs::Ref(_)) && !slots.contains(&slot) {
+                    // (The final cell of a captured variable: no code writes
+                    // it, and it stays modeled when it escapes; reads of it
+                    // keep folding to its value, an asm.js module's heap
+                    // view among them.)
+                    if let Abs::Ref(id) = ns.frames[fi].locals[slot] {
+                        if matches!(ns.heap.get(&id), Some(HeapObj::Object { class: ObjClass::FinalCell { .. }, .. })) {
+                            continue;
+                        }
+                    }
                     if !disable_inv && invariant.get(slot).copied().unwrap_or(false) {
                         let id = match ns.frames[fi].locals[slot] {
                             Abs::Ref(id) => id,
