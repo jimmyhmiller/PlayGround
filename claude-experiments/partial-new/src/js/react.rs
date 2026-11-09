@@ -123,6 +123,9 @@ const NEW: &str = "__pe_react_new";
 const INVOKE: &str = "__pe_react_invoke";
 const TRACK: &str = "__pe_react_track";
 const FIRST_RENDER: &str = "__pe_react_first_render";
+const GUARD_NOW: &str = "__pe_react_guard_now";
+const IS_NODE: &str = "__pe_react_is_node";
+const SAME_COMPONENT: &str = "__pe_react_same_component";
 
 /// The module names `require` gives React's module for.
 const NAMES: &[&str] = &["react", "React"];
@@ -239,7 +242,7 @@ impl Js {
 impl React {
     pub(super) fn new(names: &[String]) -> React {
         let mut model = HashMap::new();
-        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT, MOUNT, COMPONENT, SET_STATE, FORCE_UPDATE, NEW, INVOKE, TRACK, FIRST_RENDER] {
+        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT, MOUNT, COMPONENT, SET_STATE, FORCE_UPDATE, NEW, INVOKE, TRACK, FIRST_RENDER, GUARD_NOW, SAME_COMPONENT, IS_NODE] {
             let fid = names.iter().position(|m| m == n).unwrap_or_else(|| panic!("--react: the model function `{n}` (react_model.js) is not in the program"));
             model.insert(n, fid);
         }
@@ -281,6 +284,13 @@ impl React {
         self.first_render.borrow_mut().clear();
         self.again.set(false);
     }
+}
+
+/// Whether a value of kind `kind` may be a side of a choice
+/// (`HeapObj::Choice`, made where two paths meet): an element, which
+/// nothing changes once made.
+pub(super) fn is_choice_side(kind: &str) -> bool {
+    kind == ELEMENT
 }
 
 /// Whether what is known of a handle of kind `kind` beyond its runtime
@@ -691,6 +701,23 @@ impl Js {
                     Js::is_element(&s.heap, args.first())
                         || matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Array(_) | HeapObj::Choice { .. }))),
                 ),
+                SAME_COMPONENT => Abs::Bool(match args.first() {
+                    Some(Abs::Ref(x)) => match s.heap.get(x).cloned() {
+                        Some(HeapObj::Choice { a, b, .. }) => {
+                            let key = |v: &Abs| match v {
+                                Abs::Ref(e) => match s.heap.get(e) {
+                                    Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => Some(data[E_KEY].clone()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let (ca, cb) = (self.element_component(s, &a), self.element_component(s, &b));
+                            ca.is_some() && ca == cb && key(&a).is_some() && key(&a) == key(&b)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                }),
                 // A choice (an `if`-converted `c ? x : y`): its condition, then
                 // the side chosen, each rendered on its own path.
                 IS_CHOICE => Abs::Bool(matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Choice { .. })))),
@@ -719,15 +746,27 @@ impl Js {
                             other => format!("{other:?}"),
                         };
                         eprintln!("[REACT] inlinable={r} type={:?} ({ty})", args.first().and_then(|e| self.element_component(s, e)).map(|f| &self.names[f]));
+                        if !r {
+                            if let Some(Abs::Ref(e)) = args.first() {
+                                if let Some(HeapObj::Builtin { data, .. }) = s.heap.get(e) {
+                                    if let Abs::Dyn(RExpr::Var(v)) = &data[E_TYPE] {
+                                        eprintln!("[REACT]   type facts: {:?}; key {:?} ref {:?} props_known {:?}", s.facts.get(v).map(|i| (i.types, i.callee.as_ref().map(|k| (k.fid, k.object.clone())))), data[E_KEY], data[E_REF], data[E_PROPS_KNOWN]);
+                                    }
+                                }
+                            }
+                        }
                     }
                     Abs::Bool(r)
                 }
                 RENDERABLE => {
-                    let r = Js::renderable(&s.heap, args.first().unwrap_or(&Abs::Undef));
+                    let v = args.first().unwrap_or(&Abs::Undef);
+                    let r = Js::renderable(&s.heap, v) || self.renders_as_text(s, v);
                     if env_flag!("REACT_DEBUG") {
                         eprintln!("[REACT] renderable={r} of {:?}: {:?}", args.get(1).and_then(|e| self.element_component(s, e)).map(|f| &self.names[f]), args.first());
                     }
-                    if let Some(f) = args.get(1).and_then(|e| self.element_component(s, e)).filter(|_| !r) {
+                    // (A runtime value stands for the element where it may:
+                    // see `GUARDED`.)
+                    if let Some(f) = args.get(1).and_then(|e| self.element_component(s, e)).filter(|_| !r && !self.guardable(s, v)) {
                         {
                         // (Not rendered in place here: nowhere in this root,
                         // and its body is made again.)
@@ -743,6 +782,14 @@ impl Js {
                     let (Some(v), Some(node), Some(Abs::Num(slot))) = (args.first(), args.get(1), args.get(2)) else {
                         unreachable!("__pe_react_keyed(rendered, element, slot)")
                     };
+                    // (Only an element is keyed: anything else, a runtime
+                    // value among them, stands as it is.)
+                    if !Js::is_element(&s.heap, Some(v)) {
+                        let v = v.clone();
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                        return Some(Step::Continue);
+                    }
                     // (What it stands for: its component, or the context of
                     // the Consumer it is.)
                     let f = match self.element_component(s, node) {
@@ -828,6 +875,63 @@ impl Js {
                     Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
                 }
                 ROOT => return Some(self.call_root(s, args, Abs::Undef, pc, out, ret)),
+                // (`r` when it is, at runtime, what React renders in place as
+                // it renders a component's value; else the element.)
+                IS_NODE => Abs::Bool(matches!((args.first(), args.get(1)), (Some(Abs::Ref(a)), Some(Abs::Ref(b))) if a == b)),
+                GUARD_NOW => match (args.first(), args.get(1)) {
+                    (Some(r), Some(_)) if Js::renderable(&s.heap, r) || self.renders_as_text(s, r) => r.clone(),
+                    (Some(r), Some(node)) if self.guardable(s, r) => {
+                        let mut escaped = std::collections::HashSet::new();
+                        let rv = match self.operand_rexpr(s, r, &mut escaped, out) {
+                            e @ RExpr::Var(_) => e,
+                            e => {
+                                let t = self.aux_var(59, pc, 0);
+                                self.emit_temp(s, t, e, pc, out);
+                                RExpr::Var(t)
+                            }
+                        };
+                        // (The element made only where it is used: its
+                        // `createElement` call inside the choice.)
+                        let el = match node {
+                            Abs::Ref(e) => match s.heap.get(e).cloned() {
+                                Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => {
+                                    let heap = s.heap.clone();
+                                    let mut pre = Vec::new();
+                                    let mut parts = Vec::new();
+                                    let x = self.react_value_expr(&kind, *e, &data, &heap, &mut pre, &mut |v| {
+                                        parts.push(v.clone());
+                                        RExpr::Undef
+                                    });
+                                    let _ = x;
+                                    let mats: Vec<RExpr> = parts.iter().map(|v| self.operand_rexpr(s, v, &mut escaped, out)).collect();
+                                    let mut it = mats.into_iter();
+                                    let mut pre = Vec::new();
+                                    let x = self.react_value_expr(&kind, *e, &data, &heap, &mut pre, &mut |_| it.next().expect("the same parts, in order"));
+                                    out.extend(pre);
+                                    x
+                                }
+                                _ => self.operand_rexpr(s, node, &mut escaped, out),
+                            },
+                            _ => self.operand_rexpr(s, node, &mut escaped, out),
+                        };
+                        let is = |t: &str| RExpr::Bin(Bop::Eq, Box::new(RExpr::Opaque("typeof".into(), vec![rv.clone()])), Box::new(RExpr::Str(t.into())));
+                        let or = |x: RExpr, y: RExpr| RExpr::Opaque("||".into(), vec![x, y]);
+                        let test = or(or(or(is("string"), is("number")), is("boolean")), RExpr::Bin(Bop::Eq, Box::new(rv.clone()), Box::new(RExpr::Null)));
+                        Abs::Dyn(RExpr::Opaque("?:".into(), vec![test, rv, el]))
+                    }
+                    (_, Some(node)) => {
+                        // (Not rendered in place here: nowhere in this root,
+                        // and its body is made again.)
+                        if let Some(f) = self.element_component(s, node) {
+                            let root = react.root.get().expect("a component renders in place only in a root's body");
+                            if react.never.borrow_mut().insert((root, f)) {
+                                react.grew.set(true);
+                            }
+                        }
+                        node.clone()
+                    }
+                    _ => unreachable!("__pe_react_guard_now(rendered, node)"),
+                },
                 // (A mount's `new type(props, context)`, its code run here.)
                 NEW => {
                     let ty = match args.first().cloned().unwrap_or(Abs::Undef) {
@@ -1367,6 +1471,94 @@ impl Js {
             && matches!(args.as_slice(), [RExpr::Str(n)] if NAMES.contains(&n.as_str())))
     }
 
+    /// Whether `callee` is a function of React's model (`react_model.js`):
+    /// one that meets a choice knowing it is one (`__pe_react_is_choice`).
+    pub(super) fn react_model_callee(&self, s: &State, callee: &Abs) -> bool {
+        let Some(react) = &self.react else { return false };
+        matches!(callee, Abs::Ref(c) if matches!(s.heap.get(c), Some(HeapObj::Closure { fid, .. }) if react.model_fn(*fid).is_some() || self.names[*fid].starts_with("__pe_react_")))
+    }
+
+    /// `c ? t : f` of two runtime functions whose code is known (component
+    /// types, `Type = c ? A : B`), with React's model: closures of their
+    /// code that are those values (`known_callee`), the sides of a choice an
+    /// element of it renders each of (`create_element`); anything else that
+    /// meets the choice makes it escape, as `c ? t : f`.
+    pub(super) fn react_fn_choice(&self, s: &mut State, t: &Abs, f: &Abs) -> Option<(Abs, Abs)> {
+        self.react.as_ref()?;
+        let known = |v: &Abs| matches!(v, Abs::Dyn(RExpr::Var(x)) if !self.facts_off && s.facts.get(x).is_some_and(|i| i.callee.is_some()));
+        if !(known(t) && known(f)) || t == f {
+            return None;
+        }
+        Some((self.known_callee(s, t.clone()), self.known_callee(s, f.clone())))
+    }
+
+    /// Whether `callee` is `React.createElement`, whose children may be
+    /// choices (an element holds one; rendering it renders each side).
+    pub(super) fn react_choice_child_callee(&self, s: &State, callee: &Abs) -> bool {
+        self.pure_model_callee(s, callee)
+    }
+
+    /// Whether calling `callee` only makes a value of this module's (no
+    /// code of the program runs, nothing is written, no runtime operation):
+    /// `React.createElement` (see `Js::try_if_convert`).
+    ///
+    /// (Only in a root's model body, whose reconciler renders the choices
+    /// the arms meet in: elsewhere a choice of elements is made of both,
+    /// each made whichever is chosen.)
+    pub(super) fn pure_model_callee(&self, s: &State, callee: &Abs) -> bool {
+        self.react.is_some()
+            && self.react_building.get().is_some()
+            && matches!(callee, Abs::Ref(c) if matches!(s.heap.get(c), Some(HeapObj::Builtin { kind, .. }) if kind == CREATE_ELEMENT))
+    }
+
+    /// What React's contract says a runtime call of `callee` returns: an
+    /// element (an object) for `React.createElement` (made at runtime when
+    /// its inputs are not known).
+    pub(super) fn react_call_result_info(&self, s: &State, callee: &Abs) -> Option<Info> {
+        self.react.as_ref()?;
+        let Abs::Ref(c) = callee else { return None };
+        match s.heap.get(c)? {
+            HeapObj::Builtin { kind, .. } if kind == CREATE_ELEMENT => Some(Info { types: crate::facts::T_OBJ, truthy: Some(true), ..Info::top() }),
+            _ => None,
+        }
+    }
+
+    /// Whether a component's value `v` may stand for its element behind a
+    /// runtime test (`GUARDED`): a runtime value not known to be an object
+    /// (one React renders as it would not the component's, so the test
+    /// would always fail).
+    ///
+    /// (Only one that may be text: its facts include a string, number or
+    /// boolean and are not unknown, or its expression has a constant of
+    /// those as an outcome, `x || "none"`. A value of no known kind, a
+    /// runtime call's, is no bet worth the component's running twice.)
+    fn guardable(&self, s: &State, v: &Abs) -> bool {
+        use crate::facts::{T_ALL, T_BOOL, T_NUM, T_STR};
+        let Abs::Dyn(e) = v else { return false };
+        fn text_outcome(e: &RExpr) -> bool {
+            match e {
+                RExpr::Str(_) | RExpr::Num(_) | RExpr::Bool(_) => true,
+                RExpr::Opaque(op, xs) if op == "||" || op == "&&" || op == "??" => xs.iter().any(text_outcome),
+                RExpr::Opaque(op, xs) if op == "?:" && xs.len() == 3 => text_outcome(&xs[1]) || text_outcome(&xs[2]),
+                _ => false,
+            }
+        }
+        let by_facts = self.info_abs(s, v).is_some_and(|i| i.types != T_ALL && i.types & (T_STR | T_NUM | T_BOOL) != 0);
+        // (A variable an if-converted choice is held in: that choice.)
+        let def = match e {
+            RExpr::Var(x) => self.declared_types.borrow().get(x).map(|(d, _)| d.clone()),
+            _ => None,
+        };
+        by_facts || text_outcome(e) || def.as_ref().is_some_and(text_outcome)
+    }
+
+    /// Whether `v` is a runtime value known to be one React renders in place
+    /// as it renders a component's (a string, a number, a boolean, null).
+    fn renders_as_text(&self, s: &State, v: &Abs) -> bool {
+        use crate::facts::{T_BOOL, T_NULL, T_NUM, T_STR};
+        v.is_dynamic() && self.info_abs(s, v).is_some_and(|i| i.types != 0 && i.types & !(T_STR | T_NUM | T_BOOL | T_NULL) == 0)
+    }
+
     /// Whether runtime variable `p` holds React's `Component` or
     /// `PureComponent` (read from its module: see `module_member`).
     fn react_component_var(&self, p: usize) -> bool {
@@ -1609,6 +1801,29 @@ impl Js {
     /// what it does is known (see the module comment); `None` otherwise.
     fn create_element(&self, s: &mut State, module: Abs, args: &[Abs]) -> Option<Abs> {
         let ty = args.first().cloned().unwrap_or(Abs::Undef);
+        // (A type chosen at runtime, `c ? A : B`: the element of each, chosen
+        // by the condition; each made of the same config and children.)
+        if let Abs::Ref(t) = &ty {
+            if let Some(HeapObj::Choice { cond, a, b }) = s.heap.get(t).cloned() {
+                // (A side a closure that is a runtime value, `react_fn_choice`:
+                // that value, as which its facts know it.)
+                let side = |js: &Self, s: &mut State, t: Abs| {
+                    let t = match &t {
+                        Abs::Ref(c) => match s.heap.get(c) {
+                            Some(HeapObj::Closure { ident: Some(v), .. }) => Abs::Dyn(RExpr::Var(*v)),
+                            _ => t,
+                        },
+                        _ => t,
+                    };
+                    let mut xs = args.to_vec();
+                    xs[0] = t;
+                    js.create_element(s, module.clone(), &xs)
+                };
+                let a = side(self, s, a)?;
+                let b = side(self, s, b)?;
+                return Some(Abs::Ref(s.alloc(HeapObj::Choice { cond, a, b })));
+            }
+        }
         // A type known to have no `defaultProps`: a host component's name,
         // `React.Fragment`, or a function component as made.
         let Abs::Ref(m) = &module else { return None };

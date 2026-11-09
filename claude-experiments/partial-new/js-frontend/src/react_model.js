@@ -38,24 +38,27 @@ function __pe_react_render_method() {
 // reconciles it with the first of an array). `env`: the values of the
 // contexts the Providers rendered here above it give (`{context, value,
 // next}`, innermost first), or `null`.
-function __pe_react_reconcile(node, slot, env) {
+//
+// `unkeyed`: `node` is a side of a choice whose other side is an element of
+// the same component, with the same key: React renders either where the
+// other was as an update of it, so what stands for it needs no key of its
+// own (see `__pe_react_keyed`).
+function __pe_react_reconcile(node, slot, env, unkeyed) {
   "use strict";
   // (A choice of two: each side rendered on the path its condition takes.)
   if (__pe_react_is_choice(node)) {
-    if (__pe_react_choice_cond(node)) return __pe_react_reconcile_any(__pe_react_choice_side(node, true), slot, env);
-    return __pe_react_reconcile_any(__pe_react_choice_side(node, false), slot, env);
+    var same = __pe_react_same_component(node);
+    if (__pe_react_choice_cond(node)) return __pe_react_reconcile_side(__pe_react_choice_side(node, true), slot, env, same);
+    return __pe_react_reconcile_side(__pe_react_choice_side(node, false), slot, env, same);
   }
   if (__pe_react_is_array(node)) {
     return __pe_react_items(node, 0, [], env);
   }
   if (__pe_react_inlinable(node)) {
     // (As React renders it: its function called with its props, no `this`;
-    // or a simple class's `render` on an instance.)
-    var rendered = __pe_react_render_now(node);
-    if (!__pe_react_renderable(rendered, node)) return node;
-    // (Keyed for the component and its slot: what another component renders
-    // there is another element to React, and siblings keep apart.)
-    return __pe_react_keyed(__pe_react_is_static(rendered) ? __pe_react_reconcile(rendered, slot, env) : rendered, node, slot);
+    // or a simple class's `render` on an instance. What it rendered goes on
+    // as an argument, as it is: see `__pe_react_settle`.)
+    return __pe_react_settle(__pe_react_guard_now(__pe_react_render_now(node), node), node, slot, env, unkeyed);
   }
   // A context's Provider: its children rendered with its value for that
   // context. (It stays: what is not rendered here below it reads it.)
@@ -86,6 +89,36 @@ function __pe_react_reconcile(node, slot, env) {
   return __pe_react_with_children(node, __pe_react_is_static(children) ? __pe_react_reconcile(children, 0, env) : children);
 }
 
+// What stands for element `node` rendered in place: `value`, what
+// `__pe_react_guard_now` made of what its component rendered (`node` itself
+// when that renders no other way).
+function __pe_react_settle(value, node, slot, env, unkeyed) {
+  "use strict";
+  if (__pe_react_is_node(value, node)) return node;
+  // (Keyed for the component and its slot: what another component renders
+  // there is another element to React, and siblings keep apart.)
+  var done = __pe_react_is_static(value) ? __pe_react_reconcile(value, slot, env) : value;
+  return unkeyed ? done : __pe_react_keyed(done, node, slot);
+}
+
+// What element `node` rendered in place is, its component having rendered
+// `rendered` (seen as it is: an intrinsic's argument, not held in a
+// variable): `rendered` when React renders it as it does the component's
+// (see `__pe_react_renderable`); a runtime value that may be text, itself
+// where at runtime it is (see `__pe_react_guarded`); else `node`, the
+// component then rendered nowhere in place in this root.
+// Whether `value` is element `node` itself (decided statically: a
+// runtime value compared with it would make it).
+function __pe_react_is_node(value, node) {
+  "use strict";
+  return false;
+}
+
+function __pe_react_guard_now(rendered, node) {
+  "use strict";
+  return node;
+}
+
 // The innermost entry of `env` for `context`, or `null`.
 function __pe_react_find(env, context) {
   "use strict";
@@ -103,6 +136,12 @@ function __pe_react_items(node, i, out, env) {
   var child = node[i];
   out[i] = __pe_react_is_static(child) ? __pe_react_reconcile(child, i, env) : child;
   return __pe_react_items(node, i + 1, out, env);
+}
+
+// A choice's side `value` rendered when it is the specializer's.
+function __pe_react_reconcile_side(value, slot, env, unkeyed) {
+  "use strict";
+  return __pe_react_is_static(value) ? __pe_react_reconcile(value, slot, env, unkeyed) : value;
 }
 
 // `value` rendered when it is the specializer's (`__pe_react_is_static`).
@@ -157,6 +196,13 @@ function __pe_react_extends_component(parent) {
 function __pe_react_render_now(node) {
   "use strict";
   throw new Error("__pe_react_render_now runs only as the specializer's");
+}
+
+// Whether choice `node`'s two sides are elements of one component, with
+// one key.
+function __pe_react_same_component(node) {
+  "use strict";
+  return false;
 }
 
 function __pe_react_is_choice(node) {

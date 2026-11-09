@@ -1804,6 +1804,9 @@ impl State {
         if self.facts.is_empty() {
             return;
         }
+        self.prune_facts_inner();
+    }
+    fn prune_facts_inner(&mut self) {
         let mut vars = Vec::new();
         let mut add = |v: &Abs| {
             if let Abs::Dyn(e) = v {
@@ -9191,6 +9194,24 @@ impl Js {
                     let len = s.top().ostack.len();
                     let (c, t, f) = (s.top().ostack[len - 3].clone(), s.top().ostack[len - 2].clone(), s.top().ostack[len - 1].clone());
                     let quiet = matches!(&c, Abs::Dyn(e) if !self.throws(e) && !self.converts_unknown_in(s, e));
+                    // (Two functions of known code, to a host model that
+                    // renders each: a choice of the two, see
+                    // `react::Js::react_fn_choice`.)
+                    if c.is_dynamic() && !self.choices_off && self.truthy_in(s, &c).is_none() {
+                        if let Some((a, b)) = self.react_fn_choice(s, &t, &f) {
+                            s.top_mut().ostack.truncate(len - 3);
+                            // (The condition read once, where it was.)
+                            let c = if quiet {
+                                c
+                            } else {
+                                let v = self.aux_var(60, pc, 0);
+                                self.emit_temp(s, v, c.to_rexpr(), pc, out);
+                                Abs::Dyn(RExpr::Var(v))
+                            };
+                            let ch = s.alloc(HeapObj::Choice { cond: c, a, b });
+                            return self.push(s, Abs::Ref(ch));
+                        }
+                    }
                     if quiet && !self.choices_off && self.truthy_in(s, &c).is_none() && self.choosable_pair(s, &t, &f) {
                         s.top_mut().ostack.truncate(len - 3);
                         let ch = s.alloc(HeapObj::Choice { cond: c, a: t, b: f });
@@ -9884,6 +9905,9 @@ impl Js {
     /// arm does anything else or takes more than a few steps.
     fn try_if_convert(&self, s: &State, c: &Abs, pc: usize, else_pc: usize, out: &mut Vec<Op>) -> Option<State> {
         const ARM_STEPS: usize = 64;
+        if env_flag!("IFCONV_DEBUG") {
+            eprintln!("[IFCONV] try pc={pc} probing={} handlers={} join={:?}", self.probing.get(), s.handlers.len(), self.if_join.get(pc).and_then(|j| j.as_ref()).map(|j| j.0));
+        }
         if self.facts_off || self.probing.get() || !s.handlers.is_empty() || env_flag!("PE_NO_IFCONV") {
             return None;
         }
@@ -9894,13 +9918,13 @@ impl Js {
         }
         let Abs::Dyn(r) = c else { return None };
         // (Arms that call code are left alone: a call's specialization would
-        // record side tables an abandoned attempt could not take back.)
+        // record side tables an abandoned attempt could not take back. A
+        // call of a host model's function that only makes a value, decided
+        // as the arm runs, is no such call: see `pure_model_callee`.)
         if self.code[pc + 1..end].iter().any(|i| {
             matches!(
                 i,
-                Instr::Call(_)
-                    | Instr::CallMethod(_)
-                    | Instr::NewOp(_)
+                Instr::NewOp(_)
                     | Instr::SuperCall(_)
                     | Instr::SuperCallSpread
                     | Instr::Yield
@@ -9948,6 +9972,16 @@ impl Js {
                 }
                 if env_flag!("IFCONV_TRACE") {
                     eprintln!("[IFCONV]   pc={at} depth={} {:?}", st.frames.len(), self.code.get(at));
+                }
+                if let Some(Instr::Call(n) | Instr::CallMethod(n)) = self.code.get(at) {
+                    let len = st.top().ostack.len();
+                    let pure = len > *n && self.pure_model_callee(st, &st.top().ostack[len - n - 1]);
+                    if !pure {
+                        if env_flag!("IFCONV_DEBUG") {
+                            eprintln!("[IFCONV]   call at pc={at}: not a host model's value-making function");
+                        }
+                        return false;
+                    }
                 }
                 match self.step(st, &mut ops, at_entry) {
                     Step::Continue if ops.is_empty() => at_entry = false,
@@ -10065,7 +10099,19 @@ impl Js {
         let mut m = a.clone();
         m.heap = a.heap.iter().chain(b.heap.iter()).filter(|(addr, _)| **addr < base).map(|(k, v)| (*k, v.clone())).collect();
         m.next_addr = b.next_addr;
-        m.facts = crate::facts::merge(&a.facts, &b.facts, false);
+        // (What an arm no longer knows only because it no longer reached
+        // the variable, collected, it knew before the branch: its arms run
+        // no runtime operation, so no variable is defined anew in them.)
+        let filled = |arm: &State| {
+            let mut f = arm.facts.clone();
+            for (v, i) in s.facts.iter() {
+                if f.get(v).is_none() {
+                    f.insert(*v, i.clone());
+                }
+            }
+            f
+        };
+        m.facts = crate::facts::merge(&filled(a), &filled(b), false);
         {
             let mf = m.top_mut();
             let sf = s.top();
@@ -10085,8 +10131,13 @@ impl Js {
         // (A slot holding an object on both paths holds a choice of the
         // two: see `HeapObj::Choice`. The objects either path made stay.)
         let mut object_choices: Vec<(usize, Abs, Abs)> = Vec::new();
+        // (Or an immutable value of a host model's: a React element.)
         let object = |st: &State, v: &Abs| match v {
-            Abs::Ref(x) => matches!(st.heap.get(x), Some(HeapObj::Object { class: ObjClass::Ordinary, .. } | HeapObj::Array(_) | HeapObj::Choice { .. })),
+            Abs::Ref(x) => match st.heap.get(x) {
+                Some(HeapObj::Object { class: ObjClass::Ordinary, .. } | HeapObj::Array(_) | HeapObj::Choice { .. }) => true,
+                Some(HeapObj::Builtin { kind, .. }) => react::is_choice_side(kind),
+                _ => false,
+            },
             _ => false,
         };
         let static_prim = |v: &Abs| matches!(v, Abs::Null | Abs::Undef | Abs::Bool(_) | Abs::Num(_) | Abs::Str(_));
@@ -10359,8 +10410,12 @@ impl Js {
             let kept = match instr {
                 Instr::Store(_) => !eager,
                 Instr::Pop | Instr::Dup | Instr::Snapshot | Instr::JmpIfFalsy(_) | Instr::GetProp(_) => true,
-                // (A constructor's result counts only if it is an object.)
-                Instr::Ret => self.choice_objects_only(s, *a),
+                // (An inlined call's value goes to its caller as it is; a
+                // constructor's result counts only if it is an object.)
+                Instr::Ret => match s.top().ret {
+                    RetMode::Construct | RetMode::SuperConstruct => self.choice_objects_only(s, *a),
+                    RetMode::Value | RetMode::Discard => s.frames.len() > 1,
+                },
                 Instr::OpaqueOp { op, arity: 1 } => op == "!" || op == "typeof",
                 Instr::OpaqueOp { op, arity: 2 } => op == "==" || op == "!=",
                 Instr::OpaqueOp { op, arity: 3 } => op == "?:" && pos == 0,
@@ -10370,9 +10425,19 @@ impl Js {
                 Instr::CallMethod(n) => {
                     pos == 0
                         || (*n == 3 && pos == 2 && self.is_object_define_property(&s.top().ostack[base + 1]))
+                        // (`React.createElement(type, config, ...children)`:
+                        // a child that is a choice is the element's; a type
+                        // that is one, a choice of elements.)
+                        || ((pos == 2 || pos >= 4) && self.react_choice_child_callee(s, &s.top().ostack[base + 1]))
                         || (pos >= 2 && self.static_global_method(&s.top().ostack[base], &s.top().ostack[base + 1]).is_some())
                 }
-                Instr::Call(_) => pos >= 1 && matches!(&s.top().ostack[base], Abs::Dyn(RExpr::Global(g)) if self.pristine(g)),
+                Instr::Call(_) => {
+                    pos >= 1
+                        && (matches!(&s.top().ostack[base], Abs::Dyn(RExpr::Global(g)) if self.pristine(g))
+                            // (A host model's function: it knows choices.)
+                            || self.react_model_callee(s, &s.top().ostack[base])
+                            || ((pos == 1 || pos >= 3) && self.react_choice_child_callee(s, &s.top().ostack[base])))
+                }
                 _ => false,
             };
             if !kept {
@@ -13745,7 +13810,7 @@ impl Js {
                 // effect; only the throw-into-the-catch concern is waived.
                 // (What is known of `Object.assign`'s result, from its
                 // arguments as they are before the call: it only reads them.)
-                let assign_info = self.object_assign_info(s, &callee, &args);
+                let assign_info = self.object_assign_info(s, &callee, &args).or_else(|| self.react_call_result_info(s, &callee));
                 let nonthrow = matches!(&callee, Abs::Dyn(e) if self.call_nonthrowing(s, e, &args));
                 let symbol_call = matches!(&callee, Abs::Dyn(e) if self.is_symbol_call(e, &args)) && this == Abs::Undef;
                 if env_flag!("CALL_DEBUG") && !s.handlers.is_empty() && !nonthrow {
