@@ -219,6 +219,11 @@ pub(super) struct React {
     /// a root of its own, its `render` a model body (see
     /// `react_note_branch_roots`).
     branch_types: RefCell<Vec<BranchType>>,
+    /// The variables the elements the root whose body is being made
+    /// materialized are made into, and those of the configs made for them
+    /// (see `react_share_elements`).
+    made_elements: RefCell<std::collections::HashSet<usize>>,
+    element_configs: RefCell<std::collections::HashSet<usize>>,
 }
 
 /// An element type a root's body renders as an element (see
@@ -293,6 +298,8 @@ impl React {
             tracked: RefCell::new(HashMap::new()),
             props_vars: RefCell::new(Default::default()),
             branch_types: RefCell::new(Vec::new()),
+            made_elements: RefCell::new(Default::default()),
+            element_configs: RefCell::new(Default::default()),
         }
     }
 
@@ -2571,6 +2578,117 @@ impl Js {
         Some((proto, r))
     }
 
+    /// The element (`kind`) of a root's body just materialized into `dst`,
+    /// after the ops `pre` (its config made among them): noted for
+    /// `react_share_elements`.
+    pub(super) fn react_note_element(&self, kind: &str, dst: usize, pre: &[Op]) {
+        let Some(react) = &self.react else { return };
+        if kind != ELEMENT || self.react_building.get().is_none() {
+            return;
+        }
+        react.made_elements.borrow_mut().insert(dst);
+        for op in pre {
+            if let Op::NewObject { dst: c, .. } = op {
+                react.element_configs.borrow_mut().insert(*c);
+            }
+        }
+    }
+
+    /// In each straight-line run of a root's body (`body`), an element made
+    /// (`React.createElement(type, config, ...children)`, see
+    /// `react_note_element`) equal to one made before it is that one: of
+    /// the same arguments, each config an object made for it alone with the
+    /// same properties, nothing but such elements, objects and arrays made
+    /// and variables assigned between them. React's contract: an element is
+    /// an immutable description, which React renders the same wherever it
+    /// stands and however many times it does, and `createElement` reads only
+    /// its arguments and its type's `defaultProps`, which nothing between
+    /// the two changes.
+    fn react_share_elements(&self, body: &mut crate::residual::Program<Op, Cond>) {
+        let Some(react) = &self.react else { return };
+        let (made, configs) = (react.made_elements.borrow(), react.element_configs.borrow());
+        if made.len() < 2 {
+            return;
+        }
+        let uses = crate::inline::use_counts(body);
+        let mentions = |e: &RExpr, x: usize| {
+            let mut vs = Vec::new();
+            crate::coalesce::rexpr_vars(e, &mut vs);
+            vs.contains(&x)
+        };
+        for b in &mut body.blocks {
+            // (The elements made so far, by what made them; the variables
+            // holding one made before; the configs made, by variable: where
+            // and with what properties.)
+            let mut table: Vec<(RExpr, usize)> = Vec::new();
+            let mut alias: HashMap<usize, usize> = HashMap::new();
+            let mut cfgs: HashMap<usize, (usize, Vec<(String, RExpr)>)> = HashMap::new();
+            let mut dropped: Vec<usize> = Vec::new();
+            for i in 0..b.ops.len() {
+                let def = match &b.ops[i] {
+                    Op::Assign { var, .. } => Some(*var),
+                    Op::Eval { dst, .. } | Op::NewObject { dst, .. } | Op::NewArray { dst, .. } => Some(*dst),
+                    _ => None,
+                };
+                let pure = match &b.ops[i] {
+                    Op::Assign { .. } | Op::NewObject { .. } | Op::NewArray { .. } => true,
+                    Op::Eval { dst, expr: RExpr::Call(..) } => made.contains(dst),
+                    _ => false,
+                };
+                if !pure {
+                    table.clear();
+                    alias.clear();
+                    cfgs.clear();
+                    continue;
+                }
+                // (What held the variable assigned here no longer does.)
+                if let Some(x) = def {
+                    table.retain(|(k, v)| *v != x && !mentions(k, x));
+                    alias.retain(|k, v| *k != x && *v != x);
+                    cfgs.retain(|c, (_, fs)| *c != x && !fs.iter().any(|(_, e)| mentions(e, x)));
+                }
+                let canon = |e: &RExpr, alias: &HashMap<usize, usize>| crate::inline::rename_vars(e, &|v| alias.get(&v).copied().unwrap_or(v));
+                match &b.ops[i] {
+                    Op::NewObject { dst, fields } if configs.contains(dst) && uses.get(dst).copied() == Some(1) => {
+                        let fs = fields.iter().map(|(k, e)| (k.clone(), canon(e, &alias))).collect();
+                        cfgs.insert(*dst, (i, fs));
+                    }
+                    Op::Eval { dst, expr: RExpr::Call(callee, args) } if made.contains(dst) => {
+                        let key = RExpr::Call(
+                            Box::new(canon(callee, &alias)),
+                            args.iter()
+                                .map(|a| match a {
+                                    RExpr::Var(c) if cfgs.contains_key(c) => RExpr::ObjectLit(cfgs[c].1.clone()),
+                                    a => canon(a, &alias),
+                                })
+                                .collect(),
+                        );
+                        let dst = *dst;
+                        match table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v) {
+                            Some(v) => {
+                                for a in args {
+                                    if let RExpr::Var(c) = a {
+                                        if let Some((at, _)) = cfgs.get(c) {
+                                            dropped.push(*at);
+                                        }
+                                    }
+                                }
+                                b.ops[i] = Op::Assign { var: dst, expr: RExpr::Var(v) };
+                                alias.insert(dst, v);
+                            }
+                            None => table.push((key, dst)),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            dropped.sort_unstable();
+            for at in dropped.into_iter().rev() {
+                b.ops.remove(at);
+            }
+        }
+    }
+
     /// Note the type of element `e`, which the root whose body is being
     /// made renders as an element (see `branch_types`).
     fn react_note_branch_type(&self, s: &State, e: Option<&Abs>) {
@@ -2692,6 +2810,8 @@ impl Js {
                 react.props_vars.borrow_mut().insert(self.residual_param_var(rfid, 0));
             }
             react.branch_types.borrow_mut().clear();
+            react.made_elements.borrow_mut().clear();
+            react.element_configs.borrow_mut().clear();
             let made = self.make_model_body_fn(fid, rfid, forms, render, self.root_self_var(rfid), &param_facts);
             self.react_building.set(None);
             react.root.set(None);
@@ -2709,6 +2829,10 @@ impl Js {
             }
             self.react_root_memo.borrow_mut().insert(key, rfid);
             self.react_note_branch_roots(rfid, forms, captured, heap);
+            {
+                let mut rfs = self.residual_fns.borrow_mut();
+                self.react_share_elements(&mut rfs[rfid].body);
+            }
             // (A class's: a function component standing for it.)
             if class_root {
                 self.residual_fns.borrow_mut()[rfid].kind = FnKind::Normal;

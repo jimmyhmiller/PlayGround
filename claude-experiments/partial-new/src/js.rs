@@ -16261,6 +16261,7 @@ impl Js {
                     let mut mat = |v: &Abs| self.mat_inline(v, heap, out, seen);
                     self.react_value_expr(&kind, addr, &data, heap, &mut pre, &mut mat)
                 };
+                self.react_note_element(&kind, dst, &pre);
                 out.extend(pre);
                 out.push(Op::Eval { dst, expr });
             }
@@ -17026,6 +17027,7 @@ impl Js {
                     let mut mat = |v: &Abs| self.mat_value(v, heap, shells, fills, seen);
                     self.react_value_expr(&kind, addr, &data, heap, &mut pre, &mut mat)
                 };
+                self.react_note_element(&kind, dst, &pre);
                 shells.extend(pre);
                 shells.push(Op::Eval { dst, expr });
             }

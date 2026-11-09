@@ -238,6 +238,49 @@ fn cond_use_is_first(e: &RExpr, t: usize) -> bool {
     matches!(walk(e, t, &mut done), Walk::Found)
 }
 
+/// `e` with each variable `v` it reads replaced by `f(v)`.
+pub fn rename_vars(e: &RExpr, f: &dyn Fn(usize) -> usize) -> RExpr {
+    let mut e = e.clone();
+    rename_in(&mut e, f);
+    e
+}
+
+fn rename_in(e: &mut RExpr, f: &dyn Fn(usize) -> usize) {
+    match e {
+        RExpr::Var(v) => *v = f(*v),
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) => {}
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => {
+            rename_in(a, f);
+            rename_in(b, f);
+        }
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) | RExpr::OwnMember { obj: o, .. } => rename_in(o, f),
+        RExpr::ClassSrc { parent, caps, .. } => {
+            if let Some(p) = parent {
+                rename_in(p, f);
+            }
+            caps.iter_mut().for_each(|x| rename_in(x, f));
+        }
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter_mut().for_each(|x| rename_in(x, f)),
+        RExpr::Call(c, xs) | RExpr::New(c, xs) => {
+            rename_in(c, f);
+            xs.iter_mut().for_each(|x| rename_in(x, f));
+        }
+        RExpr::BoundMethod { func, recv } => {
+            rename_in(func, f);
+            rename_in(recv, f);
+        }
+        RExpr::ObjectLit(fs) => fs.iter_mut().for_each(|(_, x)| rename_in(x, f)),
+    }
+}
+
+/// The uses of each variable `prog` reads (anywhere, nested programs
+/// included).
+pub fn use_counts(prog: &Program<Op, Cond>) -> HashMap<usize, usize> {
+    let (mut defs, mut uses) = (HashMap::new(), HashMap::new());
+    count_program(prog, &mut defs, &mut uses);
+    uses
+}
+
 /// Replace the read of `t` in `e` by `value`.
 fn substitute(e: &mut RExpr, t: usize, value: &mut Option<RExpr>) {
     if matches!(e, RExpr::Var(v) if *v == t) {
