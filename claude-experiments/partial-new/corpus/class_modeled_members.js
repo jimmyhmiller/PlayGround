@@ -1,9 +1,10 @@
 // inputs: [0, 1, 7]
-// A class with computed keys, private members or static fields is made
-// from its source where the original makes it: its heritage, keys and
-// static initializers run then, in order, and it sees the enclosing
-// variables it names (ones nothing assigns, already initialized) as their
-// values. One naming a variable not initialized yet is not made this way.
+// forbid-return: log|key\(|setFactor|bump
+// A class with computed keys, private members, static fields and a static
+// block is modeled like any other: its heritage, keys and static
+// initializers run where the original runs them, in order, and it sees
+// the enclosing variables it names, also one assigned later or not yet
+// initialized when the class is made.
 function main(n) {
   var log = [];
   const tag = "t" + n;

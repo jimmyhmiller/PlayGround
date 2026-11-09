@@ -2373,20 +2373,15 @@ impl Compiler {
         self.lower_class_with(class, name, ctx, react_root, None)
     }
 
-    /// `lower_class`: `modeled`, a class modeled (as one the residual may
-    /// make from its source, `class_source`); else made at runtime when it
-    /// can be (`class_at_runtime`). `heritage`: its parent's expression,
-    /// when evaluated before (else its own).
+    /// `lower_class`: a class, modeled however it is made (private
+    /// members, computed keys, static fields and blocks included), and
+    /// with `modeled` one the residual may make from its source
+    /// (`class_source`) as a class made at runtime would be (see
+    /// `class_at_runtime`). `heritage`: its parent's expression, when
+    /// evaluated before (else its own).
     fn lower_class_with(&mut self, class: &ast::Class, name: Option<&str>, ctx: &mut FnCtx, modeled: bool, heritage: Option<Expr>) -> R<Expr> {
-        // (Decided in the enclosing scope, before the class's own. A class
-        // modeled for React's sake is made from its source as a class made
-        // at runtime would be: see `class_at_runtime`.)
+        // (Decided in the enclosing scope, before the class's own.)
         let source = self.class_source(class, name, ctx, modeled);
-        if source.is_none() && !modeled {
-            if let Some(e) = self.class_at_runtime(class, name, ctx, None)? {
-                return Ok(e);
-            }
-        }
         let hint = ctx.name_hint.clone().unwrap_or_default();
         let mut stmts = Vec::new();
         ctx.push();
@@ -2781,11 +2776,12 @@ impl Compiler {
         Ok(Expr::Seq(stmts, Box::new(Expr::Var(class_slot))))
     }
 
-    /// A class the residual cannot make from its source later (see
-    /// `class_source`: it has computed keys, private members, static
-    /// fields or blocks) made from its source here, at runtime, where the
-    /// original makes it: then its heritage, computed keys and static
-    /// initializers run as the original's do. Its heritage and the
+    /// A React root's class whose parent is not known to be React's
+    /// `Component` (see `lower_class`), when the residual cannot make it
+    /// from its source later (see `class_source`: it has computed keys,
+    /// private members, static fields or blocks): made from its source
+    /// here, at runtime, where the original makes it, so its heritage,
+    /// computed keys and static initializers run as the original's do. Its heritage and the
     /// variables of enclosing functions it names (ones no code assigns, so
     /// their values now are theirs from now on) are passed in:
     /// `(function (parent, x) { return class extends parent { ... }; })(P, x)`.
