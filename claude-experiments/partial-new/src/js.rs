@@ -897,6 +897,17 @@ enum ChoiceRead {
     Pick(Abs, Box<ChoiceRead>, Box<ChoiceRead>),
 }
 
+impl ChoiceRead {
+    /// The method it is whichever side is taken, if it is one.
+    fn method(&self) -> Option<&str> {
+        match self {
+            ChoiceRead::Method(m) => Some(m),
+            ChoiceRead::Pick(_, x, y) => x.method().filter(|m| y.method() == Some(*m)),
+            ChoiceRead::Val(_) => None,
+        }
+    }
+}
+
 /// `e` where condition `c` is known to be `truthy` or not: each choice
 /// `c ? x : y` in it is the side `c` picks. (Residual expressions are
 /// values: `c` has the same value everywhere in `e`.)
@@ -9095,6 +9106,9 @@ impl Js {
                             elems.push(v);
                         }
                     }
+                    // (A choice holding its arrays alone: on each, see
+                    // `choice_array_mutate`.)
+                    Abs::Ref(addr) if matches!(&s.heap[&addr], HeapObj::Choice { .. }) && self.choice_array_mutate(s, "push", addr, std::slice::from_ref(&v), pc).is_some() => {}
                     // A non-array static object reaching `.push` (`{}.push(v)`
                     // throws at runtime): escape and residualize so the runtime
                     // throws identically.
@@ -9479,7 +9493,7 @@ impl Js {
                     };
                     let args: Vec<Abs> = s.top().ostack[len - nargs..].to_vec();
                     if let Some(m) = m {
-                        if let Some(v) = self.choice_array_call(s, &m, c, &args, pc) {
+                        if let Some(v) = self.choice_array_call(s, &m, c, &args, pc).or_else(|| self.choice_array_mutate(s, &m, c, &args, pc)) {
                             s.top_mut().ostack.truncate(len - nargs - 2);
                             return self.push(s, v);
                         }
@@ -10362,7 +10376,7 @@ impl Js {
                 }
                 if let Some(Instr::Call(n) | Instr::CallMethod(n)) = self.code.get(at) {
                     let len = st.top().ostack.len();
-                    let pure = len > *n && self.pure_model_callee(st, &st.top().ostack[len - n - 1]);
+                    let pure = len > *n && self.pure_model_callee(st, &st.top().ostack[len - n - 1]) || self.arm_native_call(st, *n, matches!(self.code.get(at), Some(Instr::CallMethod(_))), at);
                     if !pure {
                         if env_flag!("IFCONV_DEBUG") {
                             eprintln!("[IFCONV]   call at pc={at}: not a host model's value-making function");
@@ -10452,6 +10466,13 @@ impl Js {
             pre.extend(ops_f.into_iter().map(|op| Js::guard_op(op, &c, false)));
             c
         };
+        // (An arm that called a function had its dead values cleared, see
+        // `clear_dead`: the other's are too, so the two compare as they
+        // are.)
+        if st_t.frames != st_f.frames {
+            self.clear_dead_moved(&mut st_t);
+            self.clear_dead_moved(&mut st_f);
+        }
         let mut merged_out = Vec::new();
         match self.merge_arms(s, &st_t, &st_f, &cond, base, pc, end, &defined, &mut merged_out) {
             Ok(m) => {
@@ -10495,6 +10516,35 @@ impl Js {
         }
     }
 
+    /// Whether the call at `pc` (`n` arguments on the stack, a method's
+    /// receiver under its callee when `method`) is of an intrinsic array
+    /// method the engine folds itself on a modeled array, running no code
+    /// of the program (see `try_array_native`; `pop` and `shift` bound to
+    /// their array): one an arm may make (see `try_if_convert`).
+    fn arm_native_call(&self, st: &State, n: usize, method: bool, pc: usize) -> bool {
+        let stack = &st.top().ostack;
+        let len = stack.len();
+        if len < n + 1 + usize::from(method) {
+            return false;
+        }
+        let Abs::Ref(f) = &stack[len - n - 1] else { return false };
+        let array = |v: &Abs| matches!(v, Abs::Ref(r) if matches!(st.heap.get(r), Some(HeapObj::Array(_))) && !st.escaped.contains(r));
+        match st.heap.get(f) {
+            Some(HeapObj::Builtin { kind, data }) if kind == "Array.pop" || kind == "Array.shift" => data.first().is_some_and(array),
+            Some(HeapObj::Builtin { kind, .. }) if method && kind.starts_with("Array.prototype.") => {
+                let m = &kind["Array.prototype.".len()..];
+                let Abs::Ref(recv) = stack[len - n - 2] else { return false };
+                if !array(&stack[len - n - 2]) {
+                    return false;
+                }
+                let args: Vec<Abs> = stack[len - n..].to_vec();
+                let mut probe = st.clone();
+                self.try_array_native(&mut probe, m, recv, &args, pc).is_some()
+            }
+            _ => false,
+        }
+    }
+
     /// The state after an if-converted branch (see `try_if_convert`): `a`
     /// (the truthy arm) and `b` (the falsy one) meet at `end`.
     #[allow(clippy::too_many_arguments)]
@@ -10505,6 +10555,14 @@ impl Js {
     fn merge_arms(&self, s: &State, a: &State, b: &State, cond: &RExpr, base: usize, pc: usize, end: usize, defined: &std::collections::HashSet<usize>, out: &mut Vec<Op>) -> Result<State, &'static str> {
         let fi = a.frames.len() - 1;
         if a.frames.len() != b.frames.len() || a.frames[..fi] != b.frames[..fi] {
+            if env_flag!("IFCONV_DEBUG") {
+                eprintln!("[IFCONV]   frames {} vs {}", a.frames.len(), b.frames.len());
+                for (x, y) in a.frames.iter().zip(&b.frames) {
+                    if x != y {
+                        eprintln!("[IFCONV]   frame differs: {:?}\n   vs {:?}", x, y);
+                    }
+                }
+            }
             return Err("frames differ");
         }
         let (fa, fb) = (&a.frames[fi], &b.frames[fi]);
@@ -10514,13 +10572,52 @@ impl Js {
         if a.globals != b.globals || a.fns != b.fns || a.pending_joins != b.pending_joins || a.handlers != b.handlers || a.escaped != b.escaped {
             return Err("globals/fns/joins differ");
         }
-        // The objects that existed before are as they were on both paths.
-        // (One a path collected is one nothing there reaches: whatever
-        // reaches it after the join is the other path's.)
+        // The objects that existed before are as they were on both paths,
+        // or are versions of them: an ordinary object or an array no
+        // runtime code reaches, which each path changed, is a choice of the
+        // two versions (see `HeapObj::Choice`), when neither holds one of
+        // the objects so changed. (One a path collected is one nothing
+        // there reaches: whatever reaches it after the join is the other
+        // path's.)
+        let mut versions: Vec<usize> = Vec::new();
         for (addr, o) in a.heap.iter() {
             if *addr < base && b.heap.get(addr).is_some_and(|ob| ob != o) {
-                return Err("an object that existed changed");
+                versions.push(*addr);
             }
+        }
+        if !versions.is_empty() {
+            let versionable = |o: &HeapObj| matches!(o, HeapObj::Object { class: ObjClass::Ordinary, .. } | HeapObj::Array(_));
+            let changed: std::collections::HashSet<usize> = versions.iter().copied().collect();
+            // (A side of a choice is no object of versions: a choice of
+            // versions in a choice would make one more for each branch.)
+            let sides: std::collections::HashSet<usize> = s
+                .heap
+                .iter()
+                .filter_map(|(_, o)| match o {
+                    HeapObj::Choice { a, b, .. } => Some([a, b]),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|v| match v {
+                    Abs::Ref(x) => Some(*x),
+                    _ => None,
+                })
+                .collect();
+            for addr in &versions {
+                if self.choices_off || s.escaped.contains(addr) || sides.contains(addr) || !versionable(&a.heap[addr]) || !versionable(&b.heap[addr]) {
+                    return Err("an object that existed changed");
+                }
+                for st in [a, b] {
+                    let mut reach = std::collections::HashSet::new();
+                    for c in st.heap[addr].child_refs() {
+                        Js::reachable(&st.heap, c, &mut reach);
+                    }
+                    if reach.iter().any(|r| changed.contains(r)) {
+                        return Err("an object that existed changed, holding one that did");
+                    }
+                }
+            }
+            versions.sort_unstable();
         }
 
         // How often each fresh object is referenced (once, to be a literal).
@@ -10657,7 +10754,24 @@ impl Js {
                 }
             }
         }
-        if choices.is_empty() && object_choices.is_empty() {
+        // (The objects each version holds that a path made, from it.)
+        {
+            let mut keep = std::collections::HashSet::new();
+            for addr in &versions {
+                for st in [a, b] {
+                    let mut reach = std::collections::HashSet::new();
+                    for c in st.heap[addr].child_refs() {
+                        Js::reachable(&st.heap, c, &mut reach);
+                    }
+                    for r in reach {
+                        if r >= base && keep.insert(r) {
+                            m.heap.insert(r, st.heap[&r].clone());
+                        }
+                    }
+                }
+            }
+        }
+        if choices.is_empty() && object_choices.is_empty() && versions.is_empty() {
             // (The condition still runs for what it does: it may throw.)
             if self.throws(cond) || self.converts_unknown_in(&m, cond) {
                 self.forbid_residual_in_try(&mut m, "a discarded may-throw expression");
@@ -10705,6 +10819,14 @@ impl Js {
             let cond = Abs::from_const_rexpr(&c).unwrap_or_else(|| Abs::Dyn(c.clone()));
             let ch = m.alloc(HeapObj::Choice { cond, a: x, b: y });
             m.top_mut().locals[slot] = Abs::Ref(ch);
+        }
+        // (An object of two versions: in place, the choice of them, each a
+        // copy only it holds.)
+        for addr in versions {
+            let cond = Abs::from_const_rexpr(&c).unwrap_or_else(|| Abs::Dyn(c.clone()));
+            let x = m.alloc(a.heap[&addr].clone());
+            let y = m.alloc(b.heap[&addr].clone());
+            m.heap.insert(addr, HeapObj::Choice { cond, a: Abs::Ref(x), b: Abs::Ref(y) });
         }
         let atom = |e: &RExpr| matches!(e, RExpr::Var(_) | RExpr::Global(_)) || Info::of_const(e).is_some();
         for (slot, ea, eb, object) in choices {
@@ -10901,6 +11023,9 @@ impl Js {
                 Instr::OpaqueOp { op, arity: 3 } => op == "?:",
                 Instr::Bin(Bop::Eq | Bop::Ne) => true,
                 Instr::GetIndex => pos == 0,
+                // (A push on a choice holding its arrays alone: on each, see
+                // `choice_array_mutate`; it escapes there otherwise.)
+                Instr::PushArr => pos == 0,
                 Instr::SetPropOp(_) | Instr::DeletePropOp(_) | Instr::SetIndexOp => pos == 0,
                 Instr::CallMethod(n) => {
                     pos == 0
@@ -11009,8 +11134,10 @@ impl Js {
                 if k == "length" {
                     return Some(ChoiceRead::Val(Abs::Num(JsNum::int(arr.len() as i64))));
                 }
+                // (An index it has no element at: `undefined`, as `get_index`
+                // reads it.)
                 if let Some(i) = JsNum::parse(k).as_index().filter(|i| JsNum::int(*i as i64).to_js_string() == k) {
-                    return (i < arr.len() && !arr.holes.contains(&i)).then(|| ChoiceRead::Val(arr.elems[i].clone()));
+                    return Some(ChoiceRead::Val(if i < arr.len() && !arr.holes.contains(&i) { arr.elems[i].clone() } else { Abs::Undef }));
                 }
                 (self.array_prelude.contains_key(k) && self.may_fold_builtins(s) && self.pristine("Array")).then(|| ChoiceRead::Method(k.to_string()))
             }
@@ -11062,7 +11189,8 @@ impl Js {
             ChoiceRead::Val(v) => Some(v),
             ChoiceRead::Method(m) => Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{m}"), data: vec![].into() }))),
             ChoiceRead::Pick(c, x, y) => match (*x, *y) {
-                (ChoiceRead::Method(m1), ChoiceRead::Method(m2)) if m1 == m2 => self.build_choice_read(s, ChoiceRead::Method(m1)),
+                // (The same method whichever side: that method.)
+                (x, y) if x.method().is_some() && x.method() == y.method() => self.build_choice_read(s, ChoiceRead::Method(x.method().unwrap().to_string())),
                 (ChoiceRead::Method(_), _) | (_, ChoiceRead::Method(_)) => None,
                 (x, y) => {
                     let vx = self.build_choice_read(s, x)?;
@@ -11445,6 +11573,8 @@ impl Js {
         }
         let len = s.top().ostack.len();
         let r = match (c0, c1) {
+            // (An object is itself.)
+            (Some(x), Some(y)) if x == y => Some(Abs::Bool(!negate)),
             (Some(ch), None) | (None, Some(ch)) => {
                 let other = s.top().ostack[if c0.is_some() { len - 2 } else { len - 1 }].clone();
                 if other.is_dynamic() {
@@ -11649,6 +11779,102 @@ impl Js {
             }
             _ => None,
         }
+    }
+
+    /// The intrinsic array method `m` called on the choice at `addr` that
+    /// alone holds the arrays it may be (each choice under it, and each
+    /// array, held by the one above it only): on each array, in place,
+    /// changing no other object that exists (in the runtime state a side
+    /// is, the other side's array does not exist, and nothing else holds
+    /// it); the results chosen as the arrays are, the choice itself for a
+    /// method that gives its receiver. `None` (the state as it was)
+    /// otherwise.
+    fn choice_array_mutate(&self, s: &mut State, m: &str, addr: usize, args: &[Abs], pc: usize) -> Option<Abs> {
+        let mut refs: HashMap<usize, usize> = HashMap::new();
+        {
+            let mut count = |v: &Abs| {
+                if let Abs::Ref(x) = v {
+                    *refs.entry(*x).or_insert(0) += 1;
+                }
+            };
+            for f in &s.frames {
+                for v in f.values() {
+                    count(v);
+                }
+            }
+            for v in s.globals.values().map(|(v, _)| v).chain(s.fns.values()) {
+                count(v);
+            }
+            for (_, o) in s.heap.iter() {
+                for c in o.children() {
+                    count(c);
+                }
+            }
+        }
+        // (Its nodes, `chain`: the choices and arrays under it.)
+        fn owned(js: &Js, s: &State, addr: usize, refs: &HashMap<usize, usize>, chain: &mut std::collections::HashSet<usize>) -> bool {
+            chain.insert(addr);
+            let Some(HeapObj::Choice { cond, a, b }) = s.heap.get(&addr) else { return false };
+            let known = js.truthy_in(s, cond);
+            [(true, a), (false, b)].into_iter().filter(|(side, _)| known.map_or(true, |t| t == *side)).all(|(_, v)| match v {
+                Abs::Ref(x) if refs.get(x) == Some(&1) && !s.escaped.contains(x) => match s.heap.get(x) {
+                    Some(HeapObj::Array(_)) => chain.insert(*x),
+                    Some(HeapObj::Choice { .. }) => owned(js, s, *x, refs, chain),
+                    _ => false,
+                },
+                _ => false,
+            })
+        }
+        let mut chain = std::collections::HashSet::new();
+        if !owned(self, s, addr, &refs, &mut chain) {
+            if env_flag!("CHOICE_DEBUG") {
+                let sides = match s.heap.get(&addr) {
+                    Some(HeapObj::Choice { a, b, .. }) => format!("{a:?} {b:?}"),
+                    _ => String::new(),
+                };
+                eprintln!("[CHOICE] {m} on {addr}: not its arrays' alone ({sides}; refs {:?})", refs.iter().filter(|(k, _)| chain.contains(k) || sides.contains(&format!("Ref({k})"))).collect::<Vec<_>>());
+            }
+            return None;
+        }
+        // (What it is given holding none of them: an array holding its own
+        // choice would be made of itself.)
+        for a in args {
+            if let Abs::Ref(r) = a {
+                let mut reach = std::collections::HashSet::new();
+                Js::reachable(&s.heap, *r, &mut reach);
+                if reach.iter().any(|x| chain.contains(x)) {
+                    return None;
+                }
+            }
+        }
+        fn mutate(js: &Js, s: &mut State, addr: usize, m: &str, args: &[Abs], pc: usize) -> Option<Abs> {
+            match s.heap.get(&addr)?.clone() {
+                HeapObj::Choice { cond, a, b } => {
+                    let (Abs::Ref(x), Abs::Ref(y)) = (a, b) else { return None };
+                    if let Some(t) = js.truthy_in(s, &cond) {
+                        let side = if t { x } else { y };
+                        let v = mutate(js, s, side, m, args, pc)?;
+                        return Some(if v == Abs::Ref(side) { Abs::Ref(addr) } else { v });
+                    }
+                    let vx = mutate(js, s, x, m, args, pc)?;
+                    let vy = mutate(js, s, y, m, args, pc)?;
+                    if vx == Abs::Ref(x) && vy == Abs::Ref(y) {
+                        return Some(Abs::Ref(addr));
+                    }
+                    js.choice_join(s, &cond, vx, vy)
+                }
+                HeapObj::Array(_) => {
+                    let before = s.heap.clone();
+                    let r = js.try_array_native(s, m, addr, args, pc)?;
+                    before.iter().all(|(a, o)| *a == addr || s.heap.get(a) == Some(o)).then_some(r)
+                }
+                _ => None,
+            }
+        }
+        let mut st = s.clone();
+        let r = mutate(self, &mut st, addr, m, args, pc)?;
+        *s = st;
+        Some(r)
     }
 
     /// `e` as what the path `st` knows makes it: a choice whose condition
@@ -20101,6 +20327,11 @@ fn eval_rexpr(e: &RExpr, store: &HashMap<usize, JsVal>, heap: &mut Vec<CHeap>) -
                 },
                 _ => panic!("indexed read needs a ref array and numeric index"),
             }
+        }
+        // (A conditional evaluates the side its condition chooses only.)
+        RExpr::Opaque(op, args) if op == "?:" && args.len() == 3 => {
+            let c = eval_rexpr(&args[0], store, heap);
+            eval_rexpr(if Js::ctruthy(&c) { &args[1] } else { &args[2] }, store, heap)
         }
         RExpr::Opaque(op, args) => {
             let xs: Vec<JsVal> = args.iter().map(|a| eval_rexpr(a, store, heap)).collect();
