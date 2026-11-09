@@ -48,11 +48,15 @@ function App(props) {
   );
 }
 
+App.mounts = mounts;
+
 App.getTrials = function(renderer, Root) {
   let results = [];
+  Root.mounts.length = 0;
   let step = function(name, p) {
     renderer.update(<Root {...p} />);
-    results.push([name, renderer.toJSON(), mounts.slice()]);
+    results.push([name, renderer.toJSON()]);
+    results.push(["mounts after " + name, Root.mounts.join(",")]);
   };
   step("first", { k: "x", n: 1, j: "p", flag: true });
   step("same", { k: "x", n: 1, j: "p", flag: true });

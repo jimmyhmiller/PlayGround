@@ -207,7 +207,8 @@ for (const rel of files) {
     else if (A != null && typeof A.getTrials === 'function') {
       let ea = null, eb = null, d = null;
       try { trials(A, A); } catch (e) { ea = String(e); }
-      if (ea) { try { trials(B, A); } catch (e) { eb = String(e); } d = ea === eb ? null : `orig threw ${ea.slice(0, 60)}, residual ${eb ? 'threw ' + eb.slice(0, 60) : 'did not'}`; }
+      // (Both throwing alike passes, but compares no trial: said so.)
+      if (ea) { try { trials(B, A); } catch (e) { eb = String(e); } d = ea === eb ? null : `orig threw ${ea.slice(0, 60)}, residual ${eb ? 'threw ' + eb.slice(0, 60) : 'did not'}`; if (!d) detail = `both threw: ${ea.slice(0, 60)}`; }
       else { try { d = compare(A, B, /firstRenderOnly:\s*true/.test(raw)); } catch (e) { d = 'residual threw: ' + String(e).slice(0, 100); } }
       if (d) { status = 'WRONG'; detail = d; }
     } else if (A == null) detail = '(no exports: compile-only)';

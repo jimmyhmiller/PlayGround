@@ -68,11 +68,15 @@ function custom(values) {
   };
 }
 
+App.mounts = mounts;
+
 App.getTrials = function(renderer, Root) {
   let results = [];
+  Root.mounts.length = 0;
   let step = function(name, p) {
     renderer.update(<Root {...p} />);
-    results.push([name, renderer.toJSON(), mounts.slice()]);
+    results.push([name, renderer.toJSON()]);
+    results.push(["mounts after " + name, Root.mounts.join(",")]);
   };
   let a = { id: 1, name: "a" };
   let b = { id: 2, name: "b" };

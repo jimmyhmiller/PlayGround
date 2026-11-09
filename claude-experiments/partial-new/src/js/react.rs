@@ -1156,44 +1156,16 @@ impl Js {
                     // fragment of it, see `KEYED`.)
                     // (A choice of such: each rendered on its path.)
                     (Some(r), Some(_)) if self.renders_in_place(s, r, 0) => r.clone(),
-                    (Some(r), Some(node)) if self.guardable(s, r) => {
-                        let mut escaped = std::collections::HashSet::new();
-                        let rv = match self.operand_rexpr(s, r, &mut escaped, out) {
-                            e @ RExpr::Var(_) => e,
-                            e => {
-                                let t = self.aux_var(59, pc, 0);
-                                self.emit_temp(s, t, e, pc, out);
-                                RExpr::Var(t)
-                            }
-                        };
-                        // (The element made only where it is used: its
-                        // `createElement` call inside the choice.)
-                        let el = match node {
-                            Abs::Ref(e) => match s.heap.get(e).cloned() {
-                                Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => {
-                                    let heap = s.heap.clone();
-                                    let mut pre = Vec::new();
-                                    let mut parts = Vec::new();
-                                    let x = self.react_value_expr(&kind, *e, &data, &heap, &mut pre, &mut |v| {
-                                        parts.push(v.clone());
-                                        RExpr::Undef
-                                    });
-                                    let _ = x;
-                                    let mats: Vec<RExpr> = parts.iter().map(|v| self.operand_rexpr(s, v, &mut escaped, out)).collect();
-                                    let mut it = mats.into_iter();
-                                    let mut pre = Vec::new();
-                                    let x = self.react_value_expr(&kind, *e, &data, &heap, &mut pre, &mut |_| it.next().expect("the same parts, in order"));
-                                    out.extend(pre);
-                                    x
-                                }
-                                _ => self.operand_rexpr(s, node, &mut escaped, out),
-                            },
-                            _ => self.operand_rexpr(s, node, &mut escaped, out),
-                        };
-                        let is = |t: &str| RExpr::Bin(Bop::Eq, Box::new(RExpr::Opaque("typeof".into(), vec![rv.clone()])), Box::new(RExpr::Str(t.into())));
-                        let or = |x: RExpr, y: RExpr| RExpr::Opaque("||".into(), vec![x, y]);
-                        let test = or(or(or(is("string"), is("number")), is("boolean")), RExpr::Bin(Bop::Eq, Box::new(rv.clone()), Box::new(RExpr::Null)));
-                        Abs::Dyn(RExpr::Opaque("?:".into(), vec![test, rv, el]))
+                    (Some(r), Some(node)) if self.guardable(s, r) => self.react_guarded(s, r, node, pc, out),
+                    // (A choice whose sides render so, or are runtime values
+                    // that may be text: each side so on its path, the
+                    // runtime one behind its own test.)
+                    (Some(r @ Abs::Ref(c)), Some(node)) if self.guardable_sides(s, r) => {
+                        let Some(HeapObj::Choice { cond, a, b }) = s.heap.get(c).cloned() else { unreachable!("a choice") };
+                        let mut side = |js: &Self, s: &mut State, v: Abs| if js.renders_as_text(s, &v) || !v.is_dynamic() { v } else { js.react_guarded(s, &v, node, pc, out) };
+                        let a = side(self, s, a);
+                        let b = side(self, s, b);
+                        Abs::Ref(s.alloc(HeapObj::Choice { cond, a, b }))
                     }
                     (_, Some(node)) => {
                         // (Not rendered in place here: nowhere in this root,
@@ -1831,6 +1803,67 @@ impl Js {
             _ => None,
         };
         by_facts || text_outcome(e) || def.as_ref().is_some_and(text_outcome)
+    }
+
+    /// Whether `v` is a choice whose sides each render in place as text
+    /// (no element in what stands there) or are a runtime value that may
+    /// be text (its facts do not rule text out; see `react_guarded`).
+    ///
+    /// (Not an element in place on one side: where the other side's value
+    /// is not text, its element stands there, which renders that value;
+    /// were it an element of the same type as the first side's, React
+    /// would update it from one to the other where the original renders
+    /// the component, but here remount it, its key apart.)
+    fn guardable_sides(&self, s: &State, v: &Abs) -> bool {
+        use crate::facts::{T_BOOL, T_NUM, T_STR};
+        let Abs::Ref(c) = v else { return false };
+        let Some(HeapObj::Choice { a, b, .. }) = s.heap.get(c) else { return false };
+        let text = |x: &Abs| matches!(x, Abs::Str(_) | Abs::Num(_) | Abs::Bool(_) | Abs::Null) || self.renders_as_text(s, x);
+        let ok = |x: &Abs| text(x) || (matches!(x, Abs::Dyn(_)) && self.info_abs(s, x).is_some_and(|i| i.types & (T_STR | T_NUM | T_BOOL) != 0));
+        ok(a) && ok(b)
+    }
+
+    /// What stands for element `node`, its component having rendered the
+    /// runtime value `r`: `r` where at runtime it is text, a number, a
+    /// boolean or null (what React renders as the component's), else the
+    /// element, made only then.
+    fn react_guarded(&self, s: &mut State, r: &Abs, node: &Abs, pc: usize, out: &mut Vec<Op>) -> Abs {
+        let mut escaped = std::collections::HashSet::new();
+        let rv = match self.operand_rexpr(s, r, &mut escaped, out) {
+            e @ RExpr::Var(_) => e,
+            e => {
+                let t = self.aux_var(59, pc, out.len());
+                self.emit_temp(s, t, e, pc, out);
+                RExpr::Var(t)
+            }
+        };
+        // (The element made only where it is used: its `createElement` call
+        // inside the choice.)
+        let el = match node {
+            Abs::Ref(e) => match s.heap.get(e).cloned() {
+                Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => {
+                    let heap = s.heap.clone();
+                    let mut pre = Vec::new();
+                    let mut parts = Vec::new();
+                    let _ = self.react_value_expr(&kind, *e, &data, &heap, &mut pre, &mut |v| {
+                        parts.push(v.clone());
+                        RExpr::Undef
+                    });
+                    let mats: Vec<RExpr> = parts.iter().map(|v| self.operand_rexpr(s, v, &mut escaped, out)).collect();
+                    let mut it = mats.into_iter();
+                    let mut pre = Vec::new();
+                    let x = self.react_value_expr(&kind, *e, &data, &heap, &mut pre, &mut |_| it.next().expect("the same parts, in order"));
+                    out.extend(pre);
+                    x
+                }
+                _ => self.operand_rexpr(s, node, &mut escaped, out),
+            },
+            _ => self.operand_rexpr(s, node, &mut escaped, out),
+        };
+        let is = |t: &str| RExpr::Bin(Bop::Eq, Box::new(RExpr::Opaque("typeof".into(), vec![rv.clone()])), Box::new(RExpr::Str(t.into())));
+        let or = |x: RExpr, y: RExpr| RExpr::Opaque("||".into(), vec![x, y]);
+        let test = or(or(or(is("string"), is("number")), is("boolean")), RExpr::Bin(Bop::Eq, Box::new(rv.clone()), Box::new(RExpr::Null)));
+        Abs::Dyn(RExpr::Opaque("?:".into(), vec![test, rv, el]))
     }
 
     /// The array `items` with each element's key prefixed with `here`
