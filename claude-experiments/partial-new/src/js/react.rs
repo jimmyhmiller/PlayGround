@@ -3579,8 +3579,10 @@ impl Js {
         for (j, d) in data.iter().enumerate() {
             let sh = match (j, d) {
                 (E_PROPS, Abs::Ref(p)) => {
-                    let Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary, .. }) = heap.get(p) else { return None };
-                    if *proto != INTRINSIC_PROTO {
+                    let Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary, private }) = heap.get(p) else { return None };
+                    // (A record is its properties: an object with private
+                    // entries is more than that.)
+                    if *proto != INTRINSIC_PROTO || !private.is_empty() {
                         return None;
                     }
                     let mut fields = Vec::with_capacity(props.len());
