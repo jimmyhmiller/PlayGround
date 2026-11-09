@@ -6833,8 +6833,34 @@ fn object_key(heap: &Heap, base: &Abs, key: Abs) -> Abs {
 }
 
 /// A module handle or a value a host model made (see `react`).
+/// `Number.prototype.toString(radix)` of `n` where it is exact: any
+/// number in radix 10; NaN and the infinities in any; else a safe integer
+/// (`None` for a fraction in another radix).
+fn number_to_radix(n: f64, radix: u32) -> Option<String> {
+    if radix == 10 || !n.is_finite() {
+        return Some(JsNum::new(n).to_js_string());
+    }
+    if n.fract() != 0.0 || n.abs() > 9007199254740991.0 {
+        return None;
+    }
+    let mut m = n.abs() as u64;
+    if m == 0 {
+        return Some("0".into());
+    }
+    let mut digits = Vec::new();
+    while m > 0 {
+        let d = (m % radix as u64) as u32;
+        digits.push(std::char::from_digit(d, radix).expect("a digit of the radix"));
+        m /= radix as u64;
+    }
+    if n < 0.0 {
+        digits.push('-');
+    }
+    Some(digits.into_iter().rev().collect())
+}
+
 fn is_model_value(kind: &str) -> bool {
-    react::is_handle(kind) || kind == react::ELEMENT || react::is_callable_model(kind)
+    react::is_handle(kind) || kind == react::ELEMENT || react::is_callable_model(kind) || react::is_model_object(kind)
 }
 
 /// Is `v` `%ThrowTypeError%`?
@@ -6899,6 +6925,18 @@ fn intrinsic_method_expr(kind: &str) -> Option<RExpr> {
 fn is_function_own_or_proto_member(k: &str) -> bool {
     matches!(k, "call" | "apply" | "bind" | "name" | "length" | "caller" | "arguments")
         || k == "toString"
+}
+
+/// Members of `Array.prototype` (its string-keyed ones, those proposed
+/// too).
+fn is_array_proto_member(k: &str) -> bool {
+    matches!(
+        k,
+        "at" | "concat" | "copyWithin" | "entries" | "every" | "fill" | "filter" | "find" | "findIndex" | "findLast" | "findLastIndex" | "flat"
+            | "flatMap" | "forEach" | "includes" | "indexOf" | "join" | "keys" | "lastIndexOf" | "map" | "pop" | "push" | "reduce" | "reduceRight"
+            | "reverse" | "shift" | "slice" | "some" | "sort" | "splice" | "toLocaleString" | "toReversed" | "toSorted" | "toSpliced"
+            | "toString" | "unshift" | "values" | "with" | "constructor" | "length" | "group" | "groupToMap" | "groupBy"
+    )
 }
 
 fn is_object_proto_member(k: &str) -> bool {
@@ -8128,6 +8166,18 @@ impl Js {
                             let v = self.context_member(s, addr, k);
                             return self.push(s, v);
                         }
+                        // (`React.Children.map`: see `react_children_map`; its
+                        // other members read at runtime.)
+                        HeapObj::Builtin { kind, data } if kind == react::REACT_CHILDREN => {
+                            let v = if k == "map" {
+                                Abs::Ref(s.alloc(HeapObj::Builtin { kind: react::CHILDREN_MAP.into(), data: vec![Abs::Ref(addr)].into() }))
+                            } else {
+                                let Abs::Ref(m) = &data[0] else { unreachable!("React.Children of a module") };
+                                let HeapObj::Builtin { data: md, .. } = &s.heap[m] else { unreachable!("a module handle") };
+                                Abs::Dyn(RExpr::Get(Box::new(RExpr::Get(Box::new(react::module_value(md)), "Children".into())), k.clone()))
+                            };
+                            return self.push(s, v);
+                        }
                         HeapObj::Builtin { kind, .. } if kind == react::ELEMENT => {
                             if let Some(v) = Js::element_member(&s.heap, addr, k) {
                                 return self.push(s, v);
@@ -8203,7 +8253,9 @@ impl Js {
                                 let baddr = s.alloc(HeapObj::Builtin { kind: format!("Array.prototype.{k}"), data: vec![].into() });
                                 return self.push(s, Abs::Ref(baddr));
                             }
-                            k != "length"
+                            // (An own property, or a miss on standard
+                            // prototypes: see `get_prop_opt`.)
+                            k != "length" && self.get_prop_opt(s, &o, k).is_none()
                         }
                         // A modeled RegExp: its flags/source accessors, `lastIndex`,
                         // and `exec`/`test`.
@@ -12280,6 +12332,19 @@ impl Js {
             Abs::Ref(addr) => match lookup_prop(&s.heap, *addr, k) {
                 Found::Data(v) => Some(v),
                 Found::Missing => Some(Abs::Undef),
+                // (An array's key that is no index, nor its own, nor a member
+                // of the standard `Array.prototype` or `Object.prototype`:
+                // missing.)
+                Found::Unknown
+                    if matches!(s.heap.get(addr), Some(o @ HeapObj::Array(_)) if o.own(k).is_none())
+                        && !is_array_proto_member(k)
+                        && !is_object_proto_member(k)
+                        && k.parse::<f64>().is_err()
+                        && self.pristine("Array")
+                        && self.pristine("Object") =>
+                {
+                    Some(Abs::Undef)
+                }
                 Found::Accessor { .. } | Found::Unknown => None,
             },
             // A static string's `.length` (UTF-16 code units) folds (JSFuck
@@ -13939,6 +14004,21 @@ impl Js {
             // as `RExpr::Str` because `get_prop` residualizes primitive reads to
             // `base.key`. Fold deterministic methods so deobfuscated/JSFuck string
             // pipelines collapse to literals.
+            // `n.toString(radix)` of a static number: its digits in that
+            // radix, for an integer exactly (a fraction's are the
+            // implementation's own in another radix than 10).
+            if let (RExpr::Num(n), true, "toString") = (&**obj, self.pristine("Number"), method.as_str()) {
+                let radix = match args.first() {
+                    None | Some(Abs::Undef) => Some(10),
+                    Some(Abs::Num(r)) if r.f().fract() == 0.0 && (2.0..=36.0).contains(&r.f()) => Some(r.f() as u32),
+                    _ => None,
+                };
+                if let Some(text) = radix.and_then(|r| number_to_radix(n.f(), r)) {
+                    s.top_mut().pc += 1;
+                    s.top_mut().ostack.push(Abs::Str(text));
+                    return Step::Continue;
+                }
+            }
             if let (RExpr::Str(recv), true) = (&**obj, self.pristine("String")) {
                 let recv = recv.clone();
                 let method = method.clone();

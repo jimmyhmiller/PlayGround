@@ -442,3 +442,106 @@ function __pe_react_first_render(node) {
   "use strict";
   return node;
 }
+
+// `React.Children.map(children, func, context)` of children the
+// specializer knows all of (see the engine's `react_children_map`), as
+// React 16.3.1 makes it: React's own `mapChildren` (MIT License, Copyright
+// (c) Facebook, Inc. and its affiliates), its key escaping and traversal
+// kept, its pooling dropped. `module` is React's module (for
+// `isValidElement` should a value not be known).
+function __pe_react_children_map(module, children, func, context) {
+  "use strict";
+  if (children == null) return children;
+  var result = [];
+  __pe_react_map_into(module, children, result, null, func, context);
+  return result;
+}
+
+function __pe_react_map_into(module, children, array, prefix, func, context) {
+  "use strict";
+  var escapedPrefix = "";
+  if (prefix != null) escapedPrefix = __pe_react_escape_user_key(prefix) + "/";
+  var book = { result: array, keyPrefix: escapedPrefix, func: func, context: context, count: 0 };
+  if (children == null) return;
+  __pe_react_traverse(module, children, "", book);
+}
+
+function __pe_react_traverse(module, children, nameSoFar, book) {
+  "use strict";
+  var type = typeof children;
+  if (type === "undefined" || type === "boolean") children = null;
+  var invoke = false;
+  if (children === null) invoke = true;
+  else if (type === "string" || type === "number") invoke = true;
+  else if (type === "object" && __pe_react_is_element(module, children)) invoke = true;
+  if (invoke) {
+    __pe_react_map_single(module, book, children, nameSoFar === "" ? "." + __pe_react_component_key(children, 0) : nameSoFar);
+    return 1;
+  }
+  var subtreeCount = 0;
+  var nextNamePrefix = nameSoFar === "" ? "." : nameSoFar + ":";
+  if (!Array.isArray(children)) throw new Error("__pe_react_children_map of children not known");
+  for (var i = 0; i < children.length; i++) {
+    var child = children[i];
+    subtreeCount += __pe_react_traverse(module, child, nextNamePrefix + __pe_react_component_key(child, i), book);
+  }
+  return subtreeCount;
+}
+
+function __pe_react_component_key(component, index) {
+  "use strict";
+  if (typeof component === "object" && component !== null && component.key != null) return __pe_react_escape_key(component.key);
+  return index.toString(36);
+}
+
+// (React's `escape`: `"$" + key` with each "=" written "=0" and each ":"
+// "=2", spelled as a loop.)
+function __pe_react_escape_key(key) {
+  "use strict";
+  var text = "" + key;
+  var escaped = "";
+  for (var i = 0; i < text.length; i++) {
+    var c = text.charAt(i);
+    escaped += c === "=" ? "=0" : c === ":" ? "=2" : c;
+  }
+  return "$" + escaped;
+}
+
+// (React's `escapeUserProvidedKey`: each run of "/" one "/" longer, spelled
+// as a loop.)
+function __pe_react_escape_user_key(text) {
+  "use strict";
+  var t = "" + text;
+  var out = "";
+  for (var i = 0; i < t.length; i++) {
+    var c = t.charAt(i);
+    out += c;
+    if (c === "/" && t.charAt(i + 1) !== "/") out += "/";
+  }
+  return out;
+}
+
+function __pe_react_map_single(module, book, child, childKey) {
+  "use strict";
+  var mapped = book.func.call(book.context, child, book.count++);
+  if (Array.isArray(mapped)) {
+    __pe_react_map_into(module, mapped, book.result, childKey, function(c) {
+      return c;
+    }, undefined);
+  } else if (mapped != null) {
+    if (__pe_react_is_element(module, mapped)) {
+      mapped = __pe_react_with_key(mapped, book.keyPrefix + (mapped.key && (!child || child.key !== mapped.key) ? __pe_react_escape_user_key(mapped.key) + "/" : "") + childKey);
+    }
+    book.result.push(mapped);
+  }
+}
+
+function __pe_react_is_element(module, value) {
+  "use strict";
+  return module.isValidElement(value);
+}
+
+function __pe_react_with_key(element, key) {
+  "use strict";
+  throw new Error("__pe_react_with_key runs only as the specializer's");
+}

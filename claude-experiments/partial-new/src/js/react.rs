@@ -60,6 +60,9 @@ pub(super) const MODULE: &str = "Module";
 pub(super) const ELEMENT: &str = "ReactElement";
 pub(super) const CREATE_ELEMENT: &str = "ReactCreateElement";
 pub(super) const CLONE_ELEMENT: &str = "ReactCloneElement";
+/// `React.Children` (`[module]`), and its `map` (`[that]`).
+pub(super) const REACT_CHILDREN: &str = "ReactChildren";
+pub(super) const CHILDREN_MAP: &str = "ReactChildrenMap";
 pub(super) const CREATE_CONTEXT: &str = "ReactCreateContext";
 /// `React.forwardRef` as read from React's module, and what its call made:
 /// a handle (`[render, runtime value]`, the function it was given a value
@@ -82,7 +85,13 @@ pub(super) fn is_handle(kind: &str) -> bool {
 /// when their inputs are known): `typeof` it is "function", and any other
 /// member of it is read at runtime.
 pub(super) fn is_callable_model(kind: &str) -> bool {
-    matches!(kind, CREATE_ELEMENT | CLONE_ELEMENT | CREATE_CONTEXT | FORWARD_REF_FN)
+    matches!(kind, CREATE_ELEMENT | CLONE_ELEMENT | CREATE_CONTEXT | FORWARD_REF_FN | CHILDREN_MAP)
+}
+
+/// A built-in value this module makes that is an object of React's module
+/// (its members read at runtime, but those modeled): `React.Children`.
+pub(super) fn is_model_object(kind: &str) -> bool {
+    kind == REACT_CHILDREN
 }
 
 /// The runtime value a handle (`data`, see `is_handle`) is.
@@ -152,6 +161,9 @@ const SAME_COMPONENT: &str = "__pe_react_same_component";
 const RENDER_ITEM: &str = "__pe_react_render_item";
 const IS_MAPPED: &str = "__pe_react_is_mapped";
 const MAP_NOW: &str = "__pe_react_map_now";
+const CHILDREN_MAP_MODEL: &str = "__pe_react_children_map";
+const IS_ELEMENT: &str = "__pe_react_is_element";
+const WITH_KEY: &str = "__pe_react_with_key";
 
 /// The module names `require` gives React's module for.
 const NAMES: &[&str] = &["react", "React"];
@@ -359,7 +371,7 @@ impl Js {
 impl React {
     pub(super) fn new(names: &[String]) -> React {
         let mut model = HashMap::new();
-        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT, MOUNT, COMPONENT, SET_STATE, FORCE_UPDATE, NEW, INVOKE, TRACK, FIRST_RENDER, GUARD_NOW, SAME_COMPONENT, IS_NODE, CHILDREN, RENDER_ITEM, IS_MAPPED, MAP_NOW] {
+        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT, MOUNT, COMPONENT, SET_STATE, FORCE_UPDATE, NEW, INVOKE, TRACK, FIRST_RENDER, GUARD_NOW, SAME_COMPONENT, IS_NODE, CHILDREN, RENDER_ITEM, IS_MAPPED, MAP_NOW, CHILDREN_MAP_MODEL, IS_ELEMENT, WITH_KEY] {
             let fid = names.iter().position(|m| m == n).unwrap_or_else(|| panic!("--react: the model function `{n}` (react_model.js) is not in the program"));
             model.insert(n, fid);
         }
@@ -577,6 +589,10 @@ impl Js {
             let c = s.alloc(HeapObj::Builtin { kind: CLONE_ELEMENT.into(), data: vec![Abs::Ref(addr)].into() });
             return Abs::Ref(c);
         }
+        if k == "Children" {
+            let c = s.alloc(HeapObj::Builtin { kind: REACT_CHILDREN.into(), data: vec![Abs::Ref(addr)].into() });
+            return Abs::Ref(c);
+        }
         if k == "forwardRef" {
             let c = s.alloc(HeapObj::Builtin { kind: FORWARD_REF_FN.into(), data: vec![Abs::Ref(addr)].into() });
             return Abs::Ref(c);
@@ -708,6 +724,14 @@ impl Js {
                 let m = mat(&data[0]);
                 RExpr::Get(Box::new(m), "cloneElement".into())
             }
+            REACT_CHILDREN => {
+                let m = mat(&data[0]);
+                RExpr::Get(Box::new(m), "Children".into())
+            }
+            CHILDREN_MAP => {
+                let c = mat(&data[0]);
+                RExpr::Get(Box::new(c), "map".into())
+            }
             ELEMENT => {
                 // `React.createElement(type, config, ...children)`: the
                 // config its props but `children`, with its key and ref.
@@ -808,6 +832,12 @@ impl Js {
                     eprintln!("[REACT] createElement not modeled: {:?}", args.iter().map(|a| match a { Abs::Ref(x) => format!("ref {:?}", s.heap.get(x).map(|o| format!("{o:?}").chars().take(60).collect::<String>())), o => format!("{o:?}") }).collect::<Vec<_>>());
                 }
                 made?
+            }
+            HeapObj::Builtin { kind, data } if kind == CHILDREN_MAP => {
+                let Abs::Ref(ch) = &data[0] else { unreachable!("React.Children.map of React.Children") };
+                let HeapObj::Builtin { data: cd, .. } = &s.heap[ch] else { unreachable!("React.Children") };
+                let module = cd[0].clone();
+                return self.react_children_map(s, module, args, pc, out, ret);
             }
             HeapObj::Builtin { kind, .. } if kind == CLONE_ELEMENT => {
                 let made = self.clone_element(s, args, pc, out);
@@ -913,6 +943,30 @@ impl Js {
                         || self.react_mapped_here(args.first()).is_some(),
                 ),
                 IS_MAPPED => Abs::Bool(self.react_mapped_here(args.first()).is_some()),
+                // (Whether a value is an element: known of one the specializer
+                // knows; else React's `isValidElement` asked at runtime.)
+                IS_ELEMENT => match args.get(1) {
+                    Some(v @ Abs::Ref(_)) if Js::is_element(&s.heap, Some(v)) => Abs::Bool(true),
+                    Some(Abs::Ref(_) | Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null) => Abs::Bool(false),
+                    Some(v @ Abs::Dyn(_)) => {
+                        let Some(Abs::Ref(m)) = args.first() else { unreachable!("__pe_react_is_element(module, value)") };
+                        let HeapObj::Builtin { data: md, .. } = &s.heap[m] else { unreachable!("a module handle") };
+                        let callee = RExpr::Get(Box::new(module_value(md)), "isValidElement".into());
+                        let x = v.to_rexpr();
+                        self.runtime_call(s, callee, vec![x], pc, out)
+                    }
+                    _ => unreachable!("__pe_react_is_element(module, value)"),
+                },
+                // (React's `cloneAndReplaceKey`: the element with that key.)
+                WITH_KEY => match (args.first(), args.get(1)) {
+                    (Some(Abs::Ref(e)), Some(Abs::Str(k))) if Js::is_element(&s.heap, args.first()) => {
+                        let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!("an element") };
+                        let mut nd = data.to_vec();
+                        nd[E_KEY] = Abs::Str(k.clone());
+                        Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+                    }
+                    other => unreachable!("__pe_react_with_key of an element and a key the specializer knows: {other:?}"),
+                },
                 // (The list rendered here: what stands for it, see
                 // `react_settle_mapped`.)
                 MAP_NOW => {
@@ -2474,6 +2528,58 @@ impl Js {
         let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
         let data = vec![module, ty, key, r, Abs::Ref(p), Abs::Bool(spread), Abs::Bool(props_known), Abs::Undef];
         Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })))
+    }
+
+    /// `React.Children.map(children, func, context)` of children all
+    /// known (arrays, elements whose keys are known, primitives: see
+    /// `known_children`) and a function of known code: React's own
+    /// `mapChildren` run (`__pe_react_children_map`), when doing so here
+    /// unfolds to straight-line code (a probe of it, see `call_unfolds`);
+    /// else `None`, the call made at runtime.
+    fn react_children_map(&self, s: &mut State, module: Abs, args: &[Abs], pc: usize, out: &mut Vec<Op>, ret: RetMode) -> Option<Step<Js>> {
+        let react = self.react.as_ref()?;
+        let children = args.first().cloned().unwrap_or(Abs::Undef);
+        let func = args.get(1).cloned().unwrap_or(Abs::Undef);
+        let context = args.get(2).cloned().unwrap_or(Abs::Undef);
+        if self.facts_off || !self.pristine("String") || !self.pristine("Number") || !self.pristine("Array") || !self.known_children(s, &children, 0) {
+            return None;
+        }
+        let known_fn = match &func {
+            Abs::Ref(f) => matches!(s.heap.get(f), Some(HeapObj::Closure { .. })),
+            Abs::Dyn(RExpr::Var(v)) => s.facts.get(v).is_some_and(|i| i.callee.is_some()),
+            _ => false,
+        };
+        if !known_fn {
+            return None;
+        }
+        let model = Abs::Ref(s.alloc(HeapObj::Closure { fid: react.model[CHILDREN_MAP_MODEL], captured: vec![], props: vec![], proto: INTRINSIC_PROTO, known: true, once: false, ident: None }));
+        let margs = vec![module, children, func, context];
+        if !self.call_unfolds(s.clone(), model.clone(), &margs, &Abs::Undef, pc) {
+            if env_flag!("REACT_DEBUG") {
+                eprintln!("[REACT] React.Children.map does not unfold");
+            }
+            return None;
+        }
+        s.top_mut().ostack.push(model);
+        s.top_mut().ostack.extend(margs);
+        let saved = self.probing_known_call.replace(true);
+        let step = self.do_call(s, 4, pc, out, Abs::Undef, ret, Abs::Undef);
+        self.probing_known_call.set(saved);
+        Some(step)
+    }
+
+    /// Children the specializer knows all of: a primitive, an element whose
+    /// key is known, or an array of such (`React.Children` walks no other).
+    fn known_children(&self, s: &State, v: &Abs, depth: usize) -> bool {
+        match v {
+            Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => true,
+            Abs::Ref(a) if depth < 16 => match s.heap.get(a) {
+                Some(HeapObj::Builtin { kind, data }) if kind == ELEMENT => matches!(data[E_KEY], Abs::Null | Abs::Str(_) | Abs::Num(_)),
+                Some(HeapObj::Array(arr)) => arr.props.is_empty() && arr.holes.is_empty() && arr.elems.iter().all(|e| self.known_children(s, e, depth + 1)),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     /// `React.cloneElement(element, config, ...children)` of an element
