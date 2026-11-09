@@ -1554,7 +1554,12 @@ impl Js {
     /// meets the choice makes it escape, as `c ? t : f`.
     pub(super) fn react_fn_choice(&self, s: &mut State, t: &Abs, f: &Abs) -> Option<(Abs, Abs)> {
         self.react.as_ref()?;
-        let known = |v: &Abs| matches!(v, Abs::Dyn(RExpr::Var(x)) if !self.facts_off && s.facts.get(x).is_some_and(|i| i.callee.is_some()));
+        // (Or a closure of its code that is that value, already.)
+        let known = |v: &Abs| match v {
+            Abs::Dyn(RExpr::Var(x)) => !self.facts_off && s.facts.get(x).is_some_and(|i| i.callee.is_some()),
+            Abs::Ref(c) => matches!(s.heap.get(c), Some(HeapObj::Closure { ident: Some(_), .. })),
+            _ => false,
+        };
         if !(known(t) && known(f)) || t == f {
             return None;
         }

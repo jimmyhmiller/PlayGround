@@ -9201,6 +9201,19 @@ impl Js {
                     // does nothing.
                     let len = s.top().ostack.len();
                     let (c, t, f) = (s.top().ostack[len - 3].clone(), s.top().ostack[len - 2].clone(), s.top().ostack[len - 1].clone());
+                    // (A side that is a choice on the same condition is the
+                    // side of it that condition takes there: `c ? (c ? x :
+                    // y) : z` is `c ? x : z`.)
+                    let settle = |v: Abs, truthy: bool| match &v {
+                        Abs::Ref(x) => match s.heap.get(x) {
+                            Some(HeapObj::Choice { cond, a, b }) if *cond == c => if truthy { a.clone() } else { b.clone() },
+                            _ => v,
+                        },
+                        _ => v,
+                    };
+                    let (t, f) = (settle(t, true), settle(f, false));
+                    s.top_mut().ostack[len - 2] = t.clone();
+                    s.top_mut().ostack[len - 1] = f.clone();
                     let quiet = matches!(&c, Abs::Dyn(e) if !self.throws(e) && !self.converts_unknown_in(s, e));
                     // (Two functions of known code, to a host model that
                     // renders each: a choice of the two, see
@@ -10521,7 +10534,9 @@ impl Js {
                 },
                 Instr::OpaqueOp { op, arity: 1 } => op == "!" || op == "typeof",
                 Instr::OpaqueOp { op, arity: 2 } => op == "==" || op == "!=",
-                Instr::OpaqueOp { op, arity: 3 } => op == "?:" && pos == 0,
+                // (`?:` meets a choice as its condition, and as a side: a
+                // choice of it, or the side of it its condition takes.)
+                Instr::OpaqueOp { op, arity: 3 } => op == "?:",
                 Instr::Bin(Bop::Eq | Bop::Ne) => true,
                 Instr::GetIndex => pos == 0,
                 Instr::SetPropOp(_) | Instr::DeletePropOp(_) | Instr::SetIndexOp => pos == 0,
