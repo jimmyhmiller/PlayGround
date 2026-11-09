@@ -1634,6 +1634,12 @@ impl Js {
         let mut out = Vec::with_capacity(arr.elems.len());
         for e in arr.elems.iter() {
             let Abs::Ref(x) = e else { return None };
+            // (A nested array, as React renders it, a fragment within: its
+            // elements so too.)
+            if matches!(s.heap.get(x), Some(HeapObj::Array(_))) {
+                out.push(self.rekeyed_items(s, e, here)?);
+                continue;
+            }
             let Some(HeapObj::Builtin { kind, data }) = s.heap.get(x).cloned() else { return None };
             if kind != ELEMENT {
                 return None;

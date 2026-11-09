@@ -142,7 +142,9 @@ pub struct Info {
     /// ToNumeric of the value may be NaN.
     pub nan: bool,
     pub truthy: Option<bool>,
-    /// Strictly equal to this primitive constant (never NaN).
+    /// Strictly equal to this primitive constant (never NaN), or, for a
+    /// known property, the value of this residual binding (a variable no
+    /// code assigns: see `Js::object_assign_info`).
     pub eq: Option<RExpr>,
     /// Strictly unequal to each of these primitive constants.
     pub ne: Vec<RExpr>,
@@ -293,8 +295,8 @@ impl Info {
                 }
             }
         }
-        if let Some(c) = &self.eq {
-            return Info::of_const(c).and_then(|i| i.truthy);
+        if let Some(t) = self.eq.as_ref().and_then(Info::of_const).and_then(|i| i.truthy) {
+            return Some(t);
         }
         if self.types & !(T_OBJ | T_FUNC | T_SYM) == 0 {
             return Some(true);
@@ -815,6 +817,21 @@ impl Info {
                 vs.contains(&v) || c.1.mentions(v) || c.2.mentions(v)
             }
             None => false,
+        }
+    }
+
+    /// The variables the values of the object's known and frozen
+    /// properties name (a property known to hold a residual binding's
+    /// value: see `Js::object_assign_info`).
+    pub fn property_vars(&self, out: &mut Vec<usize>) {
+        for (_, e) in &self.fixed {
+            crate::coalesce::rexpr_vars(e, out);
+        }
+        for (_, pi) in &self.props {
+            if let Some(e) = &pi.eq {
+                crate::coalesce::rexpr_vars(e, out);
+            }
+            pi.property_vars(out);
         }
     }
 }

@@ -1829,9 +1829,19 @@ impl State {
         }
         let mut named: std::collections::HashSet<usize> = vars.into_iter().collect();
         // (And what a kept fact names: a known function's captures, its
-        // methods and its [[Prototype]].)
+        // methods and its [[Prototype]]; the values its object's known and
+        // frozen properties are.)
         let mut todo: Vec<usize> = named.iter().copied().collect();
         while let Some(v) = todo.pop() {
+            if let Some(i) = self.facts.get(&v) {
+                let mut vs = Vec::new();
+                i.property_vars(&mut vs);
+                for w in vs {
+                    if named.insert(w) {
+                        todo.push(w);
+                    }
+                }
+            }
             let Some(kf) = self.facts.get(&v).and_then(|i| i.callee.clone()) else { continue };
             let known = kf.caps.iter().map(|c| &c.value).chain(kf.methods.iter().map(|(_, m)| m)).chain(kf.statics.iter().map(|(_, m)| m));
             let mut vs = Vec::new();
@@ -4460,6 +4470,12 @@ impl Js {
     /// rfid, i)` (0: its `i`-th taken value, 1: its `i`-th parameter, 2: its
     /// `arguments`, 3: a root's own value, see `react`): one id each, apart
     /// from every other band.
+    /// Whether `x` is a residual function's capture, parameter or other
+    /// binding `residual_var` interns: a variable no code assigns.
+    fn is_residual_binding(x: usize) -> bool {
+        (3_650_000_000..3_800_000_000).contains(&x)
+    }
+
     fn residual_var(&self, kind: u8, rfid: usize, i: usize) -> usize {
         let mut ids = self.residual_var_ids.borrow_mut();
         let n = ids.len();
@@ -8009,6 +8025,10 @@ impl Js {
                     if let Some(c) = known.as_ref().and_then(|pi| pi.eq.as_ref()).and_then(Abs::from_const_rexpr) {
                         return self.push(s, c);
                     }
+                    // (Or a variable it is known to hold: that value.)
+                    if let Some(e @ RExpr::Var(_)) = known.as_ref().and_then(|pi| pi.eq.clone()) {
+                        return self.push(s, Abs::Dyn(e));
+                    }
                     // (React's props, read-only: read once.)
                     if let Some(val) = self.react.as_ref().and_then(|_| self.react_props_read(s, *v, k, known.clone(), pc, out)) {
                         return self.push(s, val);
@@ -9740,6 +9760,16 @@ impl Js {
         g
     }
 
+    /// What an assigned variable keeps of its value's info: its types and
+    /// what it is as an object (its known code, its frozen properties, that
+    /// it is ordinary). A value's exact constant or range would tell a
+    /// loop's first iteration from its later ones, where the states are
+    /// otherwise the same and the loop ties; an object's identity facts are
+    /// finitely many.
+    fn identity_info(full: Info) -> Info {
+        Info { types: full.types, callee: full.callee, fixed: full.fixed, ordinary: full.ordinary, ..Info::top() }
+    }
+
     /// Update `st`'s facts for the variables `ops` define, in order: an
     /// assigned variable holds its expression's value; one a residual `try`
     /// may have assigned is no longer known.
@@ -9767,9 +9797,7 @@ impl Js {
             }
             match op {
                 Op::Assign { var, expr } | Op::Eval { dst: var, expr } => {
-                    // (Only the type: a value's exact constant or range would
-                    // tell a loop's first iteration from its later ones, where
-                    // the states are otherwise the same and the loop ties.)
+                    // (Only what `identity_info` keeps.)
                     let info = {
                         let facts = &st.facts;
                         let lookup = |v: usize| facts.get(&v).cloned();
@@ -9777,7 +9805,7 @@ impl Js {
                         // (A declared unknown value: what is declared.)
                         match self.declared_types.borrow().get(var) {
                             Some((e, info)) if e == expr => info.clone(),
-                            _ => crate::facts::Info { types: full.types, ..crate::facts::Info::top() },
+                            _ => Js::identity_info(full),
                         }
                     };
                     let info = self.pending_info.borrow().get(var).cloned().unwrap_or(info);
@@ -17425,6 +17453,13 @@ impl Js {
                 }
                 let info = match &p.val {
                     PVal::Data(v @ (Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Null | Abs::Undef)) => Info::of_const(&v.to_rexpr()),
+                    // (A residual function's capture or parameter, which no
+                    // code assigns: that value, and what is known of it.)
+                    PVal::Data(Abs::Dyn(RExpr::Var(x))) if Js::is_residual_binding(*x) => {
+                        let mut i = s.facts.get(x).cloned().unwrap_or_else(Info::top);
+                        i.eq = Some(RExpr::Var(*x));
+                        Some(i)
+                    }
                     _ => None,
                 };
                 props.retain(|(k, _)| *k != p.key);
@@ -18405,6 +18440,15 @@ impl Js {
             }
             let id = self.stable_id(func, slot);
             if cur != Abs::Dyn(RExpr::Var(id)) {
+                // (What the value is as an object, for the variable it is
+                // now: the facts about the variables it reads may be gone
+                // by the time the assignment is tracked, nothing naming
+                // them any longer. See `track_defs_inner`.)
+                if let Some(i) = self.info_abs(ns, &cur).map(Js::identity_info).filter(|i| !i.is_top()) {
+                    let mut pending = self.pending_info.borrow_mut();
+                    pending.insert(self.loop_tmp(func, slot), i.clone());
+                    pending.insert(id, i);
+                }
                 updates.push((self.loop_tmp(func, slot), id, cur.to_rexpr()));
             }
             ns.frames[fi].locals[slot] = Abs::Dyn(RExpr::Var(id));
