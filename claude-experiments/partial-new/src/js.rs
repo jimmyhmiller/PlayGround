@@ -401,6 +401,9 @@ pub struct FuncDef {
     /// is passed as is. In sloppy code an `undefined`/`null` `this` becomes
     /// the global object.
     pub strict: bool,
+    /// Its source text (`Function.prototype.toString`'s result for it), when
+    /// it has one in the program's source.
+    pub source_text: Option<String>,
     pub body: Vec<Stmt>,
 }
 
@@ -751,17 +754,120 @@ enum PVal {
 
 /// An own property: key, value and attribute bits. Kept in creation order,
 /// which is what `Object.keys`, `for..in` and `JSON.stringify` observe (after
-/// integer keys, which `own_keys` sorts first).
+/// integer keys, which `own_keys` sorts first; symbol keys come last).
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct Prop {
-    key: String,
+    key: PKey,
     val: PVal,
     attrs: u8,
 }
 
 impl Prop {
-    fn data(key: String, v: Abs) -> Prop {
-        Prop { key, val: PVal::Data(v), attrs: DEFAULT_ATTRS }
+    fn data(key: impl Into<PKey>, v: Abs) -> Prop {
+        Prop { key: key.into(), val: PVal::Data(v), attrs: DEFAULT_ATTRS }
+    }
+}
+
+/// A property key: a string, or a symbol this model knows by its name (see
+/// `Sym`). A symbol key never equals a string one.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum PKey {
+    Str(String),
+    Sym(Sym),
+}
+
+/// A symbol known statically: a well-known one (`Symbol.iterator`, by the
+/// name after `Symbol.`) or one in the global registry (`Symbol.for(s)`,
+/// by `s`), the same symbol wherever it is read while `Symbol` is the
+/// standard one.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum Sym {
+    WellKnown(String),
+    Registered(String),
+}
+
+impl PKey {
+    /// The key as a string, if it is a string key.
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            PKey::Str(s) => Some(s),
+            PKey::Sym(_) => None,
+        }
+    }
+
+    fn is_sym(&self) -> bool {
+        matches!(self, PKey::Sym(_))
+    }
+
+    /// The key as a residual expression: the string, or the symbol read
+    /// from `Symbol`.
+    fn to_rexpr(&self) -> RExpr {
+        match self {
+            PKey::Str(s) => RExpr::Str(s.clone()),
+            PKey::Sym(sym) => sym.to_rexpr(),
+        }
+    }
+
+    /// A label for the key (shape labels, debugging): a string key as it is,
+    /// a symbol as `@@name` / `@@for(name)`.
+    fn label(&self) -> String {
+        match self {
+            PKey::Str(s) => s.clone(),
+            PKey::Sym(Sym::WellKnown(n)) => format!("@@{n}"),
+            PKey::Sym(Sym::Registered(n)) => format!("@@for({n:?})"),
+        }
+    }
+}
+
+impl Sym {
+    fn to_rexpr(&self) -> RExpr {
+        let symbol = Box::new(RExpr::Global("Symbol".into()));
+        match self {
+            Sym::WellKnown(n) => RExpr::Get(symbol, n.clone()),
+            Sym::Registered(n) => RExpr::Call(Box::new(RExpr::Get(symbol, "for".into())), vec![RExpr::Str(n.clone())]),
+        }
+    }
+}
+
+impl From<String> for PKey {
+    fn from(s: String) -> PKey {
+        PKey::Str(s)
+    }
+}
+
+impl From<&str> for PKey {
+    fn from(s: &str) -> PKey {
+        PKey::Str(s.to_string())
+    }
+}
+
+impl From<&PKey> for PKey {
+    fn from(k: &PKey) -> PKey {
+        k.clone()
+    }
+}
+
+impl From<&String> for PKey {
+    fn from(s: &String) -> PKey {
+        PKey::Str(s.clone())
+    }
+}
+
+impl PartialEq<str> for PKey {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == Some(other)
+    }
+}
+
+impl PartialEq<&str> for PKey {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == Some(*other)
+    }
+}
+
+impl PartialEq<String> for PKey {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == Some(other.as_str())
     }
 }
 
@@ -778,11 +884,14 @@ struct ArrayObj {
     props: Vec<Prop>,
     holes: std::collections::BTreeSet<usize>,
     proto: Abs,
+    /// `Object.freeze` made it so: its elements and `length` read-only, no
+    /// property can be added (its `props` carry their own attributes).
+    frozen: bool,
 }
 
 impl Default for ArrayObj {
     fn default() -> Self {
-        ArrayObj { elems: Vec::new(), props: Vec::new(), holes: Default::default(), proto: INTRINSIC_PROTO }
+        ArrayObj { elems: Vec::new(), props: Vec::new(), holes: Default::default(), proto: INTRINSIC_PROTO, frozen: false }
     }
 }
 
@@ -879,7 +988,10 @@ enum HeapObj {
     /// arguments object is an ordinary object tagged `Arguments`), and its
     /// entries in class-private stores that are runtime values (see
     /// `PrivEntry`).
-    Object { props: Vec<Prop>, proto: Abs, class: ObjClass, private: Vec<PrivEntry> },
+    ///
+    /// `extensible`: its `[[Extensible]]` (false once `Object.freeze`,
+    /// `seal` or `preventExtensions` made it so: no property can be added).
+    Object { props: Vec<Prop>, proto: Abs, class: ObjClass, private: Vec<PrivEntry>, extensible: bool },
     /// An array (prototype `%Array.prototype%`): its elements, and any named
     /// own properties (a match result's `index`/`input`/`groups`, `arr.k = v`).
     Array(ArrayObj),
@@ -1265,8 +1377,8 @@ struct PendingJoin {
 fn class_objects(heap: &Heap, c: usize) -> Option<Vec<(usize, HeapObj)>> {
     let co = heap.get(&c)?;
     let HeapObj::Closure { props, .. } = co else { return None };
-    let p = props.iter().find_map(|pr| match (&*pr.key, &pr.val) {
-        ("prototype", PVal::Data(Abs::Ref(p))) => Some(*p),
+    let p = props.iter().find_map(|pr| match (pr.key.as_str(), &pr.val) {
+        (Some("prototype"), PVal::Data(Abs::Ref(p))) => Some(*p),
         _ => None,
     })?;
     let po = heap.get(&p)?;
@@ -1305,7 +1417,7 @@ const GEN_DONE: u8 = 3;
 
 impl HeapObj {
     fn object(props: Vec<Prop>) -> HeapObj {
-        HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }
+        HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true }
     }
     fn closure(fid: usize, captured: Vec<Abs>) -> HeapObj {
         HeapObj::Closure { fid, captured, props: Vec::new(), proto: INTRINSIC_PROTO, known: true, once: false, ident: None }
@@ -1463,6 +1575,10 @@ impl HeapObj {
             _ => None,
         }
     }
+    /// The own property of key `k` (a string or a symbol), if present.
+    fn own_key(&self, k: &PKey) -> Option<&Prop> {
+        self.props()?.iter().find(|p| p.key == *k)
+    }
     /// The own property `k`, if present.
     fn own(&self, k: &str) -> Option<&Prop> {
         self.props()?.iter().find(|p| p.key == k)
@@ -1477,8 +1593,8 @@ impl HeapObj {
     /// A plain data object: intrinsic prototype, only default-attribute data
     /// properties. The common case, materialized as an object literal.
     fn is_plain_object(&self) -> bool {
-        matches!(self, HeapObj::Object { props, proto: Abs::Undef, class: ObjClass::Ordinary | ObjClass::FinalCell { .. }, .. }
-            if props.iter().all(|p| p.attrs == DEFAULT_ATTRS && matches!(p.val, PVal::Data(_))))
+        matches!(self, HeapObj::Object { props, proto: Abs::Undef, class: ObjClass::Ordinary | ObjClass::FinalCell { .. }, extensible: true, .. }
+            if props.iter().all(|p| p.attrs == DEFAULT_ATTRS && matches!(p.val, PVal::Data(_)) && !p.key.is_sym()))
     }
 }
 
@@ -3554,6 +3670,8 @@ pub struct Js {
     /// Per function: a class constructor whose class may be emitted from
     /// its source (`FuncDef::class_source`).
     fn_class_source: Vec<Option<ClassSourceCaps>>,
+    /// Each function's source text, when known (`FuncDef::source_text`).
+    fn_source_text: Vec<Option<std::rc::Rc<str>>>,
     /// Per function: `FuncDef::this_forward`.
     fn_this_forward: Vec<Option<usize>>,
     /// While a function's own prototype is being materialized: that
@@ -4429,6 +4547,7 @@ impl Js {
             instance_uses: program.iter().map(|f| f.instance_uses.clone()).collect(),
             symbol_temps: std::cell::RefCell::new(std::collections::HashSet::new()),
             fn_class_source: program.iter().map(|f| f.class_source.clone()).collect(),
+            fn_source_text: program.iter().map(|f| f.source_text.as_deref().map(std::rc::Rc::from)).collect(),
             fn_this_forward: program.iter().map(|f| f.this_forward).collect(),
             pending_proto: std::cell::Cell::new(None),
             proto_taken: std::cell::Cell::new(false),
@@ -4577,16 +4696,15 @@ impl Js {
 
     /// Does an instance whose `[[Prototype]]` is `proto` iterate as `base`'s
     /// own instances do: the chain modeled objects down to the standard
-    /// `%base.prototype%` (a modeled object has no symbol-keyed property:
-    /// defining one makes it a runtime value, so none overrides
-    /// `@@iterator`)?
+    /// `%base.prototype%`, none of them with an `@@iterator` of its own?
     fn subclass_iterates(&self, heap: &Heap, proto: &Abs, base: &str) -> bool {
+        let iterator = PKey::Sym(Sym::WellKnown("iterator".into()));
         let mut cur = proto.clone();
         for _ in 0..10_000 {
             match &cur {
                 Abs::Undef => return true,
                 Abs::Ref(p) => match &heap[p] {
-                    HeapObj::Object { proto: next, .. } if *next != INTRINSIC_PROTO => cur = next.clone(),
+                    o @ HeapObj::Object { proto: next, .. } if *next != INTRINSIC_PROTO && o.own_key(&iterator).is_none() => cur = next.clone(),
                     _ => return false,
                 },
                 Abs::Dyn(e) => return is_intrinsic_proto(e, base) && self.pristine(base),
@@ -4600,7 +4718,8 @@ impl Js {
     /// its elements, unless it is a subclass's whose iteration is not
     /// known to be `Array`'s (`subclass_iterates`).
     fn iterated_elems(&self, heap: &Heap, a: &ArrayObj) -> Option<Vec<Abs>> {
-        (a.standard() || self.subclass_iterates(heap, &a.proto, "Array")).then(|| a.elems.clone())
+        let own = a.props.iter().any(|p| p.key == PKey::Sym(Sym::WellKnown("iterator".into())));
+        (!own && (a.standard() || self.subclass_iterates(heap, &a.proto, "Array"))).then(|| a.elems.clone())
     }
 
     /// Does the array at `addr` convert to a primitive with the standard
@@ -5099,12 +5218,16 @@ impl Js {
         if !inherits {
             return None;
         }
+        // (A symbol-keyed member: not forwarded by name.)
+        if pprops.iter().any(|pr| pr.key.is_sym()) {
+            return None;
+        }
         Some(
             pprops
                 .iter()
                 .filter(|pr| pr.key != "constructor")
-                .filter_map(|pr| match &pr.val {
-                    PVal::Data(v @ Abs::Ref(m)) if matches!(heap.get(m), Some(HeapObj::Closure { .. })) => Some((pr.key.clone(), v.clone())),
+                .filter_map(|pr| match (&pr.val, pr.key.as_str()) {
+                    (PVal::Data(v @ Abs::Ref(m)), Some(k)) if matches!(heap.get(m), Some(HeapObj::Closure { .. })) => Some((k.to_string(), v.clone())),
                     _ => None,
                 })
                 .collect(),
@@ -5131,7 +5254,7 @@ impl Js {
         inherits
             && pp.len() == 1 + methods.len()
             && pp.first().is_some_and(|c| c.key == "constructor" && c.val == PVal::Data(Abs::Ref(addr)))
-            && pp[1..].iter().all(|q| methods.iter().any(|(n, _)| *n == q.key) && matches!(&q.val, PVal::Data(Abs::Ref(m)) if matches!(heap.get(m), Some(HeapObj::Closure { .. }))))
+            && pp[1..].iter().all(|q| methods.iter().any(|(n, _)| q.key == *n) && matches!(&q.val, PVal::Data(Abs::Ref(m)) if matches!(heap.get(m), Some(HeapObj::Closure { .. }))))
     }
 
     /// What the function object at `addr` holds (see `facts::FnObject`).
@@ -5155,7 +5278,8 @@ impl Js {
                             Some(HeapObj::Object { props: rp, proto, class: ObjClass::Ordinary, .. }) if *proto == INTRINSIC_PROTO => rp
                                 .iter()
                                 .map(|q| match &q.val {
-                                    PVal::Data(x) if q.attrs & ENUMERABLE != 0 => prim(x).map(|e| (q.key.clone(), e)),
+                                    // (A symbol-keyed property: no record.)
+                                    PVal::Data(x) if q.attrs & ENUMERABLE != 0 => q.key.as_str().and_then(|k| prim(x).map(|e| (k.to_string(), e))),
                                     _ => None,
                                 })
                                 .collect::<Option<Vec<_>>>()
@@ -5166,7 +5290,12 @@ impl Js {
                     }),
                     PVal::Accessor { .. } => None,
                 };
-                (p.key.clone(), v)
+                // (A symbol key by its label, its value unknown: no string
+                // read can find it, and it is not left out.)
+                match &p.key {
+                    PKey::Str(k) => (k.clone(), v),
+                    sym => (sym.label(), None),
+                }
             })
             .collect();
         let parent = match heap.get(&addr) {
@@ -5275,6 +5404,29 @@ impl Js {
             pending_proto: self.pending_proto.replace(None),
             proto_taken: self.proto_taken.replace(false),
         }
+    }
+
+    /// A copy of the materialization's state (`take_mat_state`'s), left in
+    /// place: to put back with `reset_mat_state` when a making tried aside
+    /// is dropped (what it drained or registered must not be lost).
+    fn copy_mat_state(&self) -> MatState {
+        MatState {
+            depth: self.mat_closure_depth.get(),
+            deferred: self.mat_deferred.borrow().clone(),
+            in_progress: self.mat_in_progress.borrow().clone(),
+            pending: self.mat_pending.borrow().clone(),
+            pending_proto: self.pending_proto.get(),
+            proto_taken: self.proto_taken.get(),
+        }
+    }
+
+    fn reset_mat_state(&self, s: MatState) {
+        self.mat_closure_depth.set(s.depth);
+        *self.mat_deferred.borrow_mut() = s.deferred;
+        *self.mat_in_progress.borrow_mut() = s.in_progress;
+        *self.mat_pending.borrow_mut() = s.pending;
+        self.pending_proto.set(s.pending_proto);
+        self.proto_taken.set(s.proto_taken);
     }
 
     fn restore_mat_state(&self, s: MatState) {
@@ -5621,10 +5773,11 @@ impl Js {
             return v;
         }
         Abs::Ref(s.alloc(HeapObj::Object {
-            props: vec![Prop { key: "value".to_string(), val: PVal::Data(v), attrs: DEFAULT_ATTRS }],
+            props: vec![Prop::data("value", v)],
             proto: Abs::Undef,
             class: ObjClass::FinalCell { made: None },
             private: Vec::new(),
+            extensible: true,
         }))
     }
 
@@ -5650,7 +5803,7 @@ impl Js {
             }
             KnownVal::Record(fields) => {
                 let props = fields.into_iter().map(|(k, p)| Prop::data(k, self.known_abs(s, p))).collect();
-                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }))
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true }))
             }
             KnownVal::List(items) => {
                 let elems: Vec<Abs> = items.into_iter().map(|p| self.known_abs(s, p)).collect();
@@ -5962,7 +6115,7 @@ impl Js {
     /// unmodified `Symbol`), by name.
     fn well_known_symbol<'v>(&self, v: &'v Abs) -> Option<&'v str> {
         const WELL_KNOWN: &[&str] = &[
-            "asyncIterator", "hasInstance", "isConcatSpreadable", "iterator", "match", "matchAll", "replace", "search",
+            "asyncDispose", "asyncIterator", "dispose", "hasInstance", "isConcatSpreadable", "iterator", "match", "matchAll", "replace", "search",
             "species", "split", "toPrimitive", "toStringTag", "unscopables",
         ];
         match v {
@@ -5970,6 +6123,109 @@ impl Js {
                 Some(k.as_str())
             }
             _ => None,
+        }
+    }
+
+    /// The symbol `v` is when it is known statically (see `Sym`): a
+    /// well-known one, or `Symbol.for(s)` of a static string.
+    fn sym_of(&self, v: &Abs) -> Option<Sym> {
+        if let Some(n) = self.well_known_symbol(v) {
+            return Some(Sym::WellKnown(n.to_string()));
+        }
+        match v {
+            Abs::Dyn(RExpr::Call(f, args)) if self.pristine("Symbol") => match (&**f, args.as_slice()) {
+                (RExpr::Get(g, m), [RExpr::Str(k)]) if m == "for" && matches!(&**g, RExpr::Global(n) if n == "Symbol") => Some(Sym::Registered(k.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `k` looked up from the modeled object at `addr` up its chain, for a
+    /// symbol `k`: an own or inherited modeled property, or what the
+    /// intrinsic prototype the chain ends at has (while standard: none of
+    /// `Object.prototype`'s keys is a symbol; `Function.prototype` has
+    /// `@@hasInstance`). `Unknown` for a chain this model does not know.
+    fn sym_lookup(&self, heap: &Heap, addr: usize, k: &Sym) -> Found {
+        let key = PKey::Sym(k.clone());
+        let mut cur = addr;
+        for _ in 0..10_000 {
+            let o = &heap[&cur];
+            // (A proxy whose handler has no `get`: its target's.)
+            if let Some(t) = proxy_target_without(heap, o, &["get"]) {
+                cur = t;
+                continue;
+            }
+            let function = match o {
+                HeapObj::Object { .. } => false,
+                HeapObj::Closure { known: true, .. } => true,
+                _ => return Found::Unknown,
+            };
+            if let Some(p) = o.own_key(&key) {
+                return match &p.val {
+                    PVal::Data(v) => Found::Data(v.clone()),
+                    PVal::Accessor { get, set } => Found::Accessor { get: get.clone(), set: set.clone() },
+                };
+            }
+            // (An arguments object's own `@@iterator`, implied: not modeled.)
+            if matches!(o, HeapObj::Object { class: ObjClass::Arguments { .. }, .. }) && *k == Sym::WellKnown("iterator".into()) {
+                return Found::Unknown;
+            }
+            let (HeapObj::Object { proto, .. } | HeapObj::Closure { proto, .. }) = o else { unreachable!() };
+            match proto {
+                Abs::Undef => {
+                    return if function && *k == Sym::WellKnown("hasInstance".into()) {
+                        Found::Unknown
+                    } else if self.intrinsic_protos_pristine(function) {
+                        Found::Missing
+                    } else {
+                        Found::Unknown
+                    };
+                }
+                Abs::Null => return Found::Missing,
+                Abs::Ref(p) => cur = *p,
+                _ => return Found::Unknown,
+            }
+        }
+        panic!("prototype chain too long (a cycle?)")
+    }
+
+    /// Does `o[k] = v` for a symbol `k` on the modeled object at `addr` just
+    /// make or update an own data property (no setter or read-only property
+    /// on its chain; `Function.prototype`'s `@@hasInstance` is read-only)?
+    fn sym_set_static(&self, heap: &Heap, addr: usize, k: &Sym) -> bool {
+        if let Some(p) = heap[&addr].own_key(&PKey::Sym(k.clone())) {
+            return matches!(p.val, PVal::Data(_)) && p.attrs & WRITABLE != 0;
+        }
+        if !extensible(&heap[&addr]) {
+            return false;
+        }
+        match self.sym_lookup(heap, addr, k) {
+            Found::Missing => true,
+            Found::Data(_) => {
+                // (Inherited: a writable one is shadowed.)
+                let mut cur = addr;
+                loop {
+                    let o = &heap[&cur];
+                    if let Some(p) = o.own_key(&PKey::Sym(k.clone())) {
+                        return p.attrs & WRITABLE != 0;
+                    }
+                    match o {
+                        HeapObj::Object { proto: Abs::Ref(p), .. } | HeapObj::Closure { proto: Abs::Ref(p), .. } => cur = *p,
+                        _ => return false,
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The key `v` names on an object: a string (ToPropertyKey of a static
+    /// primitive) or a symbol known statically.
+    fn prop_key(&self, s: &State, v: &Abs) -> Option<PKey> {
+        match self.sym_of(v) {
+            Some(sym) => Some(PKey::Sym(sym)),
+            None => self.prop_key_static(s, v).map(PKey::Str),
         }
     }
 
@@ -6039,6 +6295,16 @@ impl Js {
                     return false;
                 }
             }
+            // (A member of a standard built-in object, `Object.create`, or of
+            // a standard constructor's `prototype`: a read of an object.)
+            let builtin_object = |b: &RExpr| match b {
+                RExpr::Global(g) => matches!(builtin_typeof(g), Some("function" | "object")) && self.pristine(g),
+                RExpr::Get(c2, p) => p == "prototype" && matches!(&**c2, RExpr::Global(g) if builtin_prototype_typeof(g).is_some() && self.pristine(g)),
+                _ => false,
+            };
+            if builtin_object(c) {
+                return false;
+            }
             // (A variable's cell: its `value` is a data property.)
             if let (RExpr::Var(v), "value") = (&**c, k.as_str()) {
                 if self.cell_vars.borrow().contains(v) {
@@ -6050,6 +6316,10 @@ impl Js {
                 return false;
             }
         }
+        // (`Symbol.for` of a string: total.)
+        if self.sym_of(&Abs::Dyn(e.clone())).is_some() {
+            return false;
+        }
         may_throw(e)
     }
 
@@ -6058,7 +6328,7 @@ impl Js {
     /// property (or none) of an ordinary object or known function?
     fn delete_is_static(&self, s: &State, addr: usize, key: &Abs) -> bool {
         match (&s.heap[&addr], key) {
-            (HeapObj::Array(_), Abs::Num(n)) => n.as_index().is_some(),
+            (HeapObj::Array(a), Abs::Num(n)) => n.as_index().is_some() && !a.frozen,
             (HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }, Abs::Str(k)) => delete_resolves_statically(&s.heap, addr, k),
             _ => false,
         }
@@ -6114,7 +6384,7 @@ impl Js {
             props.push(Prop { key: "callee".into(), val: PVal::Data(callee.clone()), attrs: WRITABLE | CONFIGURABLE });
         }
         let mapped = if self.mapped_arguments[fid] { args.len().min(self.nparams[fid]) } else { 0 };
-        s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Arguments { strict, mapped }, private: Vec::new() })
+        s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Arguments { strict, mapped }, private: Vec::new(), extensible: true })
     }
 
     /// The ops rebuilding the suspended generator activation `f` as a runtime
@@ -6655,8 +6925,8 @@ enum Found {
 
 /// The keys and attributes of a subclass instance's own properties (its
 /// `BuiltinExt`), as `HeapObj::children` lists their cells.
-fn ext_shape(e: &Option<Box<BuiltinExt>>) -> Option<Vec<(&str, u8, bool)>> {
-    e.as_ref().map(|e| e.props.iter().map(|p| (p.key.as_str(), p.attrs, matches!(p.val, PVal::Accessor { .. }))).collect())
+fn ext_shape(e: &Option<Box<BuiltinExt>>) -> Option<Vec<(&PKey, u8, bool)>> {
+    e.as_ref().map(|e| e.props.iter().map(|p| (&p.key, p.attrs, matches!(p.val, PVal::Accessor { .. }))).collect())
 }
 
 /// The number of live entries of a modeled collection of `kind`.
@@ -6673,6 +6943,11 @@ fn collection_methods(kind: &str) -> &'static [&'static str] {
         "WeakMap" | "PrivateMap" => &["get", "set", "has", "delete"],
         _ => &["add", "has", "delete"],
     }
+}
+
+/// Does the array method `m` change its receiver?
+fn mutates_array(m: &str) -> bool {
+    matches!(m, "push" | "pop" | "shift" | "unshift" | "splice" | "reverse" | "sort" | "fill" | "copyWithin")
 }
 
 /// Does the array method `m` make its result with ArraySpeciesCreate (the
@@ -6722,6 +6997,11 @@ fn lookup_prop_chain(heap: &Heap, addr: usize, k: &str) -> Chain {
         let o = &heap[&cur];
         if matches!(o, HeapObj::Closure { known: false, .. }) {
             return Chain::Found(Found::Unknown);
+        }
+        // (A proxy whose handler has no `get`: its target's.)
+        if let Some(t) = proxy_target_without(heap, o, &["get"]) {
+            cur = t;
+            continue;
         }
         if let Some(p) = o.own(k) {
             return Chain::Found(match &p.val {
@@ -6791,6 +7071,10 @@ fn set_resolves_statically(heap: &Heap, addr: usize, k: &str, ordinary: &dyn Fn(
     if k == "__proto__" {
         return false;
     }
+    // (A property it lacks cannot be added to a non-extensible object.)
+    if heap[&addr].own(k).is_none() && !extensible(&heap[&addr]) {
+        return false;
+    }
     let mut cur = addr;
     for _ in 0..10_000 {
         let o = &heap[&cur];
@@ -6832,6 +7116,127 @@ fn set_resolves_statically(heap: &Heap, addr: usize, k: &str, ordinary: &dyn Fn(
     panic!("prototype chain too long (a cycle?)")
 }
 
+/// Does `[[Set]]` of `k` on the modeled object at `addr` fail without
+/// running code: a read-only data property is the first `k` up its chain
+/// (all of it modeled), or none is and the object is not extensible? (A
+/// sloppy-mode assignment then does nothing.)
+fn set_refused(heap: &Heap, addr: usize, k: &str) -> bool {
+    let mut cur = addr;
+    for _ in 0..10_000 {
+        let o = &heap[&cur];
+        if !matches!(o, HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }) {
+            return false;
+        }
+        if let Some(p) = o.own(k) {
+            return matches!(p.val, PVal::Data(_)) && p.attrs & WRITABLE == 0;
+        }
+        match o {
+            HeapObj::Object { proto: Abs::Ref(p), .. } | HeapObj::Closure { proto: Abs::Ref(p), .. } => cur = *p,
+            // (Past the chain's modeled objects: an intrinsic prototype's
+            // member may be read-only; `null` ends it.)
+            // (`Object.prototype`'s members are writable, but for
+            // `__proto__`'s accessor, which the caller handles.)
+            HeapObj::Object { proto: Abs::Null | Abs::Undef, .. } => return !extensible(&heap[&addr]),
+            _ => return false,
+        }
+    }
+    panic!("prototype chain too long (a cycle?)")
+}
+
+/// Does the function at `addr` inherit from `Function.prototype` through
+/// functions of known code only (a class's parents, or proxies of them
+/// without a `get` trap), all of the chain modeled?
+fn closure_chain_standard(heap: &Heap, addr: usize) -> bool {
+    let mut cur = addr;
+    for _ in 0..10_000 {
+        // (A proxy whose handler has no `get`: its target's.)
+        if let Some(t) = proxy_target_without(heap, &heap[&cur], &["get"]) {
+            cur = t;
+            continue;
+        }
+        match &heap[&cur] {
+            HeapObj::Closure { known: true, proto, .. } => match proto {
+                Abs::Ref(p) => cur = *p,
+                p => return *p == INTRINSIC_PROTO,
+            },
+            _ => return false,
+        }
+    }
+    panic!("prototype chain too long (a cycle?)")
+}
+
+/// A modeled proxy (`new Proxy(target, handler)`): `HeapObj::Builtin` of
+/// kind `Proxy`, its data `[target, handler]`, each a modeled object.
+const PROXY: &str = "Proxy";
+
+/// What the modeled proxy `o`'s handler has as its `trap`: `Some(None)` for
+/// none (absent from the handler, which inherits nothing but the standard
+/// `Object.prototype` or nothing, or `undefined`/`null`: the operation is
+/// the target's), `Some(Some(f))` for a function of known code; `None` for
+/// anything else (or `o` no modeled proxy).
+fn proxy_trap(heap: &Heap, o: &HeapObj, trap: &str) -> Option<Option<Abs>> {
+    let HeapObj::Builtin { kind, data, .. } = o else { return None };
+    if kind != PROXY {
+        return None;
+    }
+    let Abs::Ref(h) = &data[1] else { return None };
+    let hobj = &heap[h];
+    let HeapObj::Object { proto: Abs::Null | Abs::Undef, .. } = hobj else { return None };
+    match hobj.own(trap).map(|p| &p.val) {
+        None | Some(PVal::Data(Abs::Undef | Abs::Null)) => Some(None),
+        Some(PVal::Data(f @ Abs::Ref(fa))) if matches!(heap.get(fa), Some(HeapObj::Closure { known: true, .. })) => Some(Some(f.clone())),
+        _ => None,
+    }
+}
+
+/// The target of the modeled proxy `o` when its handler has none of the
+/// `traps` (those operations on it are the target's).
+fn proxy_target_without(heap: &Heap, o: &HeapObj, traps: &[&str]) -> Option<usize> {
+    if !traps.iter().all(|t| proxy_trap(heap, o, t) == Some(None)) {
+        return None;
+    }
+    let HeapObj::Builtin { data, .. } = o else { unreachable!() };
+    as_ref_addr(&data[0])
+}
+
+/// `Object.freeze(dst)` (a frozen array made at runtime).
+fn freeze_op(js: &Js, dst: usize, addr: usize) -> Op {
+    let f = RExpr::Get(Box::new(RExpr::Global("Object".into())), "freeze".into());
+    Op::Eval { dst: js.aux_var(53, addr, 2), expr: RExpr::Call(Box::new(f), vec![RExpr::Var(dst)]) }
+}
+
+/// A modeled proxy's or bound function's construction from its parts
+/// made (`data`'s, in order), and what follows it (a bound function's
+/// `name` and `length` as `bind` made them, whatever the function's are
+/// now).
+fn proxy_or_bound_ops(js: &Js, kind: &str, dst: usize, addr: usize, parts: Vec<RExpr>) -> Vec<Op> {
+    if kind == PROXY {
+        return vec![Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global("Proxy".into())), parts) }];
+    }
+    let fp = RExpr::Get(Box::new(RExpr::Global("Function".into())), "prototype".into());
+    let call = RExpr::Get(Box::new(RExpr::Get(Box::new(fp), "bind".into())), "call".into());
+    let mut bind_args = vec![parts[0].clone(), parts[1].clone()];
+    bind_args.extend(parts[4..].iter().cloned());
+    let mut ops = vec![Op::Eval { dst, expr: RExpr::Call(Box::new(call), bind_args) }];
+    let define = RExpr::Get(Box::new(RExpr::Global("Object".into())), "defineProperties".into());
+    let desc = |v: &RExpr| RExpr::ObjectLit(vec![("value".into(), v.clone()), ("configurable".into(), RExpr::Bool(true))]);
+    let both = RExpr::ObjectLit(vec![("name".into(), desc(&parts[2])), ("length".into(), desc(&parts[3]))]);
+    ops.push(Op::Eval { dst: js.aux_var(2, addr, 0), expr: RExpr::Call(Box::new(define), vec![RExpr::Var(dst), both]) });
+    ops
+}
+
+/// A modeled bound function (`f.bind(t, ...args)` of a function of known
+/// code): `HeapObj::Builtin` of kind `BoundFunction`, its data `[f, t,
+/// name, length, ...args]`, `name` and `length` its own, as `bind` made
+/// them from `f`'s then.
+const BOUND_FUNCTION: &str = "BoundFunction";
+
+/// Can a property be added to the object (its `[[Extensible]]`; only an
+/// ordinary object is modeled as non-extensible)?
+fn extensible(o: &HeapObj) -> bool {
+    !matches!(o, HeapObj::Object { extensible: false, .. }) && !matches!(o, HeapObj::Array(a) if a.frozen)
+}
+
 /// Does `delete o.k` on heap object `addr` resolve statically: `k` is an own
 /// configurable property or not an own property at all? (A function's own
 /// `name`/`length` exist but are not modeled.)
@@ -6846,6 +7251,195 @@ fn delete_resolves_statically(heap: &Heap, addr: usize, k: &str) -> bool {
 }
 
 /// JSON string quoting (`QuoteJSONString`).
+/// A JSON text's value (`JSON.parse` without a reviver), as plain values.
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    /// Keys in first-insertion order, a repeated key's last value (as
+    /// CreateDataProperty leaves them).
+    Obj(Vec<(String, JsonVal)>),
+}
+
+/// Parse a JSON text (ECMA-404, what `JSON.parse` accepts). `None` for one
+/// it rejects (a SyntaxError at runtime), or one whose strings hold an
+/// unpaired surrogate (not representable here).
+fn json_parse(text: &str) -> Option<JsonVal> {
+    struct P<'a> {
+        b: &'a [u8],
+        i: usize,
+    }
+    impl P<'_> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && matches!(self.b[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+                self.i += 1;
+            }
+        }
+        fn eat(&mut self, c: u8) -> Option<()> {
+            (self.b.get(self.i) == Some(&c)).then(|| self.i += 1)
+        }
+        fn lit(&mut self, w: &str) -> Option<()> {
+            self.b[self.i..].starts_with(w.as_bytes()).then(|| self.i += w.len())
+        }
+        fn hex4(&mut self) -> Option<u32> {
+            let h = std::str::from_utf8(self.b.get(self.i..self.i + 4)?).ok()?;
+            if !h.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return None;
+            }
+            self.i += 4;
+            u32::from_str_radix(h, 16).ok()
+        }
+        fn string(&mut self) -> Option<String> {
+            self.eat(b'"')?;
+            let mut out = String::new();
+            loop {
+                let c = *self.b.get(self.i)?;
+                match c {
+                    b'"' => {
+                        self.i += 1;
+                        return Some(out);
+                    }
+                    b'\\' => {
+                        self.i += 1;
+                        let e = *self.b.get(self.i)?;
+                        self.i += 1;
+                        match e {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{8}'),
+                            b'f' => out.push('\u{c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let u = self.hex4()?;
+                                let cp = if (0xD800..0xDC00).contains(&u) {
+                                    // (A pair; an unpaired one is not representable.)
+                                    self.lit("\\u")?;
+                                    let lo = self.hex4()?;
+                                    if !(0xDC00..0xE000).contains(&lo) {
+                                        return None;
+                                    }
+                                    0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                                } else {
+                                    u
+                                };
+                                out.push(char::from_u32(cp)?);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    0..=0x1f => return None,
+                    _ => {
+                        // (A whole UTF-8 sequence.)
+                        let rest = std::str::from_utf8(&self.b[self.i..]).ok()?;
+                        let ch = rest.chars().next()?;
+                        out.push(ch);
+                        self.i += ch.len_utf8();
+                    }
+                }
+            }
+        }
+        fn number(&mut self) -> Option<f64> {
+            let start = self.i;
+            let _ = self.eat(b'-');
+            match self.b.get(self.i)? {
+                b'0' => self.i += 1,
+                b'1'..=b'9' => {
+                    while self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                        self.i += 1;
+                    }
+                }
+                _ => return None,
+            }
+            if self.eat(b'.').is_some() {
+                if !self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                while self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+                self.i += 1;
+                if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                if !self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                while self.b.get(self.i).is_some_and(u8::is_ascii_digit) {
+                    self.i += 1;
+                }
+            }
+            std::str::from_utf8(&self.b[start..self.i]).ok()?.parse().ok()
+        }
+        fn value(&mut self, depth: usize) -> Option<JsonVal> {
+            if depth > 512 {
+                return None;
+            }
+            self.ws();
+            let v = match *self.b.get(self.i)? {
+                b'n' => self.lit("null").map(|_| JsonVal::Null)?,
+                b't' => self.lit("true").map(|_| JsonVal::Bool(true))?,
+                b'f' => self.lit("false").map(|_| JsonVal::Bool(false))?,
+                b'"' => JsonVal::Str(self.string()?),
+                b'[' => {
+                    self.i += 1;
+                    let mut xs = Vec::new();
+                    self.ws();
+                    if self.eat(b']').is_none() {
+                        loop {
+                            xs.push(self.value(depth + 1)?);
+                            self.ws();
+                            if self.eat(b',').is_some() {
+                                continue;
+                            }
+                            self.eat(b']')?;
+                            break;
+                        }
+                    }
+                    JsonVal::Arr(xs)
+                }
+                b'{' => {
+                    self.i += 1;
+                    let mut kv: Vec<(String, JsonVal)> = Vec::new();
+                    self.ws();
+                    if self.eat(b'}').is_none() {
+                        loop {
+                            self.ws();
+                            let k = self.string()?;
+                            self.ws();
+                            self.eat(b':')?;
+                            let v = self.value(depth + 1)?;
+                            match kv.iter_mut().find(|(k2, _)| *k2 == k) {
+                                Some(slot) => slot.1 = v,
+                                None => kv.push((k, v)),
+                            }
+                            self.ws();
+                            if self.eat(b',').is_some() {
+                                continue;
+                            }
+                            self.eat(b'}')?;
+                            break;
+                        }
+                    }
+                    JsonVal::Obj(kv)
+                }
+                _ => JsonVal::Num(self.number()?),
+            };
+            Some(v)
+        }
+    }
+    let mut p = P { b: text.as_bytes(), i: 0 };
+    let v = p.value(0)?;
+    p.ws();
+    (p.i == p.b.len()).then_some(v)
+}
+
 fn json_quote(s: &str, out: &mut String) {
     out.push('"');
     for c in s.chars() {
@@ -6866,14 +7460,15 @@ fn json_quote(s: &str, out: &mut String) {
 
 /// Define own property `k` of `o` (replacing value and attributes, keeping
 /// its position), or append it.
-fn define_own(o: &mut HeapObj, k: &str, val: PVal, attrs: u8) {
+fn define_own(o: &mut HeapObj, k: impl Into<PKey>, val: PVal, attrs: u8) {
+    let k = k.into();
     let props = o.props_mut().expect("define_own on an object without properties");
     match props.iter_mut().find(|p| p.key == k) {
         Some(p) => {
             p.val = val;
             p.attrs = attrs;
         }
-        None => props.push(Prop { key: k.to_string(), val, attrs }),
+        None => props.push(Prop { key: k, val, attrs }),
     }
 }
 
@@ -6893,20 +7488,29 @@ fn array_index_key(k: &str) -> Option<u32> {
 /// Own properties in JS `OrdinaryOwnPropertyKeys` order: integer keys
 /// ascending, then the rest in creation order.
 fn own_keys_order(props: &[Prop]) -> Vec<&Prop> {
-    let mut ints: Vec<&Prop> = props.iter().filter(|p| array_index_key(&p.key).is_some()).collect();
-    ints.sort_by_key(|p| array_index_key(&p.key));
-    ints.extend(props.iter().filter(|p| array_index_key(&p.key).is_none()));
+    let index = |p: &Prop| p.key.as_str().and_then(array_index_key);
+    let mut ints: Vec<&Prop> = props.iter().filter(|p| index(p).is_some()).collect();
+    ints.sort_by_key(|p| index(p));
+    ints.extend(props.iter().filter(|p| index(p).is_none() && !p.key.is_sym()));
+    ints.extend(props.iter().filter(|p| p.key.is_sym()));
     ints
+}
+
+/// The own string-keyed properties in `own_keys_order` (what `Object.keys`,
+/// `for..in` and `JSON.stringify` see: no symbol key).
+fn own_string_keys_order(props: &[Prop]) -> Vec<(&str, &Prop)> {
+    own_keys_order(props).into_iter().filter_map(|p| p.key.as_str().map(|k| (k, p))).collect()
 }
 
 /// Update own data property `k` of `o`, or append it with default attributes.
 /// The caller has checked `set_resolves_statically`.
-fn set_data_prop(o: &mut HeapObj, k: &str, v: Abs) {
+fn set_data_prop(o: &mut HeapObj, k: impl Into<PKey>, v: Abs) {
+    let k = k.into();
     let props = o.props_mut().expect("set_data_prop on an object without properties");
     if let Some(p) = props.iter_mut().find(|p| p.key == k) {
         p.val = PVal::Data(v);
     } else {
-        props.push(Prop::data(k.to_string(), v));
+        props.push(Prop::data(k, v));
     }
 }
 
@@ -7001,7 +7605,7 @@ fn collection_key(k: Abs) -> Abs {
 /// static object, they fold when called on one). Kind `"Object.prototype.m"`.
 const MODELED_OBJECT_PROTO_METHODS: &[&str] =
     &["hasOwnProperty", "propertyIsEnumerable", "isPrototypeOf", "toString", "valueOf"];
-const MODELED_FUNCTION_PROTO_METHODS: &[&str] = &["call", "apply"];
+const MODELED_FUNCTION_PROTO_METHODS: &[&str] = &["call", "apply", "bind"];
 
 /// The runtime expression for an intrinsic method built-in
 /// (`Object.prototype.hasOwnProperty`, ...), if `kind` names one.
@@ -7515,6 +8119,19 @@ fn is_function_own_or_proto_member(k: &str) -> bool {
         || k == "toString"
 }
 
+/// The string-keyed members of the standard `Symbol` constructor: its own
+/// (the well-known symbols, `for`, `keyFor`, ...) and those it inherits
+/// from `Function.prototype` and `Object.prototype`.
+fn is_symbol_ctor_member(k: &str) -> bool {
+    matches!(
+        k,
+        "asyncDispose" | "asyncIterator" | "dispose" | "hasInstance" | "isConcatSpreadable" | "iterator" | "match" | "matchAll" | "replace"
+            | "search" | "species" | "split" | "toPrimitive" | "toStringTag" | "unscopables" | "for" | "keyFor" | "prototype" | "length"
+            | "name"
+    ) || is_function_own_or_proto_member(k)
+        || is_object_proto_member(k)
+}
+
 /// The string-keyed members of `RegExp.prototype`.
 fn is_regexp_proto_member(k: &str) -> bool {
     matches!(
@@ -7778,7 +8395,7 @@ fn skel_of(heap: &Heap, v: &Abs, depth: usize) -> Skel {
 fn pure_growth(old: &HeapObj, new: &HeapObj) -> bool {
     match (old, new) {
         (HeapObj::Array(a), HeapObj::Array(b)) => a.proto == b.proto && b.len() > a.len() && b[..a.len()] == a[..],
-        (HeapObj::Object { props: a, proto: pa, class: ca, private: xa }, HeapObj::Object { props: b, proto: pb, class: cb, private: xb }) => {
+        (HeapObj::Object { props: a, proto: pa, class: ca, private: xa, .. }, HeapObj::Object { props: b, proto: pb, class: cb, private: xb, .. }) => {
             pa == pb
                 && ca == cb
                 && b.len() + xb.len() > a.len() + xa.len()
@@ -7800,10 +8417,10 @@ fn obj_cell_labels(o: &HeapObj) -> Vec<String> {
     if let Some(props) = o.props() {
         for p in props {
             match p.val {
-                PVal::Data(_) => out.push(format!("{}#{}", p.key, p.attrs)),
+                PVal::Data(_) => out.push(format!("{:?}#{}", p.key, p.attrs)),
                 PVal::Accessor { .. } => {
-                    out.push(format!("get {}#{}", p.key, p.attrs));
-                    out.push(format!("set {}#{}", p.key, p.attrs));
+                    out.push(format!("get {:?}#{}", p.key, p.attrs));
+                    out.push(format!("set {:?}#{}", p.key, p.attrs));
                 }
             }
         }
@@ -7819,6 +8436,7 @@ fn obj_cell_labels(o: &HeapObj) -> Vec<String> {
         HeapObj::Object { class: ObjClass::Arguments { strict, mapped }, .. } => {
             out.push(format!("[[Prototype]] Arguments {strict} {mapped} {brands:?}"))
         }
+        HeapObj::Object { extensible: false, .. } => out.push(format!("[[Prototype]] {brands:?} non-extensible")),
         _ => out.push(format!("[[Prototype]] {brands:?}")),
     }
     // (Then a private field's value per entry, after the prototype as in
@@ -8710,6 +9328,11 @@ impl Js {
                     self.escape_choice_at(s, 0, out);
                 }
                 let o = s.top_mut().ostack.pop().unwrap();
+                // A member of the standard `Symbol` it does not have
+                // (`Symbol.metadata`, a proposal's): `undefined`.
+                if matches!(&o, Abs::Dyn(RExpr::Global(g)) if g == "Symbol") && self.pristine("Symbol") && !is_symbol_ctor_member(k) {
+                    return self.push(s, Abs::Undef);
+                }
                 // A well-known symbol's `description` (`Symbol.iterator`).
                 if k == "description" && self.well_known_symbol(&o).is_some() {
                     let name = self.well_known_symbol(&o).unwrap();
@@ -8900,7 +9523,10 @@ impl Js {
                             // marker so the call site can fold them on a static
                             // array (keeps a worklist-driven loop static — the
                             // self-application memo driver). Anything else escapes.
-                            if (k == "pop" || (k == "shift" && matches!(&s.heap[&addr], HeapObj::Array(a) if a.holes.is_empty()))) && self.pristine("Array") {
+                            if (k == "pop" || (k == "shift" && matches!(&s.heap[&addr], HeapObj::Array(a) if a.holes.is_empty())))
+                                && !matches!(&s.heap[&addr], HeapObj::Array(a) if a.frozen)
+                                && self.pristine("Array")
+                            {
                                 let baddr = s.alloc(HeapObj::Builtin {
                                     kind: format!("Array.{k}"),
                                     data: vec![Abs::Ref(addr)].into(),
@@ -9024,6 +9650,37 @@ impl Js {
                             }
                             true
                         }
+                        // A proxy whose handler has no `get`: its target's
+                        // member (an accessor's `this` the proxy). A bound
+                        // function's members: at runtime.
+                        HeapObj::Builtin { kind, data, .. } if kind == BOUND_FUNCTION && matches!(k.as_str(), "name" | "length") => {
+                            let v = if k == "name" { data[2].clone() } else { data[3].clone() };
+                            return self.push(s, v);
+                        }
+                        // (A bound function's `call`, `apply`, `bind`:
+                        // `Function.prototype`'s.)
+                        HeapObj::Builtin { kind, .. } if kind == BOUND_FUNCTION && MODELED_FUNCTION_PROTO_METHODS.contains(&k.as_str()) && self.pristine("Function") => {
+                            let b = s.alloc(HeapObj::Builtin { kind: format!("Function.prototype.{k}"), data: vec![].into(), ext: None });
+                            return self.push(s, Abs::Ref(b));
+                        }
+                        HeapObj::Builtin { kind, .. } if kind == PROXY || kind == BOUND_FUNCTION => {
+                            if proxy_trap(&s.heap, &s.heap[&addr], "get") == Some(None) {
+                                if k == "prototype" {
+                                    self.ensure_prototype(s, addr);
+                                }
+                                match self.lookup_prop(&s.heap, addr, k) {
+                                    Found::Data(v) => return self.push(s, v),
+                                    Found::Missing | Found::Accessor { get: Abs::Undef, .. } => return self.push(s, Abs::Undef),
+                                    Found::Accessor { get, .. } => {
+                                        s.top_mut().ostack.push(get);
+                                        return self.do_call(s, 0, pc, out, Abs::Ref(addr), RetMode::Value, Abs::Undef);
+                                    }
+                                    Found::Unknown => true,
+                                }
+                            } else {
+                                true
+                            }
+                        }
                         // (Any other member of a model's value: read at
                         // runtime from it.)
                         HeapObj::Builtin { kind, .. } if kind == react::ELEMENT || react::is_handle(kind) || react::is_callable_model(kind) => true,
@@ -9053,6 +9710,17 @@ impl Js {
                                     // `call`, ...) is a built-in value; the call
                                     // folds when it can.
                                     let is_fn = matches!(&s.heap[&addr], HeapObj::Closure { .. });
+                                    // (A function of known code's own `name`, as
+                                    // made: its name. One defined since is an
+                                    // own property of the model's.)
+                                    if k == "name" {
+                                        if let HeapObj::Closure { fid, known: true, ident: None, .. } = &s.heap[&addr] {
+                                            if s.heap[&addr].own("name").is_none() {
+                                                let n = self.names[*fid].clone();
+                                                return self.push(s, Abs::Str(n));
+                                            }
+                                        }
+                                    }
                                     // (`f.bind` of a function of known code, with
                                     // React's model: see `react::BOUND`.)
                                     if is_fn && k == "bind" && self.react.is_some() && self.pristine("Function") && matches!(&s.heap[&addr], HeapObj::Closure { known: true, ident: None, .. }) {
@@ -9112,7 +9780,19 @@ impl Js {
                     self.escape_choice_at(s, 1, out);
                 }
                 let v = s.top_mut().ostack.pop().unwrap();
-                let o = s.top_mut().ostack.pop().unwrap();
+                let mut o = s.top_mut().ostack.pop().unwrap();
+                // (A proxy whose handler has no `set`, nor the
+                // `getOwnPropertyDescriptor` and `defineProperty` an
+                // assignment through it consults: its target's, unless a
+                // setter would run with the proxy as `this`.)
+                while let Some(t) = as_ref_addr(&o).and_then(|p| {
+                    proxy_target_without(&s.heap, &s.heap[&p], &["set", "getOwnPropertyDescriptor", "defineProperty", "get"])
+                }) {
+                    if matches!(self.lookup_prop(&s.heap, t, k), Found::Accessor { .. } | Found::Unknown) {
+                        break;
+                    }
+                    o = Abs::Ref(t);
+                }
                 // `globalThis.x = v`: a tracked global (in the entry function).
                 // (Not a script's top-level `let`/`const`/`class` name: that
                 // global binding is no property of the global object.)
@@ -9190,6 +9870,13 @@ impl Js {
                                 return self.advance(s);
                             }
                         }
+                        // (A read-only data property on the chain, or a new
+                        // property of a non-extensible object: the write is
+                        // ignored in sloppy code; in strict code it throws, at
+                        // runtime.)
+                        if !self.fn_strict[s.top().func] && set_refused(&s.heap, addr, k) {
+                            return self.advance(s);
+                        }
                     }
                 }
                 match o {
@@ -9262,6 +9949,16 @@ impl Js {
                 let v = s.top_mut().ostack.pop().unwrap();
                 let i = s.top_mut().ostack.pop().unwrap();
                 let a = s.top_mut().ostack.pop().unwrap();
+                // (A symbol key known statically, an own data property made or
+                // updated: see `sym_set_static`.)
+                if let (Abs::Ref(addr), Some(sym)) = (&a, self.sym_of(&i)) {
+                    let addr = *addr;
+                    if self.sym_set_static(&s.heap, addr, &sym) {
+                        let v = self.emit_if_maythrow(s, pc, 0, v, out);
+                        set_data_prop(s.heap.get_mut(&addr).unwrap(), PKey::Sym(sym), v);
+                        return self.advance(s);
+                    }
+                }
                 let i = object_key(&s.heap, &a, i);
                 // A modeled typed array with a static index: the value converts
                 // to the element type (always, as `ToNumber`; it is stored
@@ -9287,7 +9984,23 @@ impl Js {
                         }
                     }
                 }
-                let served = matches!(&a, Abs::Ref(_)) && self.index_is_static(s, &a, &i) && !matches!(&a, Abs::Ref(x) if is_typed_view(&s.heap, *x));
+                let served = matches!(&a, Abs::Ref(_))
+                    && self.index_is_static(s, &a, &i)
+                    && !matches!(&a, Abs::Ref(x) if is_typed_view(&s.heap, *x))
+                    // (An object's key is written as an assignment does: no
+                    // setter or read-only property up its chain, extensible
+                    // for a new one; a frozen array's element is read-only.)
+                    && !matches!(&a, Abs::Ref(x) if matches!(&s.heap[x], HeapObj::Array(arr) if arr.frozen))
+                    && match (&a, &i) {
+                        (Abs::Ref(x), Abs::Str(k)) if matches!(&s.heap[x], HeapObj::Object { .. }) => set_resolves_statically(
+                            &s.heap,
+                            *x,
+                            k,
+                            &|e| self.ordinary_value(e) || self.react_data_proto(s, e),
+                            &|f| self.intrinsic_protos_pristine(f),
+                        ),
+                        _ => true,
+                    };
                 match a {
                     // Static container with a static, type-matched index: mutate
                     // the abstract heap in place (it stays scalar-replaced). An
@@ -9354,6 +10067,12 @@ impl Js {
                             props.retain(|p| p.key != *k);
                         }
                     }
+                    // (An ordinary object's own non-configurable property:
+                    // sloppy code's `delete` of it does nothing; strict code's
+                    // throws, at runtime.)
+                    Abs::Ref(addr)
+                        if !self.fn_strict[s.top().func]
+                            && matches!(&s.heap[&addr], o @ HeapObj::Object { class: ObjClass::Ordinary, .. } if o.own(k).is_some_and(|p| p.attrs & CONFIGURABLE == 0)) => {}
                     Abs::Ref(addr) => {
                         let obj_r = self.escape(s, addr, &mut std::collections::HashSet::new(), out);
                         self.forbid_residual_in_try(s, "a property delete");
@@ -9594,6 +10313,19 @@ impl Js {
                 }
                 let i = s.top_mut().ostack.pop().unwrap();
                 let a = s.top_mut().ostack.pop().unwrap();
+                // (A symbol key known statically: up the modeled chain.)
+                if let (Abs::Ref(addr), Some(sym)) = (&a, self.sym_of(&i)) {
+                    let addr = *addr;
+                    match self.sym_lookup(&s.heap, addr, &sym) {
+                        Found::Data(v) => return self.push(s, v),
+                        Found::Missing | Found::Accessor { get: Abs::Undef, .. } => return self.push(s, Abs::Undef),
+                        Found::Accessor { get, .. } => {
+                            s.top_mut().ostack.push(get);
+                            return self.do_call(s, 0, pc, out, Abs::Ref(addr), RetMode::Value, Abs::Undef);
+                        }
+                        Found::Unknown => {}
+                    }
+                }
                 let i = object_key(&s.heap, &a, i);
                 // If the abstract heap can't serve this index statically (a
                 // dynamic index, or a type-mismatched key like `arr["x"]` /
@@ -9648,8 +10380,12 @@ impl Js {
                 let key = s.top_mut().ostack.pop().unwrap();
                 let obj = s.top().ostack.last().cloned().unwrap();
                 let v = self.emit_if_maythrow(s, pc, 0, v, out);
-                if let (Abs::Ref(a), Some(k)) = (&obj, self.prop_key_static(s, &key)) {
-                    if s.heap[a].props().is_some() && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. }) && !array_element_key(&s.heap[a], &k) {
+                if let (Abs::Ref(a), Some(k)) = (&obj, self.prop_key(s, &key)) {
+                    if s.heap[a].props().is_some()
+                        && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. })
+                        && !k.as_str().is_some_and(|k| array_element_key(&s.heap[a], k))
+                        && (extensible(&s.heap[a]) || s.heap[a].own_key(&k).is_some_and(|p| p.attrs & CONFIGURABLE != 0))
+                    {
                         if k == "prototype" {
                             self.ensure_prototype(s, *a);
                         }
@@ -9674,10 +10410,14 @@ impl Js {
                 let f = s.top_mut().ostack.pop().unwrap();
                 let key = s.top_mut().ostack.pop().unwrap();
                 let obj = s.top().ostack.last().cloned().unwrap();
-                if let (Abs::Ref(a), Some(k)) = (&obj, self.prop_key_static(s, &key)) {
-                    if s.heap[a].props().is_some() && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. }) && !array_element_key(&s.heap[a], &k) {
+                if let (Abs::Ref(a), Some(k)) = (&obj, self.prop_key(s, &key)) {
+                    if s.heap[a].props().is_some()
+                        && !matches!(&s.heap[a], HeapObj::Closure { known: false, .. })
+                        && !k.as_str().is_some_and(|k| array_element_key(&s.heap[a], k))
+                        && (extensible(&s.heap[a]) || s.heap[a].own_key(&k).is_some_and(|p| p.attrs & CONFIGURABLE != 0))
+                    {
                         let o = s.heap.get_mut(a).unwrap();
-                        let (get, set) = match o.own(&k).map(|p| &p.val) {
+                        let (get, set) = match o.own_key(&k).map(|p| &p.val) {
                             Some(PVal::Accessor { get, set }) => (get.clone(), set.clone()),
                             _ => (Abs::Undef, Abs::Undef),
                         };
@@ -9801,12 +10541,25 @@ impl Js {
             }
             Instr::GetIter => {
                 let v = s.top_mut().ostack.pop().unwrap();
+                // An object whose `@@iterator` is a modeled function (its own
+                // or its prototype's, `class C { *[Symbol.iterator]() {} }`):
+                // that function called on it.
+                if let Abs::Ref(a) = &v {
+                    if matches!(&s.heap[a], HeapObj::Object { class: ObjClass::Ordinary | ObjClass::FinalCell { .. }, .. } | HeapObj::Closure { known: true, .. }) {
+                        if let Found::Data(f @ Abs::Ref(fa)) = self.sym_lookup(&s.heap, *a, &Sym::WellKnown("iterator".into())) {
+                            if matches!(&s.heap[&fa], HeapObj::Closure { .. }) {
+                                s.top_mut().ostack.push(f);
+                                return self.do_call(s, 0, pc, out, v, RetMode::Value, Abs::Undef);
+                            }
+                        }
+                    }
+                }
                 let it = match &v {
                     // (An arguments object's `@@iterator` is `%Array.prototype.values%`.)
                     Abs::Ref(a)
                         if matches!(&s.heap[a], HeapObj::Array(arr) if self.iterated_elems(&s.heap, arr).is_some())
                             || ta_view(&s.heap, *a).is_some()
-                            || is_arguments_obj(&s.heap, *a) =>
+                            || (is_arguments_obj(&s.heap, *a) && s.heap[a].own_key(&PKey::Sym(Sym::WellKnown("iterator".into()))).is_none()) =>
                     {
                         Some(HeapObj::Builtin { kind: "ArrayIterator".into(), data: vec![v.clone(), Abs::Num(JsNum::int(0))].into(), ext: None })
                     }
@@ -9993,7 +10746,9 @@ impl Js {
                                 .collect();
                             RExpr::FnRef { rfid, caps }
                         }
-                        _ => panic!("`new` of a non-function object"),
+                        // (A modeled proxy, bound function or other object:
+                        // the runtime one, which constructs or throws.)
+                        _ => self.escape(s, addr, &mut std::collections::HashSet::new(), out),
                     },
                     other => panic!("`new` of a non-constructor value: {other:?}"),
                 };
@@ -10107,9 +10862,9 @@ impl Js {
                             return self.push(s, Abs::Str("symbol".into()));
                         }
                     }
-                    // A well-known symbol.
+                    // A symbol known statically.
                     if let [v] = operands.as_slice() {
-                        if self.well_known_symbol(v).is_some() {
+                        if self.sym_of(v).is_some() {
                             return self.push(s, Abs::Str("symbol".into()));
                         }
                     }
@@ -10186,8 +10941,17 @@ impl Js {
                 }
                 if op == "typeof" && operands.len() == 1 {
                     if let Abs::Ref(a) = &operands[0] {
-                        let t = match &s.heap[a] {
+                        // (A proxy's is its target's.)
+                        let mut a = *a;
+                        while let HeapObj::Builtin { kind, data, .. } = &s.heap[&a] {
+                            match (kind.as_str(), data.first()) {
+                                (PROXY, Some(Abs::Ref(t))) => a = *t,
+                                _ => break,
+                            }
+                        }
+                        let t = match &s.heap[&a] {
                             HeapObj::Closure { .. } => "function",
+                            HeapObj::Builtin { kind, .. } if kind == BOUND_FUNCTION => "function",
                             HeapObj::Builtin { kind, .. } if kind.contains(".prototype.") || kind.starts_with("Array.") || react::is_callable_model(kind) => "function",
                             HeapObj::Builtin { .. } => "object",
                             _ => "object",
@@ -11324,10 +12088,11 @@ impl Js {
                         let mut fields = Vec::with_capacity(props.len());
                         for p in props {
                             let PVal::Data(pv) = &p.val else { return None };
-                            if p.attrs != DEFAULT_ATTRS || p.key == "__proto__" {
+                            let PKey::Str(k) = &p.key else { return None };
+                            if p.attrs != DEFAULT_ATTRS || k == "__proto__" {
                                 return None;
                             }
-                            fields.push((p.key.clone(), self.ite_operand(m, st, pv, base, refs, out)?.0));
+                            fields.push((k.clone(), self.ite_operand(m, st, pv, base, refs, out)?.0));
                         }
                         Some((RExpr::ObjectLit(fields), true))
                     }
@@ -11620,7 +12385,9 @@ impl Js {
                     if matches!(v, Abs::Ref(_)) {
                         return None;
                     }
-                    e = RExpr::Opaque("?:".into(), vec![is(&p.key), v.to_rexpr(), e]);
+                    // (A symbol key: no string key is it.)
+                    let Some(k) = p.key.as_str() else { continue };
+                    e = RExpr::Opaque("?:".into(), vec![is(k), v.to_rexpr(), e]);
                 }
                 Some(e)
             }
@@ -12112,11 +12879,11 @@ impl Js {
         }
         for (leaf, path) in leaves {
             let Some(o) = s.heap.get(&leaf).cloned() else { continue };
-            let HeapObj::Object { props, proto, class, private } = &o else { continue };
+            let HeapObj::Object { props, proto, class, private, .. } = &o else { continue };
             if !props.iter().any(|p| p.key == k) {
                 continue;
             }
-            let without = HeapObj::Object { props: props.iter().filter(|p| p.key != k).cloned().collect(), proto: proto.clone(), class: *class, private: private.clone() };
+            let without = HeapObj::Object { props: props.iter().filter(|p| p.key != k).cloned().collect(), proto: proto.clone(), class: *class, private: private.clone(), extensible: true };
             if path.is_empty() {
                 s.heap.insert(leaf, without);
                 continue;
@@ -12162,11 +12929,11 @@ impl Js {
         let mut set_attrs: Vec<(u8, bool)> = Vec::new();
         for p in dp {
             let PVal::Data(v) = &p.val else { return false };
-            match p.key.as_str() {
+            match p.key.as_str().unwrap_or("") {
                 "value" => value = Some(v.clone()),
                 "writable" | "enumerable" | "configurable" => {
                     let Some(t) = v.truthy() else { return false };
-                    let bit = match p.key.as_str() {
+                    let bit = match p.key.as_str().unwrap_or("") {
                         "writable" => WRITABLE,
                         "enumerable" => ENUMERABLE,
                         _ => CONFIGURABLE,
@@ -12594,7 +13361,7 @@ impl Js {
                                         .or_else(|| self.declared_types.borrow().get(w).map(|(_, i)| i.clone()))?,
                                     v => self.info_abs(s, v)?,
                                 };
-                                Some((p.key.clone(), info))
+                                Some((p.key.as_str()?.to_string(), info))
                             })
                             .collect(),
                         _ => Vec::new(),
@@ -13054,6 +13821,37 @@ impl Js {
             _ => unreachable!(),
         };
         let chain_clear = |key: &str| self.assignment_defines(heap, matches!(obj, HeapObj::Closure { .. }), proto, key);
+        // A non-extensible object: frozen (every property non-configurable,
+        // and read-only if data) is made with its properties writable and
+        // configurable, then `Object.freeze`; sealed (non-configurable),
+        // with them configurable, then `Object.seal`; otherwise as they are,
+        // then `Object.preventExtensions`.
+        let close = match obj {
+            HeapObj::Object { extensible: false, .. } => {
+                let sealed = props.iter().all(|p| p.attrs & CONFIGURABLE == 0);
+                let frozen = sealed && props.iter().all(|p| matches!(p.val, PVal::Accessor { .. }) || p.attrs & WRITABLE == 0);
+                Some(if frozen { "freeze" } else if sealed { "seal" } else { "preventExtensions" })
+            }
+            _ => None,
+        };
+        let opened: Vec<Prop>;
+        let props = match close {
+            Some(m @ ("freeze" | "seal")) => {
+                opened = props
+                    .iter()
+                    .map(|p| {
+                        let mut p = p.clone();
+                        p.attrs |= CONFIGURABLE;
+                        if m == "freeze" && matches!(p.val, PVal::Data(_)) {
+                            p.attrs |= WRITABLE;
+                        }
+                        p
+                    })
+                    .collect();
+                &opened
+            }
+            _ => props,
+        };
         let mut k = skip;
         // Consecutive definitions go out as one `Object.defineProperties`
         // (in key order; a plain assignment between them flushes the batch).
@@ -13080,21 +13878,27 @@ impl Js {
             let fn_prototype = matches!(obj, HeapObj::Closure { fid, .. } if self.fn_kinds[*fid] == FnKind::Normal && !self.is_async[*fid])
                 && p.key == "prototype"
                 && p.attrs == WRITABLE;
+            // (A symbol key is always defined: an intrinsic prototype's
+            // symbol member may not be writable, `Function.prototype`'s
+            // `@@hasInstance`.)
             let simple = fn_prototype
-                || (p.attrs == DEFAULT_ATTRS
-                    && matches!(p.val, PVal::Data(_))
-                    && p.key != "__proto__"
-                    && chain_clear(&p.key)
-                    && !matches!(obj, HeapObj::Closure { .. } if matches!(p.key.as_str(), "name" | "length"))
-                    // (A built-in's prototype has accessors, `size`: its
-                    // instance's own properties are defined.)
-                    && !matches!(obj, HeapObj::Builtin { .. }));
+                || p.key.as_str().is_some_and(|key| {
+                    p.attrs == DEFAULT_ATTRS
+                        && matches!(p.val, PVal::Data(_))
+                        && key != "__proto__"
+                        && chain_clear(key)
+                        && !matches!(obj, HeapObj::Closure { .. } if matches!(key, "name" | "length"))
+                        // (A built-in's prototype has accessors, `size`: its
+                        // instance's own properties are defined.)
+                        && !matches!(obj, HeapObj::Builtin { .. })
+                });
             let mut fields: Vec<(String, RExpr)> = Vec::new();
             match p.val {
                 PVal::Data(_) => {
                     if simple {
                         flush(&mut batch, out, i);
-                        out.push(Op::SetProp { obj: RExpr::Var(dst), key: p.key.clone(), val: kids[k].clone() });
+                        let key = p.key.as_str().expect("a property assigned has a string key").to_string();
+                        out.push(Op::SetProp { obj: RExpr::Var(dst), key, val: kids[k].clone() });
                         k += 1;
                         continue;
                     }
@@ -13118,13 +13922,26 @@ impl Js {
             if matches!(obj, HeapObj::Object { .. }) {
                 fields.retain(|(_, v)| !matches!(v, RExpr::Bool(false) | RExpr::Undef));
             }
+            let PKey::Str(key) = &p.key else {
+                // (A symbol key: defined alone, by its expression.)
+                flush(&mut batch, out, i);
+                let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
+                let expr = RExpr::Call(Box::new(define), vec![RExpr::Var(dst), p.key.to_rexpr(), RExpr::ObjectLit(fields)]);
+                out.push(Op::Eval { dst: self.aux_var(2, addr, i), expr });
+                continue;
+            };
             // (A repeated key in one batch would be one definition: flush.)
-            if batch.iter().any(|(bk, _)| *bk == p.key) {
+            if batch.iter().any(|(bk, _)| bk == key) {
                 flush(&mut batch, out, i);
             }
-            batch.push((p.key.clone(), RExpr::ObjectLit(fields)));
+            batch.push((key.clone(), RExpr::ObjectLit(fields)));
         }
         flush(&mut batch, out, props.len());
+        // (A non-extensible object, once its properties are made.)
+        if let Some(m) = close {
+            let f = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), m.to_string());
+            out.push(Op::Eval { dst: self.aux_var(2, addr, props.len() + 1), expr: RExpr::Call(Box::new(f), vec![RExpr::Var(dst)]) });
+        }
         // A function's non-default prototype (`class B extends A`). An
         // object's prototype is set when its shell is created.
         if let HeapObj::Closure { proto, props: own, .. } = obj {
@@ -13206,13 +14023,13 @@ impl Js {
         let thrower = |v: &Abs| is_thrower(heap, v);
         let mut out = Vec::new();
         let mut k = 0;
-        let mut define = |out: &mut Vec<Op>, i: usize, key: &str, fields: Vec<(String, RExpr)>| {
+        let mut define = |out: &mut Vec<Op>, i: usize, key: &PKey, fields: Vec<(String, RExpr)>| {
             let desc = self.aux_var(1, addr, i);
             out.push(Op::NewObject { dst: desc, fields });
             let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
             out.push(Op::Eval {
                 dst: self.aux_var(2, addr, i),
-                expr: RExpr::Call(Box::new(define), vec![RExpr::Var(dst), RExpr::Str(key.to_string()), RExpr::Var(desc)]),
+                expr: RExpr::Call(Box::new(define), vec![RExpr::Var(dst), key.to_rexpr(), RExpr::Var(desc)]),
             });
         };
         for (i, p) in props.iter().enumerate() {
@@ -13233,13 +14050,13 @@ impl Js {
                     if fresh_length {
                         continue;
                     }
-                    let own = matches!(p.key.as_str(), "length" | "callee");
+                    let own = matches!(p.key.as_str(), Some("length" | "callee"));
                     // (The shell's own `length`, and a sloppy one's `callee`,
                     // are writable, configurable, not enumerable: assigning
                     // keeps that.)
                     let shell_attrs = p.key == "length" || (p.key == "callee" && !*strict);
-                    if (p.attrs == DEFAULT_ATTRS && !own) || (shell_attrs && p.attrs == WRITABLE | CONFIGURABLE) {
-                        out.push(Op::SetProp { obj: RExpr::Var(dst), key: p.key.clone(), val });
+                    if let (Some(key), true) = (p.key.as_str(), (p.attrs == DEFAULT_ATTRS && !own) || (shell_attrs && p.attrs == WRITABLE | CONFIGURABLE)) {
+                        out.push(Op::SetProp { obj: RExpr::Var(dst), key: key.to_string(), val });
                         continue;
                     }
                     let mut fields = vec![("value".to_string(), val), ("writable".to_string(), RExpr::Bool(p.attrs & WRITABLE != 0))];
@@ -13337,6 +14154,10 @@ impl Js {
     /// read, write or `new`), which nothing can observe: every access goes
     /// through here first.
     fn ensure_prototype(&self, s: &mut State, addr: usize) {
+        // (Of a proxy whose handler has no `get`: of its target.)
+        if let Some(t) = proxy_target_without(&s.heap, &s.heap[&addr], &["get"]) {
+            return self.ensure_prototype(s, t);
+        }
         let HeapObj::Closure { fid, props, known: true, .. } = &s.heap[&addr] else { return };
         let fid = *fid;
         let kind = self.fn_kinds[fid];
@@ -13344,7 +14165,7 @@ impl Js {
             return;
         }
         let proto = s.alloc(HeapObj::object(vec![Prop {
-            key: "constructor".to_string(),
+            key: "constructor".into(),
             val: PVal::Data(Abs::Ref(addr)),
             attrs: WRITABLE | CONFIGURABLE,
         }]));
@@ -13352,7 +14173,7 @@ impl Js {
         // A class's `prototype` is read-only; a function's is writable.
         let attrs = if matches!(kind, FnKind::ClassCtor { .. }) { 0 } else { WRITABLE };
         if let Some(props) = s.heap.get_mut(&addr).unwrap().props_mut() {
-            props.push(Prop { key: "prototype".to_string(), val: PVal::Data(Abs::Ref(proto)), attrs });
+            props.push(Prop { key: "prototype".into(), val: PVal::Data(Abs::Ref(proto)), attrs });
         }
     }
 
@@ -13492,9 +14313,25 @@ impl Js {
                     // carries its own `toString`/`valueOf` (user code runs
                     // then: not folded).
                     // (Both conversions must resolve to `Object.prototype`'s.)
+                    // A function of known code, its conversions the standard
+                    // ones (`Function.prototype.toString`): its source text.
+                    HeapObj::Closure { fid, known: true, .. }
+                        if self.fn_source_text[*fid].is_some()
+                            && self.pristine("Function")
+                            && matches!(self.lookup_prop(&s.heap, *addr, "toString"), Found::Unknown)
+                            && matches!(self.lookup_prop(&s.heap, *addr, "valueOf"), Found::Unknown)
+                            && matches!(self.sym_lookup(&s.heap, *addr, &Sym::WellKnown("toPrimitive".into())), Found::Missing | Found::Unknown)
+                            && closure_chain_standard(&s.heap, *addr) =>
+                    {
+                        self.fn_source_text[*fid].as_deref().unwrap().to_string()
+                    }
+                    // (Nor an `@@toPrimitive`, nor an `@@toStringTag` that
+                    // would name it.)
                     HeapObj::Object { .. }
                         if matches!(self.lookup_prop(&s.heap, *addr, "toString"), Found::Unknown)
-                            && matches!(self.lookup_prop(&s.heap, *addr, "valueOf"), Found::Unknown) =>
+                            && matches!(self.lookup_prop(&s.heap, *addr, "valueOf"), Found::Unknown)
+                            && matches!(self.sym_lookup(&s.heap, *addr, &Sym::WellKnown("toPrimitive".into())), Found::Missing)
+                            && matches!(self.sym_lookup(&s.heap, *addr, &Sym::WellKnown("toStringTag".into())), Found::Missing) =>
                     {
                         match &s.heap[addr] {
                             HeapObj::Object { class: ObjClass::Arguments { .. }, .. } => "[object Arguments]".to_string(),
@@ -13677,6 +14514,7 @@ impl Js {
             "WeakSet" if matches!(callee, Abs::Dyn(_)) => Some("WeakSet"),
             "Object" if matches!(callee, Abs::Dyn(_)) => Some("Object"),
             "String" if matches!(callee, Abs::Dyn(_)) => Some("String"),
+            "Proxy" if matches!(callee, Abs::Dyn(_)) => Some(PROXY),
             _ => None,
         }
     }
@@ -13685,6 +14523,22 @@ impl Js {
     /// caller residualizes) when the inputs are not static enough to fold.
     fn try_builtin_new(&self, name: &str, args: &[Abs], s: &mut State) -> Option<Abs> {
         match name {
+            // `new Proxy(target, handler)` of modeled objects (a function of
+            // known code, an ordinary object or another proxy; an ordinary
+            // object as the handler).
+            PROXY => {
+                let (Some(Abs::Ref(t)), Some(Abs::Ref(h))) = (args.first(), args.get(1)) else { return None };
+                let target_ok = match &s.heap[t] {
+                    HeapObj::Closure { known: true, .. } | HeapObj::Object { class: ObjClass::Ordinary, .. } => true,
+                    HeapObj::Builtin { kind, .. } => kind == PROXY,
+                    _ => false,
+                };
+                if !target_ok || !matches!(&s.heap[h], HeapObj::Object { class: ObjClass::Ordinary, .. }) {
+                    return None;
+                }
+                let data = vec![Abs::Ref(*t), Abs::Ref(*h)];
+                Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: PROXY.into(), data: data.into(), ext: None })))
+            }
             // `new Object()` (or of `undefined`/`null`): a fresh ordinary object.
             "Object" => match args.first() {
                 None | Some(Abs::Undef | Abs::Null) => Some(Abs::Ref(s.alloc(HeapObj::object(vec![])))),
@@ -14074,6 +14928,19 @@ impl Js {
                 }
                 Some(Abs::Str(st))
             }
+            // (A code point that is no integer in range is a RangeError, and
+            // a lone surrogate not representable here: at runtime.)
+            ("String", "fromCodePoint") => {
+                let mut st = String::new();
+                for a in args {
+                    let n = prim_to_number(a)?.f();
+                    if n.fract() != 0.0 || !(0.0..=1114111.0).contains(&n) {
+                        return None;
+                    }
+                    st.push(char::from_u32(n as u32)?);
+                }
+                Some(Abs::Str(st))
+            }
             ("Math", "floor") => num(nums(1)?[0].floor()),
             ("Math", "ceil") => num(nums(1)?[0].ceil()),
             ("Math", "trunc") => num(nums(1)?[0].trunc()),
@@ -14421,6 +15288,40 @@ impl Js {
             *self.debug_callee.borrow_mut() = Some(d);
         }
 
+        // A modeled proxy called: its handler's `apply` trap, given the
+        // target, `this` and the arguments as an array; without one, the
+        // target called.
+        if let Abs::Ref(pa) = &callee {
+            if let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(pa) {
+                if kind == PROXY && matches!(ret, RetMode::Value | RetMode::Discard) {
+                    let (target, handler) = (data[0].clone(), data[1].clone());
+                    match proxy_trap(&s.heap, &s.heap[pa], "apply") {
+                        Some(None) => {
+                            s.top_mut().ostack.push(target);
+                            s.top_mut().ostack.extend(args);
+                            return self.do_call(s, nargs, pc, out, this, ret, new_target);
+                        }
+                        Some(Some(trap)) => {
+                            let list = s.alloc(HeapObj::Array(ArrayObj::from(args)));
+                            self.creation_pc.borrow_mut().insert(list, pc);
+                            s.top_mut().ostack.push(trap);
+                            s.top_mut().ostack.extend([target, this, Abs::Ref(list)]);
+                            return self.do_call(s, 3, pc, out, handler, ret, Abs::Undef);
+                        }
+                        None => {}
+                    }
+                }
+                // A bound function called: its target, with the bound `this`
+                // and the bound arguments first.
+                if kind == BOUND_FUNCTION && matches!(ret, RetMode::Value | RetMode::Discard) {
+                    let d = data.to_vec();
+                    s.top_mut().ostack.push(d[0].clone());
+                    s.top_mut().ostack.extend(d[4..].iter().cloned());
+                    s.top_mut().ostack.extend(args);
+                    return self.do_call(s, nargs + d.len() - 4, pc, out, d[1].clone(), ret, new_target);
+                }
+            }
+        }
         // A method of a class's private store that is a runtime value, on
         // an object that is not: that object's entry (see `PrivEntry`).
         if let (Abs::Dyn(RExpr::Get(o, m)), Abs::Dyn(RExpr::Var(v))) = (&callee, &this) {
@@ -14449,38 +15350,7 @@ impl Js {
         }
         // A runtime function whose code is known: that code runs.
         let callee = self.known_callee(s, callee);
-        // `Object.freeze(o)` of a modeled object: the call runs at runtime;
-        // its own data properties can never change after, whatever runtime
-        // code does with it, so the path knows them (`Info::fixed`).
         let mut args = args;
-        if let (Abs::Dyn(RExpr::Get(ob, m)), Some(Abs::Ref(addr))) = (&callee, args.first().cloned()) {
-            if m == "freeze" && matches!(&**ob, RExpr::Global(g) if g == "Object") && self.pristine("Object") && !self.facts_off {
-                if let Some(HeapObj::Object { .. }) = s.heap.get(&addr) {
-                    let mut escaped = std::collections::HashSet::new();
-                    let r = self.operand_rexpr(s, &Abs::Ref(addr), &mut escaped, out);
-                    if let (RExpr::Var(v), Some(HeapObj::Object { props, .. })) = (&r, s.heap.get(&addr).cloned()) {
-                        let mut fixed = Vec::new();
-                        for p in &props {
-                            if let PVal::Data(val) = &p.val {
-                                let e = match val {
-                                    Abs::Ref(c) if s.escaped.contains(c) => Some(RExpr::Var(self.escape_var(*c))),
-                                    Abs::Ref(_) => None,
-                                    Abs::Dyn(e) => Some(e.clone()),
-                                    prim => Some(prim.to_rexpr()),
-                                };
-                                if let Some(e) = e {
-                                    fixed.push((p.key.clone(), e));
-                                }
-                            }
-                        }
-                        let info = Info { types: crate::facts::T_OBJ, truthy: Some(true), fixed: fixed.clone(), ..Info::top() };
-                        s.facts.insert(*v, info);
-                        self.pending_fixed.borrow_mut().insert(*v, fixed);
-                    }
-                    args[0] = Abs::Dyn(r);
-                }
-            }
-        }
         // `Array.prototype.indexOf/lastIndexOf/includes.call(list, x, ...)`
         // (unmodified) on a runtime `list`: `x` is only compared by
         // identity with what `list` holds, never kept nor handed to code
@@ -14535,6 +15405,9 @@ impl Js {
                         _ => match self.copyable_props(s, src) {
                             Some(list) => {
                                 for (k, v) in list {
+                                    // (What is known of a symbol-keyed
+                                    // property is not kept.)
+                                    let PKey::Str(k) = k else { continue };
                                     if k == "__proto__" {
                                         ok = false;
                                     }
@@ -14670,7 +15543,8 @@ impl Js {
                     // array; under dynamic control a data-driven loop or
                     // recursion could keep building fresh static arrays
                     // through it, so the call stays a runtime call.)
-                    let species = uses_species(m) && matches!(&s.heap[&recv], HeapObj::Array(a) if !a.standard());
+                    let species = (uses_species(m) && matches!(&s.heap[&recv], HeapObj::Array(a) if !a.standard()))
+                        || (mutates_array(m) && matches!(&s.heap[&recv], HeapObj::Array(a) if a.frozen));
                     if let (Some(&fid), true, false, false) = (self.array_prelude.get(m), self.may_fold_builtins(s), native_only, species) {
                       if self.prelude_unfolds(s, fid, &args, &this, pc) {
                         let f = s.alloc(HeapObj::closure(fid, vec![]));
@@ -14828,6 +15702,43 @@ impl Js {
         if let Abs::Ref(addr) = &callee {
             if let HeapObj::Builtin { kind, .. } = &s.heap[addr].clone() {
                 if let Some(method) = kind.strip_prefix("Function.prototype.") {
+                    // `f.bind(t, ...args)` of a function of known code (or a
+                    // modeled proxy or bound function): a bound function.
+                    if method == "bind" {
+                        if let Abs::Ref(f) = &this {
+                            // (Its `name` and `length` from the function's,
+                            // when known: its own data ones, or those it was
+                            // made with.)
+                            let own_or = |k: &str, made: Abs| match s.heap[f].own(k).map(|p| &p.val) {
+                                None => Some(made),
+                                Some(PVal::Data(v)) => Some(v.clone()),
+                                Some(_) => None,
+                            };
+                            let name_len = match &s.heap[f] {
+                                HeapObj::Closure { fid, known: true, .. } => {
+                                    own_or("name", Abs::Str(self.names[*fid].clone())).zip(own_or("length", Abs::Num(JsNum::int(self.lengths[*fid] as i64))))
+                                }
+                                HeapObj::Builtin { kind, data, .. } if kind == BOUND_FUNCTION => Some((data[2].clone(), data[3].clone())),
+                                _ => None,
+                            };
+                            let bound = match name_len {
+                                Some((Abs::Str(n), Abs::Num(l))) => {
+                                    let l = l.as_i64().map_or(0, |l| (l - args.len().saturating_sub(1) as i64).max(0));
+                                    Some((Abs::Str(format!("bound {n}")), Abs::Num(JsNum::int(l))))
+                                }
+                                _ => None,
+                            };
+                            if let Some((name, length)) = bound {
+                                let mut data = vec![this.clone(), args.first().cloned().unwrap_or(Abs::Undef), name, length];
+                                data.extend(args.iter().skip(1).cloned());
+                                let b = s.alloc(HeapObj::Builtin { kind: BOUND_FUNCTION.into(), data: data.into(), ext: None });
+                                self.creation_pc.borrow_mut().insert(b, pc);
+                                s.top_mut().pc += 1;
+                                self.finish_call(s, Abs::Ref(b), Abs::Undef, ret, pc, out);
+                                return Step::Continue;
+                            }
+                        }
+                    }
                     // `Object.prototype.m.call(t, ...args)`: the intrinsic on `t`.
                     if let Abs::Ref(f) = &this {
                         if let HeapObj::Builtin { kind: fk, .. } = &s.heap[f] {
@@ -14858,7 +15769,10 @@ impl Js {
                     // class extending a built-in): an ordinary call of `f`
                     // with `this = t`.
                     if let Abs::Ref(f) = &this {
-                        if matches!(&s.heap[f], HeapObj::Closure { .. }) || self.intrinsic_serves(s, f, args.first()) {
+                        if matches!(&s.heap[f], HeapObj::Closure { .. })
+                            || matches!(&s.heap[f], HeapObj::Builtin { kind, .. } if kind == PROXY || kind == BOUND_FUNCTION)
+                            || self.intrinsic_serves(s, f, args.first())
+                        {
                             let new_this = args.first().cloned().unwrap_or(Abs::Undef);
                             let spread: Option<Vec<Abs>> = match method {
                                 "call" => Some(args.iter().skip(1).cloned().collect()),
@@ -15010,6 +15924,18 @@ impl Js {
                         self.finish_call(s, Abs::Dyn(RExpr::Var(dst)), Abs::Undef, ret, pc, out);
                         return Step::Continue;
                     }
+                }
+            }
+        }
+        // `Symbol.for(s)` of a static string: the registry's symbol, the
+        // same wherever it is read (see `Sym`), as the expression itself.
+        if let Abs::Dyn(f @ RExpr::Get(g, m)) = &callee {
+            if m == "for" && matches!(&**g, RExpr::Global(n) if n == "Symbol") && self.pristine("Symbol") && args.len() == 1 {
+                if let Some(k) = (!matches!(args[0], Abs::Ref(_) | Abs::Dyn(_))).then(|| self.to_string_static(s, &args[0])).flatten() {
+                    let v = Abs::Dyn(RExpr::Call(Box::new(f.clone()), vec![RExpr::Str(k)]));
+                    s.top_mut().pc += 1;
+                    self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                    return Step::Continue;
                 }
             }
         }
@@ -15525,8 +16451,20 @@ impl Js {
             }
             None
         };
+        // (A proxy without a `get` trap: its target, whose `@@hasInstance`
+        // and `prototype` reading it reads.)
+        let mut c = c.clone();
+        while let Some(t) = as_ref_addr(&c).and_then(|p| proxy_target_without(&s.heap, &s.heap[&p], &["get"])) {
+            c = Abs::Ref(t);
+        }
+        let c = &c;
         match c {
             Abs::Ref(caddr) if matches!(&s.heap[caddr], HeapObj::Closure { .. }) => {
+                // (An `@@hasInstance` of its own or a modeled parent's
+                // decides instead of the prototype chain.)
+                if matches!(self.sym_lookup(&s.heap, *caddr, &Sym::WellKnown("hasInstance".into())), Found::Data(_) | Found::Accessor { .. }) {
+                    return None;
+                }
                 self.ensure_prototype(s, *caddr);
                 let Found::Data(Abs::Ref(p)) = self.lookup_prop(&s.heap, *caddr, "prototype") else {
                     return None; // a non-object `prototype` throws at runtime
@@ -15587,15 +16525,17 @@ impl Js {
             // Keys alone never run a getter.
             ("Object", "keys") if matches!(arg(0), Abs::Ref(a) if matches!(&s.heap[&a], HeapObj::Object { .. })) => {
                 let Abs::Ref(a) = arg(0) else { unreachable!() };
-                let keys: Vec<Abs> = own_keys_order(s.heap[&a].props().unwrap())
+                let keys: Vec<Abs> = own_string_keys_order(s.heap[&a].props().unwrap())
                     .into_iter()
-                    .filter(|p| p.attrs & ENUMERABLE != 0)
-                    .map(|p| Abs::Str(p.key.clone()))
+                    .filter(|(_, p)| p.attrs & ENUMERABLE != 0)
+                    .map(|(k, _)| Abs::Str(k.to_string()))
                     .collect();
                 Some(new_array(s, keys))
             }
             ("Object", "keys") | ("Object", "values") | ("Object", "entries") => {
-                let entries = self.copyable_props(s, &arg(0))?;
+                // (Symbol keys are not listed.)
+                let entries: Vec<(String, Abs)> =
+                    self.copyable_props(s, &arg(0))?.into_iter().filter_map(|(k, v)| k.as_str().map(|k| (k.to_string(), v))).collect();
                 // A primitive argument is coerced (`Object.keys(5)` is `[]`);
                 // `null`/`undefined` throw.
                 if matches!(arg(0), Abs::Undef | Abs::Null) {
@@ -15627,14 +16567,14 @@ impl Js {
                             return None;
                         }
                     }
-                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary, private: Vec::new() });
+                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
                     self.creation_pc.borrow_mut().insert(o, pc);
                     Some(Abs::Ref(o))
                 }
                 // (A runtime object the path knows is one: a modeled object
                 // inheriting from it, as `SetProto` makes one.)
                 p @ Abs::Dyn(_) if self.runtime_object(s, &p) => {
-                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary, private: Vec::new() });
+                    let o = s.alloc(HeapObj::Object { props: vec![], proto: p, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
                     self.creation_pc.borrow_mut().insert(o, pc);
                     Some(Abs::Ref(o))
                 }
@@ -15662,7 +16602,7 @@ impl Js {
             },
             ("Object", "assign") => {
                 let Abs::Ref(t) = arg(0) else { return None };
-                if !matches!(&s.heap[&t], HeapObj::Object { .. }) {
+                if !matches!(&s.heap[&t], HeapObj::Object { .. } | HeapObj::Closure { known: true, .. }) {
                     return None;
                 }
                 let mut all = vec![];
@@ -15671,23 +16611,123 @@ impl Js {
                 }
                 // `Object.assign` assigns (setters on the target run): only
                 // when every key assigns plainly.
-                if !all.iter().all(|(k, _)| set_resolves_statically(&s.heap, t, k, &|e| self.ordinary_value(e) || self.react_data_proto(s, e), &|f| self.intrinsic_protos_pristine(f))) {
+                if !all.iter().all(|(k, _)| k.as_str().is_some_and(|k| set_resolves_statically(&s.heap, t, k, &|e| self.ordinary_value(e) || self.react_data_proto(s, e), &|f| self.intrinsic_protos_pristine(f)))) {
                     return None;
                 }
                 for (k, v) in all {
-                    set_data_prop(s.heap.get_mut(&t).unwrap(), &k, v);
+                    set_data_prop(s.heap.get_mut(&t).unwrap(), k, v);
                 }
                 Some(Abs::Ref(t))
             }
-            ("Object", "defineProperty") if args.len() == 3 => {
+            // `Object.getOwnPropertyDescriptor(o, k)` of a modeled ordinary
+            // object or function of known code (not a function's `name`,
+            // `length`, unmodeled, nor an arguments object's mapped
+            // element): a fresh descriptor, or `undefined`.
+            ("Object", "getOwnPropertyDescriptor") if args.len() == 2 => {
                 let Abs::Ref(o) = arg(0) else { return None };
-                if !matches!(&s.heap[&o], HeapObj::Object { .. }) {
-                    return None;
+                let k = self.prop_key(s, &arg(1))?;
+                match &s.heap[&o] {
+                    HeapObj::Object { class: ObjClass::Ordinary | ObjClass::FinalCell { .. }, .. } => {}
+                    HeapObj::Closure { known: true, .. } if !matches!(k.as_str(), Some("name" | "length")) => {
+                        if k == "prototype" {
+                            self.ensure_prototype(s, o);
+                        }
+                    }
+                    _ => return None,
                 }
-                let k = self.prop_key_static(s, &arg(1))?;
-                assert_unmapped(&s.heap[&o], &k);
+                let Some(p) = s.heap[&o].own_key(&k).cloned() else { return Some(Abs::Undef) };
+                let flag = |b: u8| Abs::Bool(p.attrs & b != 0);
+                let props = match p.val {
+                    PVal::Data(v) => vec![Prop::data("value", v), Prop::data("writable", flag(WRITABLE)), Prop::data("enumerable", flag(ENUMERABLE)), Prop::data("configurable", flag(CONFIGURABLE))],
+                    PVal::Accessor { get, set } => {
+                        vec![Prop::data("get", get), Prop::data("set", set), Prop::data("enumerable", flag(ENUMERABLE)), Prop::data("configurable", flag(CONFIGURABLE))]
+                    }
+                };
+                let d = s.alloc(HeapObj::object(props));
+                self.creation_pc.borrow_mut().insert(d, pc);
+                Some(Abs::Ref(d))
+            }
+            // `Object.freeze` / `seal` / `preventExtensions` of an ordinary
+            // object (whose own properties are what it has: no arguments
+            // object's mapped elements); `isFrozen` / `isSealed` /
+            // `isExtensible` of one.
+            ("Object", m @ ("freeze" | "seal" | "preventExtensions" | "isFrozen" | "isSealed" | "isExtensible")) if args.len() == 1 => {
+                let Abs::Ref(o) = arg(0) else {
+                    // (Of a primitive: it, or what it is.)
+                    return match (m, arg(0)) {
+                        (_, Abs::Dyn(_)) => None,
+                        ("freeze" | "seal" | "preventExtensions", v) => Some(v),
+                        ("isExtensible", _) => Some(Abs::Bool(false)),
+                        _ => Some(Abs::Bool(true)),
+                    };
+                };
+                // (An array: frozen whole, or a question of it; sealing or
+                // making one non-extensible, at runtime.)
+                if let Some(HeapObj::Array(a)) = s.heap.get_mut(&o) {
+                    let frozen_props = a.props.iter().all(|p| p.attrs & CONFIGURABLE == 0 && (matches!(p.val, PVal::Accessor { .. }) || p.attrs & WRITABLE == 0));
+                    return match m {
+                        "freeze" => {
+                            a.frozen = true;
+                            for p in a.props.iter_mut() {
+                                p.attrs &= !CONFIGURABLE;
+                                if matches!(p.val, PVal::Data(_)) {
+                                    p.attrs &= !WRITABLE;
+                                }
+                            }
+                            Some(Abs::Ref(o))
+                        }
+                        "isFrozen" | "isSealed" => Some(Abs::Bool(a.frozen && frozen_props)),
+                        "isExtensible" => Some(Abs::Bool(!a.frozen)),
+                        _ => None,
+                    };
+                }
+                let Some(HeapObj::Object { props, extensible, class: ObjClass::Ordinary | ObjClass::FinalCell { .. }, .. }) = s.heap.get_mut(&o) else { return None };
+                let frozen = |p: &Prop| p.attrs & CONFIGURABLE == 0 && (matches!(p.val, PVal::Accessor { .. }) || p.attrs & WRITABLE == 0);
+                match m {
+                    "isExtensible" => return Some(Abs::Bool(*extensible)),
+                    "isSealed" => return Some(Abs::Bool(!*extensible && props.iter().all(|p| p.attrs & CONFIGURABLE == 0))),
+                    "isFrozen" => return Some(Abs::Bool(!*extensible && props.iter().all(frozen))),
+                    _ => {}
+                }
+                for p in props.iter_mut() {
+                    if m != "preventExtensions" {
+                        p.attrs &= !CONFIGURABLE;
+                    }
+                    if m == "freeze" && matches!(p.val, PVal::Data(_)) {
+                        p.attrs &= !WRITABLE;
+                    }
+                }
+                *extensible = false;
+                Some(Abs::Ref(o))
+            }
+            ("Object", "defineProperty") if args.len() == 3 => {
+                let Abs::Ref(mut o) = arg(0) else { return None };
+                // (A proxy without a `defineProperty` trap: its target; the
+                // result is still the proxy.)
+                let given = arg(0);
+                while let Some(t) = proxy_target_without(&s.heap, &s.heap[&o], &["defineProperty"]) {
+                    o = t;
+                }
+                // (Of an ordinary object, or a function of known code: not
+                // its `prototype`. Its `name` and `length`, not modeled as its
+                // own until defined, are as it was made: read-only,
+                // configurable, a definition merges with them.)
+                let k = self.prop_key(s, &arg(1))?;
+                let implicit = match &s.heap[&o] {
+                    HeapObj::Object { .. } => false,
+                    HeapObj::Closure { known: true, .. } if k != "prototype" => {
+                        matches!(k.as_str(), Some("name" | "length")) && s.heap[&o].own_key(&k).is_none()
+                    }
+                    _ => return None,
+                };
+                if let Some(k) = k.as_str() {
+                    assert_unmapped(&s.heap[&o], k);
+                }
+                if !extensible(&s.heap[&o]) {
+                    return None; // a TypeError, or a redefinition
+                }
                 let Abs::Ref(d) = arg(2) else { return None };
-                let HeapObj::Object { props: dp, .. } = &s.heap[&d] else { return None };
+                let HeapObj::Object { props: dp, proto: INTRINSIC_PROTO, .. } = &s.heap[&d] else { return None };
                 // Only a plain descriptor's own data fields.
                 let field = |name: &str| -> Option<Option<Abs>> {
                     match dp.iter().find(|p| p.key == name) {
@@ -15696,19 +16736,23 @@ impl Js {
                         Some(_) => None,
                     }
                 };
-                let truthy = |v: Option<Abs>| -> Option<bool> { v.map_or(Some(false), |v| v.truthy()) };
+                // (A field absent is the property's as it is: for a fresh
+                // one `false`; a function's `name`/`length` is only
+                // configurable.)
+                let truthy = |v: Option<Abs>, dflt: bool| -> Option<bool> { v.map_or(Some(dflt), |v| v.truthy()) };
                 let (value, get, set) = (field("value")?, field("get")?, field("set")?);
                 let mut attrs = 0;
-                if truthy(field("enumerable")?)? {
+                if truthy(field("enumerable")?, false)? {
                     attrs |= ENUMERABLE;
                 }
-                if truthy(field("configurable")?)? {
+                if truthy(field("configurable")?, implicit)? {
                     attrs |= CONFIGURABLE;
                 }
-                let writable = truthy(field("writable")?)?;
+                let writable = truthy(field("writable")?, false)?;
                 // Redefining an existing property merges with it; only a
-                // fresh one is modeled.
-                if s.heap[&o].own(&k).is_some() {
+                // fresh one (or a function's `name`/`length` made into a data
+                // property again) is modeled.
+                if s.heap[&o].own_key(&k).is_some() || (implicit && (get.is_some() || set.is_some() || value.is_none())) {
                     return None;
                 }
                 let val = if get.is_some() || set.is_some() {
@@ -15723,7 +16767,7 @@ impl Js {
                     PVal::Data(value.unwrap_or(Abs::Undef))
                 };
                 define_own(s.heap.get_mut(&o).unwrap(), &k, val, attrs);
-                Some(Abs::Ref(o))
+                Some(given)
             }
             ("Object", "is") if args.len() == 2 => match (arg(0), arg(1)) {
                 (Abs::Num(a), Abs::Num(b)) => Some(Abs::Bool(a == b)), // identity: NaN is NaN, -0 is not 0
@@ -15732,8 +16776,14 @@ impl Js {
             },
             ("Reflect", "ownKeys") => match arg(0) {
                 Abs::Ref(a) if matches!(&s.heap[&a], HeapObj::Object { .. }) => {
-                    let keys: Vec<Abs> =
-                        own_keys_order(s.heap[&a].props().unwrap()).into_iter().map(|p| Abs::Str(p.key.clone())).collect();
+                    // (A symbol key is its symbol, read from `Symbol`.)
+                    let keys: Vec<Abs> = own_keys_order(s.heap[&a].props().unwrap())
+                        .into_iter()
+                        .map(|p| match &p.key {
+                            PKey::Str(k) => Abs::Str(k.clone()),
+                            sym => Abs::Dyn(sym.to_rexpr()),
+                        })
+                        .collect();
                     Some(new_array(s, keys))
                 }
                 _ => None,
@@ -15743,6 +16793,38 @@ impl Js {
                 Abs::Dyn(_) => None,
                 _ => Some(Abs::Bool(false)),
             },
+            // `JSON.parse(text)` of a static string: the values it makes (an
+            // object with a `__proto__` key, at runtime).
+            ("JSON", "parse") if args.len() == 1 => {
+                let Abs::Str(text) = arg(0) else { return None };
+                fn build(js: &Js, s: &mut State, v: JsonVal, pc: usize) -> Option<Abs> {
+                    Some(match v {
+                        JsonVal::Null => Abs::Null,
+                        JsonVal::Bool(b) => Abs::Bool(b),
+                        JsonVal::Num(n) => Abs::Num(JsNum(n)),
+                        JsonVal::Str(t) => Abs::Str(t),
+                        JsonVal::Arr(xs) => {
+                            let elems = xs.into_iter().map(|x| build(js, s, x, pc)).collect::<Option<Vec<_>>>()?;
+                            let a = s.alloc(HeapObj::Array(ArrayObj::from(elems)));
+                            js.creation_pc.borrow_mut().insert(a, pc);
+                            Abs::Ref(a)
+                        }
+                        JsonVal::Obj(kv) => {
+                            let mut props = Vec::with_capacity(kv.len());
+                            for (k, x) in kv {
+                                if k == "__proto__" {
+                                    return None;
+                                }
+                                props.push(Prop::data(k, build(js, s, x, pc)?));
+                            }
+                            let o = s.alloc(HeapObj::object(props));
+                            js.creation_pc.borrow_mut().insert(o, pc);
+                            Abs::Ref(o)
+                        }
+                    })
+                }
+                build(self, s, json_parse(&text)?, pc)
+            }
             ("JSON", "stringify") if args.len() == 1 => {
                 let mut out = String::new();
                 let mut stack = vec![];
@@ -15771,6 +16853,10 @@ impl Js {
     /// prelude (`prelude.js`).
     fn try_array_native(&self, s: &mut State, m: &str, recv: usize, args: &[Abs], pc: usize) -> Option<Abs> {
         let HeapObj::Array(xs) = s.heap[&recv].clone() else { return None };
+        // (A frozen one refuses every change: at runtime, which throws.)
+        if xs.frozen && mutates_array(m) {
+            return None;
+        }
         // (A subclass's instance makes its results with its own
         // constructor: see `uses_species`.)
         if !xs.standard() && uses_species(m) {
@@ -15816,9 +16902,17 @@ impl Js {
             }
             "concat" => {
                 let mut out = xs.clone();
+                // (Of the receiver and each array argument: an
+                // `@@isConcatSpreadable` of its own decides whether it is
+                // spread; a subclass's instance is no plain array.)
+                let plain = |a: &ArrayObj| a.standard() && !a.props.iter().any(|p| p.key.is_sym());
+                if !matches!(&s.heap[&recv], HeapObj::Array(a) if plain(a)) {
+                    return None;
+                }
                 for a in args {
                     match a {
                         Abs::Ref(r) => match &s.heap[r] {
+                            HeapObj::Array(ys) if !plain(ys) => return None,
                             HeapObj::Array(ys) => out.extend(ys.iter().cloned()),
                             // (A non-array object could be `Symbol.isConcatSpreadable`.)
                             HeapObj::Object { .. } => return None,
@@ -16086,7 +17180,7 @@ impl Js {
                 }
             }
             // (A match's `groups` object has no prototype.)
-            let g = s.alloc(HeapObj::Object { props, proto: Abs::Null, class: ObjClass::Ordinary, private: Vec::new() });
+            let g = s.alloc(HeapObj::Object { props, proto: Abs::Null, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
             self.creation_pc.borrow_mut().insert(g, pc);
             Abs::Ref(g)
         } else {
@@ -16095,12 +17189,13 @@ impl Js {
         let arr = s.alloc(HeapObj::Array(ArrayObj {
             elems,
             props: vec![
-                Prop::data("index".into(), Abs::Num(JsNum::int(m.start as i64))),
-                Prop::data("input".into(), Abs::Str(text.to_string())),
-                Prop::data("groups".into(), groups),
+                Prop::data("index", Abs::Num(JsNum::int(m.start as i64))),
+                Prop::data("input", Abs::Str(text.to_string())),
+                Prop::data("groups", groups),
             ],
             holes: Default::default(),
             proto: INTRINSIC_PROTO,
+            frozen: false,
         }));
         self.creation_pc.borrow_mut().insert(arr, pc);
         Some(Abs::Ref(arr))
@@ -16280,9 +17375,9 @@ impl Js {
                     return Some(out);
                 }
                 o @ (HeapObj::Object { proto, .. } | HeapObj::Closure { known: true, proto, .. }) => {
-                    for p in own_keys_order(o.props().unwrap()) {
-                        if seen.insert(p.key.clone()) && p.attrs & ENUMERABLE != 0 {
-                            out.push(p.key.clone());
+                    for (k, p) in own_string_keys_order(o.props().unwrap()) {
+                        if seen.insert(k.to_string()) && p.attrs & ENUMERABLE != 0 {
+                            out.push(k.to_string());
                         }
                     }
                     proto.clone()
@@ -16345,13 +17440,13 @@ impl Js {
                         stack.push(*a);
                         out.push('{');
                         let mut first = true;
-                        for p in own_keys_order(props) {
+                        for (key, p) in own_string_keys_order(props) {
                             if p.attrs & ENUMERABLE == 0 {
                                 continue;
                             }
                             let PVal::Data(val) = &p.val else { return None };
                             let mut item = String::new();
-                            json_quote(&p.key, &mut item);
+                            json_quote(key, &mut item);
                             item.push(':');
                             if self.json_stringify(s, val, &mut item, stack)? {
                                 if !first {
@@ -16439,11 +17534,21 @@ impl Js {
                 }
                 None
             }
+            // (An `@@toStringTag` of the object's or its prototype's names it
+            // otherwise.)
+            "toString" if matches!(obj, HeapObj::Object { .. } | HeapObj::Closure { known: true, .. })
+                && !matches!(self.sym_lookup(&s.heap, addr, &Sym::WellKnown("toStringTag".into())), Found::Missing | Found::Unknown) =>
+            {
+                match self.sym_lookup(&s.heap, addr, &Sym::WellKnown("toStringTag".into())) {
+                    Found::Data(Abs::Str(t)) => Some(Abs::Str(format!("[object {t}]"))),
+                    _ => None,
+                }
+            }
             "toString" => match obj {
                 HeapObj::Generator { .. } => Some(Abs::Str("[object Generator]".into())),
-                HeapObj::Array(_) => Some(Abs::Str("[object Array]".into())),
+                HeapObj::Array(a) if a.standard() && !a.props.iter().any(|p| p.key.is_sym()) => Some(Abs::Str("[object Array]".into())),
+                HeapObj::Array(_) => None,
                 HeapObj::Closure { .. } => Some(Abs::Str("[object Function]".into())),
-                // (`Symbol.toStringTag` is not modeled; a modeled object has none.)
                 HeapObj::Object { class: ObjClass::Arguments { .. }, .. } => Some(Abs::Str("[object Arguments]".into())),
                 HeapObj::Object { .. } => Some(Abs::Str("[object Object]".into())),
                 HeapObj::Builtin { .. } | HeapObj::Choice { .. } | HeapObj::Log { .. } => None,
@@ -16750,7 +17855,7 @@ impl Js {
     /// enumerable properties, in property order), when known statically:
     /// `None` if any must be computed at runtime (a getter, a dynamic value
     /// source, an array hole).
-    fn copyable_props(&self, s: &State, src: &Abs) -> Option<Vec<(String, Abs)>> {
+    fn copyable_props(&self, s: &State, src: &Abs) -> Option<Vec<(PKey, Abs)>> {
         match src {
             Abs::Undef | Abs::Null | Abs::Num(_) | Abs::Bool(_) => Some(vec![]),
             Abs::Str(st) => {
@@ -16759,7 +17864,7 @@ impl Js {
                     if c.len_utf16() != 1 {
                         return None;
                     }
-                    out.push((i.to_string(), Abs::Str(c.to_string())));
+                    out.push((i.to_string().into(), Abs::Str(c.to_string())));
                 }
                 Some(out)
             }
@@ -16769,7 +17874,7 @@ impl Js {
                     if !xs.props.is_empty() {
                         return None;
                     }
-                    Some(xs.iter().enumerate().filter(|(i, _)| xs.has(*i)).map(|(i, x)| (i.to_string(), x.clone())).collect())
+                    Some(xs.iter().enumerate().filter(|(i, _)| xs.has(*i)).map(|(i, x)| (i.to_string().into(), x.clone())).collect())
                 }
                 HeapObj::Closure { known: false, .. } | HeapObj::Builtin { .. } => None,
                 o => {
@@ -16799,6 +17904,12 @@ impl Js {
         if let Some(step) = self.react.as_ref().and_then(|_| self.react_super(s, &parent, &args, pc, out)) {
             return step;
         }
+        // (A parent that is a proxy without a `construct` or `get` trap:
+        // its target, for the same `new.target`.)
+        let mut parent = parent;
+        while let Some(t) = as_ref_addr(&parent).and_then(|p| proxy_target_without(&s.heap, &s.heap[&p], &["construct", "get"])) {
+            parent = Abs::Ref(t);
+        }
         let nt = s.top().new_target.clone();
         if let (Abs::Ref(paddr), Abs::Ref(ntaddr)) = (&parent, &*nt) {
             let (paddr, ntaddr) = (*paddr, *ntaddr);
@@ -16824,7 +17935,7 @@ impl Js {
                             }
                             _ => INTRINSIC_PROTO,
                         };
-                        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary, private: Vec::new() });
+                        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
                         self.creation_pc.borrow_mut().insert(obj, pc);
                         let nt = s.top().new_target.clone();
                         s.top_mut().ostack.push(parent.clone());
@@ -17135,8 +18246,8 @@ impl Js {
             _ => return None,
         };
         let r = s.alloc(HeapObj::object(vec![
-            Prop::data("value".into(), value),
-            Prop::data("done".into(), Abs::Bool(done)),
+            Prop::data("value", value),
+            Prop::data("done", Abs::Bool(done)),
         ]));
         self.creation_pc.borrow_mut().insert(r, pc);
         Some(Abs::Ref(r))
@@ -17202,9 +18313,10 @@ impl Js {
             match &s.heap[&addr] {
                 HeapObj::Array(_) if !js.array_converts_standard(&s.heap, addr) => true,
                 HeapObj::Array(elems) => elems.iter().any(|e| matches!(e, Abs::Ref(a) if rec(js, s, *a, seen))),
-                HeapObj::Object { .. } | HeapObj::Closure { .. } => ["valueOf", "toString"]
-                    .iter()
-                    .any(|k| matches!(lookup_prop_chain(&s.heap, addr, k), Chain::Found(Found::Data(_) | Found::Accessor { .. }))),
+                HeapObj::Object { .. } | HeapObj::Closure { .. } => {
+                    ["valueOf", "toString"].iter().any(|k| matches!(lookup_prop_chain(&s.heap, addr, k), Chain::Found(Found::Data(_) | Found::Accessor { .. })))
+                        || matches!(js.sym_lookup(&s.heap, addr, &Sym::WellKnown("toPrimitive".into())), Found::Data(_) | Found::Accessor { .. })
+                }
                 _ => false,
             }
         }
@@ -17252,7 +18364,56 @@ impl Js {
         pc: usize,
         out: &mut Vec<Op>,
     ) -> Result<Step<Js>, (Abs, Vec<Abs>)> {
+        let nt = callee.clone();
+        self.try_construct_for(s, callee, args, nt, pc, out)
+    }
+
+    /// `try_construct` with `new_target` given (`new C(...)` is `C`'s; a
+    /// proxy without a `construct` trap constructs its target for itself).
+    fn try_construct_for(
+        &self,
+        s: &mut State,
+        callee: Abs,
+        args: Vec<Abs>,
+        new_target: Abs,
+        pc: usize,
+        out: &mut Vec<Op>,
+    ) -> Result<Step<Js>, (Abs, Vec<Abs>)> {
         let nargs = args.len();
+        // A modeled proxy: its handler's `construct` trap, given the target,
+        // the arguments as an array and `new.target`; without one (nor a
+        // `get`, which `new.target.prototype` reads), the target constructed
+        // for the same `new.target`.
+        if let Abs::Ref(pa) = &callee {
+            // `new` of a bound function: its target constructed with the
+            // bound arguments first (`new.target` the target when it was the
+            // bound function).
+            if let Some(HeapObj::Builtin { kind, data, .. }) = s.heap.get(pa) {
+                if kind == BOUND_FUNCTION {
+                    let d = data.to_vec();
+                    let mut all = d[4..].to_vec();
+                    all.extend(args);
+                    let nt = if new_target == callee { d[0].clone() } else { new_target };
+                    return self.try_construct_for(s, d[0].clone(), all, nt, pc, out);
+                }
+            }
+            if let Some(o @ HeapObj::Builtin { kind, data, .. }) = s.heap.get(pa) {
+                if kind == PROXY {
+                    let (target, handler) = (data[0].clone(), data[1].clone());
+                    match (proxy_trap(&s.heap, o, "construct"), proxy_trap(&s.heap, o, "get")) {
+                        (Some(None), Some(None)) => return self.try_construct_for(s, target, args, new_target, pc, out),
+                        (Some(Some(trap)), _) => {
+                            let list = s.alloc(HeapObj::Array(ArrayObj::from(args)));
+                            self.creation_pc.borrow_mut().insert(list, pc);
+                            s.top_mut().ostack.push(trap);
+                            s.top_mut().ostack.extend([target, Abs::Ref(list), new_target]);
+                            return Ok(self.do_call(s, 3, pc, out, handler, RetMode::Value, Abs::Undef));
+                        }
+                        _ => return Err((callee, args)),
+                    }
+                }
+            }
+        }
                 // `new F(args)` of a modeled constructor (a `function` or a base
                 // class): allocate `this` with `F.prototype` as its prototype
                 // and call `F` on it; the result is `this` unless `F` returns
@@ -17264,15 +18425,20 @@ impl Js {
                         // A derived class's `this` is bound by `super(...)`,
                         // which allocates it from `new.target`.
                         if self.fn_kinds[*fid] == (FnKind::ClassCtor { derived: true }) {
-                            let callee_v = callee.clone();
                             s.top_mut().ostack.push(callee);
                             s.top_mut().ostack.extend(args);
-                            return Ok(self.do_call(s, nargs, pc, out, Abs::Undef, RetMode::Construct, callee_v));
+                            return Ok(self.do_call(s, nargs, pc, out, Abs::Undef, RetMode::Construct, new_target));
                         }
                         if matches!(self.fn_kinds[*fid], FnKind::Normal | FnKind::ClassCtor { derived: false }) {
                             let fid = *fid;
-                            self.ensure_prototype(s, addr);
-                            let proto = match self.lookup_prop(&s.heap, addr, "prototype") {
+                            // (`this` inherits `new.target.prototype`.)
+                            let Abs::Ref(nt) = new_target else { return Err((callee, args)) };
+                            self.ensure_prototype(s, nt);
+                            let found = self.lookup_prop(&s.heap, nt, "prototype");
+                            if nt != addr && matches!(found, Found::Unknown) {
+                                return Err((callee, args));
+                            }
+                            let proto = match found {
                                 Found::Data(p @ (Abs::Ref(_) | Abs::Dyn(_))) => p,
                                 // A function whose properties are not known
                                 // here: its runtime `prototype`, read now.
@@ -17291,12 +18457,11 @@ impl Js {
                                 }
                                 _ => INTRINSIC_PROTO,
                             };
-                            let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary, private: Vec::new() });
+                            let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
                             self.creation_pc.borrow_mut().insert(obj, pc);
-                            let callee_v = callee.clone();
                             s.top_mut().ostack.push(callee);
                             s.top_mut().ostack.extend(args);
-                            return Ok(self.do_call(s, nargs, pc, out, Abs::Ref(obj), RetMode::Construct, callee_v));
+                            return Ok(self.do_call(s, nargs, pc, out, Abs::Ref(obj), RetMode::Construct, new_target));
                         }
                     }
                 }
@@ -17335,7 +18500,7 @@ impl Js {
 
     /// A fresh `{value, done}` iterator result object.
     fn iter_result(&self, s: &mut State, value: Abs, done: bool, pc: usize) -> Abs {
-        let r = s.alloc(HeapObj::object(vec![Prop::data("value".into(), value), Prop::data("done".into(), Abs::Bool(done))]));
+        let r = s.alloc(HeapObj::object(vec![Prop::data("value", value), Prop::data("done", Abs::Bool(done))]));
         self.creation_pc.borrow_mut().insert(r, pc);
         Abs::Ref(r)
     }
@@ -17604,9 +18769,9 @@ impl Js {
                 let rf: Vec<(String, RExpr)> = props
                     .clone()
                     .into_iter()
-                    .map(|p| match p.val {
-                        PVal::Data(fv) => (p.key, self.mat_inline(&fv, heap, out, seen)),
-                        PVal::Accessor { .. } => unreachable!("plain objects hold data properties"),
+                    .map(|p| match (p.val, p.key) {
+                        (PVal::Data(fv), PKey::Str(k)) => (k, self.mat_inline(&fv, heap, out, seen)),
+                        _ => unreachable!("plain objects hold string-keyed data properties"),
                     })
                     .collect();
                 out.push(Op::NewObject { dst, fields: rf });
@@ -17647,8 +18812,9 @@ impl Js {
                     .collect();
                 out.push(Op::NewArray { dst, elems: re });
                 // (Its own properties, made along `%Array.prototype%`; then a
-                // subclass's prototype.)
+                // subclass's prototype; then frozen, if it is.)
                 let proto = std::mem::replace(&mut arr.proto, INTRINSIC_PROTO);
+                let frozen = std::mem::replace(&mut arr.frozen, false);
                 if !arr.props.is_empty() {
                     let o = HeapObj::Array(arr);
                     let kids: Vec<RExpr> = o.children().into_iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
@@ -17657,6 +18823,9 @@ impl Js {
                 if proto != INTRINSIC_PROTO {
                     let p = self.mat_inline(&proto, heap, out, seen);
                     out.push(self.set_proto_op(dst, addr, p));
+                }
+                if frozen {
+                    out.push(freeze_op(self, dst, addr));
                 }
             }
             // (A runtime function of known code: that function.)
@@ -17820,6 +18989,13 @@ impl Js {
                     }
                 }
             }
+            // `new Proxy(target, handler)`; `Function.prototype.bind.call(f,
+            // t, ...args)`.
+            HeapObj::Builtin { kind, data, .. } if kind == PROXY || kind == BOUND_FUNCTION => {
+                let (kind, data) = (kind.clone(), data.to_vec());
+                let parts: Vec<RExpr> = data.iter().map(|d| self.mat_inline(d, heap, out, seen)).collect();
+                out.extend(proxy_or_bound_ops(self, &kind, dst, addr, parts));
+            }
             HeapObj::Builtin { kind, data, .. } if kind == "StringObject" => {
                 out.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global("String".into())), vec![data[0].to_rexpr()]) });
             }
@@ -17945,6 +19121,10 @@ impl Js {
             (_, now) => (now.cloned(), Vec::new()),
         };
         let pending = self.pending_proto.get();
+        // (A symbol-keyed member is read back from no source by name.)
+        if objs.iter().take(2).any(|(_, ob)| ob.props().is_some_and(|ps| ps.iter().any(|p| p.key.is_sym()))) {
+            return false;
+        }
         let as_made = objs.iter().enumerate().all(|(i, (a, ob))| if i == 0 { same(ob, ctor_now.as_ref()) } else { same(ob, heap.get(a)) });
         if !as_made || objs.iter().skip(1).any(|(a, _)| seen.contains_key(a) && pending != Some(*a)) {
             if env_flag!("CLASS_DEBUG") {
@@ -17961,13 +19141,25 @@ impl Js {
         let extends_null = matches!(&objs[1].1, HeapObj::Object { proto: Abs::Null, .. });
         let parent = match (o, &self.fn_kinds[fid]) {
             (HeapObj::Closure { .. }, FnKind::ClassCtor { derived: true }) if extends_null => Some(Box::new(RExpr::Null)),
+            // (A parent whose making is under way, not existing yet: not
+            // from source.)
+            (HeapObj::Closure { proto: Abs::Ref(p), .. }, FnKind::ClassCtor { derived: true }) if self.mat_pending.borrow().contains(p) => return false,
             (HeapObj::Closure { proto, .. }, FnKind::ClassCtor { derived: true }) => {
                 // (Made aside: when the parent's fills would have to come
                 // first, it is not made from source, and nothing of it was
                 // made here.)
+                // (Dropped, the state it changed is put back: contents it
+                // drained from the queue were made into what is dropped.)
                 let (mut parent_seen, mut parent_shells, mut no_fills) = (seen.clone(), Vec::new(), Vec::new());
+                let saved = self.copy_mat_state();
+                let stores = self.private_store_vars.borrow().clone();
                 let r = self.mat_value(proto, heap, &mut parent_shells, &mut no_fills, &mut parent_seen);
                 if !no_fills.is_empty() {
+                    if env_flag!("MAT_DEBUG") {
+                        eprintln!("[MAT] class fid {fid}: parent made aside dropped; {} deferred contents put back (queue now {})", saved.deferred.len(), self.mat_deferred.borrow().len());
+                    }
+                    self.reset_mat_state(saved);
+                    *self.private_store_vars.borrow_mut() = stores;
                     return false;
                 }
                 shells.extend(parent_shells);
@@ -18034,7 +19226,7 @@ impl Js {
                 Some(HeapObj::Closure { props, .. } | HeapObj::Object { props, .. }) => props.clone(),
                 _ => Vec::new(),
             };
-            for pr in props.iter().filter(|pr| pr.key != skip && !(holder == p && omit.contains(&pr.key))) {
+            for pr in props.iter().filter(|pr| pr.key != skip && !(holder == p && pr.key.as_str().is_some_and(|k| omit.iter().any(|o| o == k)))) {
                 let vals: Vec<(&Abs, u8)> = match &pr.val {
                     PVal::Data(v) => vec![(v, 0)],
                     PVal::Accessor { get, set } => vec![(get, 1), (set, 2)],
@@ -18044,7 +19236,8 @@ impl Js {
                         if !seen.contains_key(m) {
                             let mv = self.escape_var(*m);
                             seen.insert(*m, mv);
-                            shells.push(Op::Eval { dst: mv, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(var)), key: pr.key.clone(), kind } });
+                            let key = pr.key.as_str().expect("a class made from its source has no symbol-keyed member").to_string();
+                            shells.push(Op::Eval { dst: mv, expr: RExpr::OwnMember { obj: Box::new(RExpr::Var(var)), key, kind } });
                         }
                     }
                 }
@@ -18056,9 +19249,11 @@ impl Js {
             match &pr.val {
                 PVal::Data(v) => {
                     let val = self.mat_value(v, heap, shells, fills, seen);
-                    if pr.attrs == DEFAULT_ATTRS && self.assignment_defines(heap, true, proto, &pr.key) {
-                        fills.push(Op::SetProp { obj: RExpr::Var(dst), key: pr.key.clone(), val });
-                        continue;
+                    if let (Some(key), DEFAULT_ATTRS) = (pr.key.as_str(), pr.attrs) {
+                        if self.assignment_defines(heap, true, proto, key) {
+                            fills.push(Op::SetProp { obj: RExpr::Var(dst), key: key.to_string(), val });
+                            continue;
+                        }
                     }
                     let desc = vec![
                         ("value".to_string(), val),
@@ -18067,7 +19262,7 @@ impl Js {
                         ("configurable".to_string(), RExpr::Bool(pr.attrs & CONFIGURABLE != 0)),
                     ];
                     let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
-                    let call = RExpr::Call(Box::new(define), vec![RExpr::Var(dst), RExpr::Str(pr.key.clone()), RExpr::ObjectLit(desc)]);
+                    let call = RExpr::Call(Box::new(define), vec![RExpr::Var(dst), pr.key.to_rexpr(), RExpr::ObjectLit(desc)]);
                     fills.push(Op::Eval { dst: self.aux_var(2, addr, 1000 + i), expr: call });
                 }
                 PVal::Accessor { get, set } => {
@@ -18080,7 +19275,7 @@ impl Js {
                         ("configurable".to_string(), RExpr::Bool(pr.attrs & CONFIGURABLE != 0)),
                     ];
                     let define = RExpr::Get(Box::new(RExpr::Global("Object".to_string())), "defineProperty".to_string());
-                    let call = RExpr::Call(Box::new(define), vec![RExpr::Var(dst), RExpr::Str(pr.key.clone()), RExpr::ObjectLit(desc)]);
+                    let call = RExpr::Call(Box::new(define), vec![RExpr::Var(dst), pr.key.to_rexpr(), RExpr::ObjectLit(desc)]);
                     fills.push(Op::Eval { dst: self.aux_var(2, addr, 1000 + i), expr: call });
                 }
             }
@@ -18162,8 +19357,10 @@ impl Js {
             HeapObj::Array(arr) => {
                 let mut arr = arr.clone();
                 // (Its own properties and elements, made along
-                // `%Array.prototype%`; then a subclass's prototype.)
+                // `%Array.prototype%`; then a subclass's prototype; then
+                // frozen, if it is.)
                 let proto = std::mem::replace(&mut arr.proto, INTRINSIC_PROTO);
+                let frozen = std::mem::replace(&mut arr.frozen, false);
                 if !arr.props.is_empty() {
                     let o = HeapObj::Array(arr.clone());
                     let kids: Vec<RExpr> =
@@ -18195,6 +19392,9 @@ impl Js {
                 if proto != INTRINSIC_PROTO {
                     let p = self.mat_value(&proto, heap, shells, fills, seen);
                     fills.push(self.set_proto_op(dst, addr, p));
+                }
+                if frozen {
+                    fills.push(freeze_op(self, dst, addr));
                 }
             }
             o @ HeapObj::Object { .. } => {
@@ -18631,6 +19831,18 @@ impl Js {
                 let expr = typed_buffer_expr(&data.to_vec());
                 shells.push(Op::Eval { dst, expr });
             }
+            // `new Proxy(target, handler)`; `Function.prototype.bind.call(f,
+            // t, ...args)`. (Its parts' shells first, what they hold after
+            // it, which may reach it: see `mat_contents`.)
+            HeapObj::Builtin { kind, data, .. } if kind == PROXY || kind == BOUND_FUNCTION => {
+                let (kind, data) = (kind.clone(), data.to_vec());
+                self.mat_closure_depth.set(self.mat_closure_depth.get() + 1);
+                let parts: Vec<RExpr> = data.iter().map(|d| self.mat_value(d, heap, shells, fills, seen)).collect();
+                shells.extend(proxy_or_bound_ops(self, &kind, dst, addr, parts));
+                self.mat_pending.borrow_mut().remove(&addr);
+                self.mat_closure_depth.set(self.mat_closure_depth.get() - 1);
+                self.drain_mat_deferred(heap, shells, fills, seen);
+            }
             HeapObj::Builtin { kind, data, .. } if kind == "StringObject" => {
                 shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global("String".into())), vec![data[0].to_rexpr()]) });
             }
@@ -18932,12 +20144,25 @@ impl Js {
                 HeapObj::Log { .. } => "Log".to_string(),
             };
             let frames: Vec<String> = s.frames.iter().map(|f| self.names[f.func].to_string()).collect();
+            // (The instructions before it, whose names and strings place it
+            // in the source.)
+            let ctx: Vec<String> = self.code[pc.saturating_sub(10)..pc.min(self.code.len())]
+                .iter()
+                .filter_map(|i| match i {
+                    Instr::GetProp(k) | Instr::SetPropOp(k) => Some(format!(".{k}")),
+                    Instr::PushStr(t) => Some(format!("{t:?}")),
+                    Instr::PushGlobal(g) => Some(g.clone()),
+                    Instr::PushFunc(f) | Instr::MakeClosure(f, _) => Some(format!("fn {}", self.names[*f])),
+                    _ => None,
+                })
+                .collect();
             eprintln!(
-                "[ESC] pc={pc} instr={:?} addr={addr} kind={kind} reach={} in {} (callee: {})",
+                "[ESC] pc={pc} instr={:?} addr={addr} kind={kind} reach={} in {} (callee: {}) ctx [{}]",
                 self.code.get(pc),
                 reach.len(),
                 frames.join(" > "),
-                self.debug_callee.borrow().as_deref().unwrap_or("-")
+                self.debug_callee.borrow().as_deref().unwrap_or("-"),
+                ctx.join(" ")
             );
         }
         let detached = self.detach_private_entries(s, addr);
@@ -19046,18 +20271,33 @@ impl Js {
             })
             .collect();
         // (A final cell's value is a fact of its runtime variable: no code
-        // can change it.)
+        // can change it; so are a frozen object's data properties, which
+        // nothing can change, `Object.freeze` having made them read-only.)
         if !self.facts_off {
             for a in made.keys() {
-                let Some(HeapObj::Object { props, class: ObjClass::FinalCell { .. }, .. }) = heap.get(a) else { continue };
-                let Some(PVal::Data(v)) = props.first().map(|p| &p.val) else { continue };
-                let e = match v {
-                    Abs::Ref(c) if reach.contains(c) || s.escaped.contains(c) => RExpr::Var(self.escape_var(*c)),
-                    Abs::Ref(_) => continue,
-                    v => v.to_rexpr(),
+                let fixed_props: Vec<&Prop> = match heap.get(a) {
+                    Some(HeapObj::Object { props, class: ObjClass::FinalCell { .. }, .. }) => props.first().into_iter().collect(),
+                    Some(HeapObj::Object { props, class: ObjClass::Ordinary, extensible: false, .. })
+                        if props.iter().all(|p| p.attrs & (WRITABLE | CONFIGURABLE) == 0) =>
+                    {
+                        props.iter().filter(|p| matches!(p.val, PVal::Data(_))).collect()
+                    }
+                    _ => continue,
                 };
+                let mut fixed = Vec::new();
+                for p in fixed_props {
+                    let (PVal::Data(v), Some(k)) = (&p.val, p.key.as_str()) else { continue };
+                    let e = match v {
+                        Abs::Ref(c) if reach.contains(c) || s.escaped.contains(c) => RExpr::Var(self.escape_var(*c)),
+                        Abs::Ref(_) => continue,
+                        v => v.to_rexpr(),
+                    };
+                    fixed.push((k.to_string(), e));
+                }
+                if fixed.is_empty() {
+                    continue;
+                }
                 let var = self.escape_var(*a);
-                let fixed = vec![("value".to_string(), e)];
                 let info = Info { types: crate::facts::T_OBJ, truthy: Some(true), fixed: fixed.clone(), ..Info::top() };
                 s.facts.insert(var, info);
                 self.pending_fixed.borrow_mut().insert(var, fixed);
@@ -19197,7 +20437,9 @@ impl Js {
             let Abs::Ref(r) = a else { continue };
             let Some(HeapObj::Object { props: ps, .. }) = s.heap.get(r) else { continue };
             for p in ps.iter() {
-                if p.attrs & ENUMERABLE == 0 || object_proto_member(&p.key) {
+                // (What is known of a symbol-keyed property is not kept.)
+                let Some(key) = p.key.as_str() else { continue };
+                if p.attrs & ENUMERABLE == 0 || object_proto_member(key) {
                     continue;
                 }
                 let info = match &p.val {
@@ -19211,9 +20453,9 @@ impl Js {
                     }
                     _ => None,
                 };
-                props.retain(|(k, _)| *k != p.key);
+                props.retain(|(k, _)| k != key);
                 if let Some(info) = info {
-                    props.push((p.key.clone(), info));
+                    props.push((key.to_string(), info));
                 }
             }
         }
@@ -21676,6 +22918,7 @@ mod tests {
                     )],
                 )],
             )],
+            source_text: None,
         };
         // ast = (x + 3) * (x + x), env = { x: input }
         let ast = node(
@@ -21727,6 +22970,7 @@ mod tests {
                 func(0),
                 vec![ast, obj(vec![("x", var(0))])],
             ))],
+            source_text: None,
         };
         let program = [eval, main];
         let vm = Js::new(&program);
@@ -21799,6 +23043,7 @@ mod tests {
                     Clause::Default(vec![Stmt::Return(num(0))]),
                 ],
             )],
+            source_text: None,
         };
         // ast = (x + 3) * (x + x), env = { x: input }
         let ast = node(
@@ -21847,6 +23092,7 @@ mod tests {
             is_async: false,
             strict: false,
             body: vec![Stmt::Return(call(func(0), vec![ast, obj(vec![("x", var(0))])]))],
+            source_text: None,
         };
         let program = [eval, main];
         let vm = Js::new(&program);
@@ -21914,6 +23160,7 @@ mod tests {
                 ),
                 Stmt::Return(var(1)),
             ],
+            source_text: None,
         };
         let vm = Js::new(&[main]);
         let prog = engine::specialize(&vm, vm.start());
@@ -21963,6 +23210,7 @@ mod tests {
                     obj(vec![("x", var(0)), ("neg", bin(Bop::Sub, num(0), var(0)))]),
                 ),
             ]))],
+            source_text: None,
         };
         let vm = Js::new(&[main]);
         let prog = engine::specialize(&vm, vm.start());
@@ -22008,6 +23256,7 @@ mod tests {
             is_async: false,
             strict: false,
             body: vec![Stmt::Return(bin(Bop::Mul, var(0), num(2)))],
+            source_text: None,
         };
         let map = FuncDef {
             name: "map",
@@ -22041,6 +23290,7 @@ mod tests {
                 ),
                 Stmt::Return(var(2)),
             ],
+            source_text: None,
         };
         let main = FuncDef {
             name: "main",
@@ -22069,6 +23319,7 @@ mod tests {
                     func(0),
                 ],
             ))],
+            source_text: None,
         };
         let vm = Js::new(&[double, map, main]);
         let prog = engine::specialize(&vm, vm.start());
@@ -22126,6 +23377,7 @@ mod tests {
                 ),
                 Stmt::Return(var(1)),
             ],
+            source_text: None,
         };
         let vm = Js::new(&[main]);
         let mut prog = engine::specialize(&vm, vm.start());
@@ -22174,6 +23426,7 @@ mod tests {
             is_async: false,
             strict: false,
             body: vec![Stmt::Return(bin(Bop::Gt, var(0), num(0)))],
+            source_text: None,
         };
         let filter = FuncDef {
             name: "filter",
@@ -22211,6 +23464,7 @@ mod tests {
                 ),
                 Stmt::Return(var(2)),
             ],
+            source_text: None,
         };
         // main(a) = filter([a, a-1, a+2, a-3], ispos)
         let main = FuncDef {
@@ -22245,6 +23499,7 @@ mod tests {
                     func(0),
                 ],
             ))],
+            source_text: None,
         };
         let vm = Js::new(&[ispos, filter, main]);
         let mut prog = engine::specialize(&vm, vm.start());
@@ -22439,6 +23694,7 @@ mod tests {
                 ),
                 Stmt::Return(arr(vec![var(2), var(5)])),
             ],
+            source_text: None,
         }
     }
 
@@ -22476,6 +23732,7 @@ mod tests {
                 ),
                 Stmt::Return(var(2)),
             ],
+            source_text: None,
         }
     }
 

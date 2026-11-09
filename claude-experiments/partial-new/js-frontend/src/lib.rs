@@ -134,6 +134,9 @@ thread_local! {
     /// The comments of the source last parsed, by position: a function
     /// emitted from its source keeps the ones inside it (see `source_mode`).
     pub(crate) static COMMENTS: std::cell::RefCell<Option<swc_common::comments::SingleThreadedComments>> = const { std::cell::RefCell::new(None) };
+    /// The source of the program last parsed: a function's source text (what
+    /// `Function.prototype.toString` gives of it) is its span's.
+    pub(crate) static SOURCE_MAP: std::cell::RefCell<Option<Lrc<SourceMap>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Parse a TypeScript source string into an SWC module with its types
@@ -173,6 +176,7 @@ fn parse_impl(src: &str, record: bool) -> Result<Module, String> {
     );
     if record {
         COMMENTS.with(|c| *c.borrow_mut() = Some(comments.clone()));
+        SOURCE_MAP.with(|m| *m.borrow_mut() = Some(cm.clone()));
     }
     let mut parser = Parser::new_from(lexer);
     parser
@@ -1032,7 +1036,7 @@ mod tests {
     /// have mutated it), so they read the runtime object.
     #[test]
     fn read_after_escape() {
-        let src = "function main(x) { let o = { a: x }; let s = Object.isExtensible(o); return o.a + 1; }";
+        let src = "function main(x) { let o = { a: x }; let s = Object.getOwnPropertyDescriptors(o); return o.a + 1; }";
         let js = to_js(src).unwrap();
         assert!(js.contains(".a + 1;"), "read should be opaque:\n{js}");
         assert_node_equiv(src, &[0, 9, -4]);
@@ -1043,7 +1047,7 @@ mod tests {
     fn write_after_escape() {
         let src = "function main(x) {
             let o = { a: x };
-            let s = Object.isExtensible(o);
+            let s = Object.getOwnPropertyDescriptors(o);
             o.a = 99;
             return o.a;
         }";
@@ -2096,7 +2100,7 @@ mod tests {
     fn delete_on_escaped_object_residualizes() {
         let src = r#"function main(x) {
             var o = { a: x, b: 2 };
-            var s = Object.isExtensible(o);   // o escapes
+            var s = Object.keys(Object.getOwnPropertyDescriptors(o)).length;   // o escapes
             delete o.a;
             return [s, JSON.stringify(o)];
         }"#;

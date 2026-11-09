@@ -1243,6 +1243,7 @@ impl Compiler {
             let is_generator = self.decls[i].function.as_ref().is_some_and(|f| f.is_generator);
             let is_async = self.decls[i].function.as_ref().is_some_and(|f| f.is_async);
             let is_main = self.decls[i].module_body.is_some();
+            let source_text = self.decls[i].function.as_ref().and_then(|f| span_text(f.span));
             let (nslots, nparams, (arguments_slot, mapped_arguments), body) = match self.decls[i].function.take() {
                 Some(func) => {
                     // (A direct `eval` that reruns the call at runtime: the
@@ -1291,6 +1292,7 @@ impl Compiler {
                 kind: if is_generator { FnKind::Generator } else { FnKind::Normal },
                 is_async,
                 strict: self.decls[i].strict,
+                source_text,
                 body,
             });
         }
@@ -2553,6 +2555,10 @@ impl Compiler {
         let caps = self.capture_exprs(&caps, ctx)?;
         stmts.push(Stmt::Let(class_slot, Expr::Closure(fid, caps)));
         let ctor_fid = fid;
+        // (A class's source text is the whole class's.)
+        if let Some(i) = ctor_fid.checked_sub(self.decls.len()) {
+            self.lifted[i].source_text = span_text(class.span);
+        }
         // (The rest of the class body refers to the class itself.)
         if let Some(cell) = self_cell {
             stmts.push(Binding { slot: cell, boxed: true, mapped: None }.write(Expr::Var(class_slot)));
@@ -3340,6 +3346,7 @@ impl Compiler {
         // (Its source cannot be emitted as is when it captures a mapped
         // parameter, or names a top-level function of the program, which the
         // residual names differently.)
+        let source_text = opts.source.as_ref().and_then(fn_node_text);
         let source = if capture_mapped.iter().any(|m| m.is_some()) || globals.iter().any(|g| self.name_to_fid.contains_key(g)) {
             None
         } else {
@@ -3378,6 +3385,7 @@ impl Compiler {
             kind,
             is_async: opts.is_async,
             strict: ctx.strict,
+            source_text,
             body: stmts,
         });
         Ok((fid, captures))
@@ -4005,7 +4013,13 @@ impl Compiler {
                 out.push(Stmt::ExprStmt(e));
             }
             ast::Expr::Assign(a) => {
-                let rhs = self.lower_expr(&a.right, ctx)?;
+                // (`x = function () {}`: NamedEvaluation names it `x`.)
+                let rhs = match (&a.op, &a.left) {
+                    (ast::AssignOp::Assign, ast::AssignTarget::Simple(ast::SimpleAssignTarget::Ident(bi))) => {
+                        self.lower_named(&a.right, bi.id.sym.as_str(), ctx)?
+                    }
+                    _ => self.lower_expr(&a.right, ctx)?,
+                };
                 // A compound assignment `t <op>= r` desugars to `t = t <op> r`.
                 // Modeled arithmetic uses a folding `Bin`; everything else pure
                 // (`/`, `%`, bitwise, shifts, `**`) passes through as `Opaque`.
@@ -5205,6 +5219,27 @@ enum FieldKey<'a> {
 enum StaticElem<'a> {
     Field(FieldInit<'a>),
     Block(&'a [ast::Stmt]),
+}
+
+/// The program's source text at `span` (what `Function.prototype.toString`
+/// gives of the function there), if it has one.
+fn span_text(span: swc_common::Span) -> Option<String> {
+    if span.is_dummy() {
+        return None;
+    }
+    crate::SOURCE_MAP.with(|m| m.borrow().as_ref()?.with_snippet_of_span(span, str::to_string).ok())
+}
+
+/// A function's source text by its syntax: a function or class from its
+/// first keyword, a method from its key, an arrow whole.
+fn fn_node_text(node: &FnNode) -> Option<String> {
+    use swc_common::Spanned;
+    match node {
+        FnNode::Function { func, .. } => span_text(func.span),
+        FnNode::Arrow(a) => span_text(a.span),
+        FnNode::Method(m) => span_text(m.key.span().with_hi(m.function.span.hi)),
+        FnNode::Class { class, .. } => span_text(class.span),
+    }
 }
 
 /// An anonymous function definition (NamedEvaluation gives it a name):

@@ -740,9 +740,11 @@ impl Js {
         self.react.as_ref().expect("--react").props_vars.borrow_mut().insert(t);
         for p in defaults.iter() {
             let PVal::Data(v) = &p.val else { unreachable!("defaults are data") };
-            let cur = RExpr::Get(Box::new(RExpr::Var(t)), p.key.clone());
+            // (React copies a default by `for..in`: no symbol key.)
+            let Some(key) = p.key.as_str() else { continue };
+            let cur = RExpr::Get(Box::new(RExpr::Var(t)), key.to_string());
             let undef = RExpr::Bin(Bop::Eq, Box::new(cur.clone()), Box::new(RExpr::Undef));
-            out.push(Op::SetProp { obj: RExpr::Var(t), key: p.key.clone(), val: RExpr::Opaque("?:".into(), vec![undef, v.to_rexpr(), cur]) });
+            out.push(Op::SetProp { obj: RExpr::Var(t), key: key.to_string(), val: RExpr::Opaque("?:".into(), vec![undef, v.to_rexpr(), cur]) });
         }
         if let Some(HeapObj::Builtin { data, .. }) = s.heap.get_mut(&addr) {
             data[E_PROPS] = Abs::Dyn(RExpr::Var(t));
@@ -866,8 +868,10 @@ impl Js {
                             }
                             _ => children.push(mat(v)),
                         }
-                    } else {
-                        fields.push((pr.key.clone(), mat(v)));
+                    } else if let Some(key) = pr.key.as_str() {
+                        // (`createElement` copies the config's properties
+                        // by `for..in`: a symbol key is not one.)
+                        fields.push((key.to_string(), mat(v)));
                     }
                 }
                 let config = if fields.is_empty() {
@@ -1755,7 +1759,7 @@ impl Js {
         nd[E_REF] = Abs::Null;
         if nd[E_PROPS_KNOWN] == Abs::Bool(true) {
             if let Abs::Ref(p) = &nd[E_PROPS] {
-                if let Some(HeapObj::Object { props, proto, class, private }) = s.heap.get(p).cloned() {
+                if let Some(HeapObj::Object { props, proto, class, private, .. }) = s.heap.get(p).cloned() {
                     if props.iter().any(|p| p.key == "is") {
                         return node;
                     }
@@ -1768,10 +1772,10 @@ impl Js {
                         PVal::Data(Abs::Dyn(RExpr::Var(x))) => !self.facts_off && s.facts.get(x).is_some_and(|i| i.types == crate::facts::T_FUNC),
                         _ => false,
                     };
-                    let kept: Vec<Prop> = props.iter().filter(|p| p.key == "children" || !(event(&p.key) || function(&p.val))).cloned().collect();
+                    let kept: Vec<Prop> = props.iter().filter(|p| p.key == "children" || !(p.key.as_str().is_some_and(event) || function(&p.val))).cloned().collect();
                     if kept.len() != props.len() {
                         changed = true;
-                        nd[E_PROPS] = Abs::Ref(s.alloc(HeapObj::Object { props: kept, proto, class, private }));
+                        nd[E_PROPS] = Abs::Ref(s.alloc(HeapObj::Object { props: kept, proto, class, private, extensible: true }));
                     }
                 }
             }
@@ -1829,7 +1833,7 @@ impl Js {
             }
             Abs::Ref(c) => {
                 let c = *c;
-                let Some(HeapObj::Object { props, proto, class: ObjClass::FinalCell { .. }, private }) = s.heap.get(&c).cloned() else { return v };
+                let Some(HeapObj::Object { props, proto, class: ObjClass::FinalCell { .. }, private, .. }) = s.heap.get(&c).cloned() else { return v };
                 if !s.escaped.contains(&c) {
                     return v;
                 }
@@ -1842,7 +1846,7 @@ impl Js {
                         p
                     })
                     .collect();
-                Abs::Ref(s.alloc(HeapObj::Object { props, proto, class: ObjClass::FinalCell { made: Some(self.escape_var(c)) }, private }))
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto, class: ObjClass::FinalCell { made: Some(self.escape_var(c)) }, private, extensible: true }))
             }
             _ => v,
         }
@@ -2183,7 +2187,7 @@ impl Js {
         let Abs::Ref(m) = &module else { unreachable!("an element's module is a handle") };
         let HeapObj::Builtin { data: md, .. } = &s.heap[m] else { unreachable!("an element's module is a handle") };
         let ty = Abs::Dyn(RExpr::Get(Box::new(module_value(md)), "Fragment".into()));
-        let props = s.alloc(HeapObj::Object { props: vec![Prop::data("children".into(), items)], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() });
+        let props = s.alloc(HeapObj::Object { props: vec![Prop::data("children", items)], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
         let data = vec![module, ty, key, Abs::Null, Abs::Ref(props), Abs::Bool(true), Abs::Bool(true), Abs::Undef];
         Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into(), ext: None }))
     }
@@ -2283,7 +2287,7 @@ impl Js {
         let m = m?;
         // (Its parent, as its definition gave it: React's `Component`.)
         let _ = parent;
-        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto: m.prototype, class: ObjClass::Ordinary, private: Vec::new() });
+        let obj = s.alloc(HeapObj::Object { props: Vec::new(), proto: m.prototype, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
         self.creation_pc.borrow_mut().insert(obj, pc);
         let component = Abs::Ref(s.alloc(HeapObj::Closure {
             fid: react.model[COMPONENT],
@@ -2444,7 +2448,7 @@ impl Js {
         let mount = if self.simple_class(s, &ty).is_none() && self.first_render_root() { self.mount_of(s, &ty) } else { None };
         if let Some(m) = mount {
             let react = self.react.as_ref().expect("--react");
-            let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
+            let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true }));
             let mount = Abs::Ref(s.alloc(HeapObj::Closure { fid: react.model[MOUNT], captured: vec![], props: vec![], proto: INTRINSIC_PROTO, known: true, once: false, ident: None }));
             s.top_mut().ostack.push(mount);
             s.top_mut().ostack.extend([ty, props, context, m.derive]);
@@ -2455,8 +2459,8 @@ impl Js {
         }
         let (callee, this, args) = match self.simple_class(s, &ty) {
             Some(c) => {
-                let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
-                let mut iprops = vec![Prop::data("props".into(), props), Prop::data("context".into(), context)];
+                let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true }));
+                let mut iprops = vec![Prop::data("props", props), Prop::data("context", context)];
                 let mut render = None;
                 for (n, m) in &c.methods {
                     if n == "render" {
@@ -2464,7 +2468,7 @@ impl Js {
                     }
                     iprops.push(Prop::data(n.clone(), m.clone()));
                 }
-                let instance = Abs::Ref(s.alloc(HeapObj::Object { props: iprops, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
+                let instance = Abs::Ref(s.alloc(HeapObj::Object { props: iprops, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true }));
                 let render = render.expect("a simple class has a render");
                 let callee = match render {
                     Abs::Dyn(_) => self.known_callee(s, render),
@@ -2481,7 +2485,7 @@ impl Js {
                 // (A function component of no `contextTypes` (see
                 // `plain_function`) is given React's empty legacy context.)
                 if fid.is_some_and(|f| self.nparams[f] >= 2) {
-                    let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
+                    let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true }));
                     (callee, Abs::Undef, vec![props, context])
                 } else {
                     (callee, Abs::Undef, vec![props])
@@ -2675,7 +2679,7 @@ impl Js {
             // read.)
             let defaults_obj = if plain.is_some() && !defaults.is_empty() && self.pristine("Object") {
                 let props = defaults.iter().map(|(k, v)| Prop::data(k.clone(), v.clone())).collect();
-                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }))
+                Abs::Ref(s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true }))
             } else {
                 Abs::Undef
             };
@@ -2692,10 +2696,12 @@ impl Js {
                 }
                 for p in cp.iter() {
                     let PVal::Data(v) = &p.val else { return None };
+                    // (The config is copied by `for..in`: no symbol key.)
+                    let Some(pk) = p.key.as_str() else { continue };
                     if p.attrs & ENUMERABLE == 0 {
                         continue;
                     }
-                    match p.key.as_str() {
+                    match pk {
                         // (`'' + key`: a static key, or a runtime one, taken
                         // already.)
                         "key" => match v {
@@ -2711,7 +2717,7 @@ impl Js {
                             }
                         }
                         "__self" | "__source" => {}
-                        _ => props.push(Prop::data(p.key.clone(), v.clone())),
+                        _ => props.push(Prop::data(pk, v.clone())),
                     }
                 }
             }
@@ -2723,12 +2729,12 @@ impl Js {
             0 => {}
             1 => {
                 props.retain(|p| p.key != "children");
-                props.push(Prop::data("children".into(), children[0].clone()));
+                props.push(Prop::data("children", children[0].clone()));
             }
             _ => {
                 let arr = s.alloc(HeapObj::Array(ArrayObj::from(children.iter().cloned().collect::<Vec<_>>())));
                 props.retain(|p| p.key != "children");
-                props.push(Prop::data("children".into(), Abs::Ref(arr)));
+                props.push(Prop::data("children", Abs::Ref(arr)));
             }
         }
         // The type's `defaultProps`, where a prop is `undefined`.
@@ -2739,7 +2745,7 @@ impl Js {
                 None => props.push(Prop::data(k, v)),
             }
         }
-        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() });
+        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
         let data = vec![module, ty, key, r, Abs::Ref(p), Abs::Bool(spread), Abs::Bool(props_known), Abs::Undef];
         Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into(), ext: None })))
     }
@@ -2846,10 +2852,12 @@ impl Js {
                 }
                 for q in cp.iter() {
                     let PVal::Data(v) = &q.val else { return None };
+                    // (The config is copied by `for..in`: no symbol key.)
+                    let Some(qk) = q.key.as_str() else { continue };
                     if q.attrs & ENUMERABLE == 0 {
                         continue;
                     }
-                    let v = match q.key.as_str() {
+                    let v = match qk {
                         "key" => {
                             match v {
                                 Abs::Undef => {}
@@ -2901,10 +2909,10 @@ impl Js {
             spread = Abs::Bool(children.len() > 1);
             match props.iter_mut().find(|x| x.key == "children") {
                 Some(x) => x.val = PVal::Data(kids),
-                None => props.push(Prop::data("children".into(), kids)),
+                None => props.push(Prop::data("children", kids)),
             }
         }
-        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() });
+        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true });
         let nd = vec![data[E_MODULE].clone(), data[E_TYPE].clone(), key, r, Abs::Ref(p), spread, Abs::Bool(true), Abs::Undef];
         Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into(), ext: None })))
     }
@@ -2922,7 +2930,7 @@ impl Js {
             let c = self.simple_class(s, &me).expect("a simple class root is one in its body: its methods are known there");
             let props = args.first().cloned().unwrap_or(Abs::Undef);
             let context = args.get(1).cloned().unwrap_or(Abs::Undef);
-            let mut iprops = vec![Prop::data("props".into(), props), Prop::data("context".into(), context)];
+            let mut iprops = vec![Prop::data("props", props), Prop::data("context", context)];
             let mut render = None;
             for (n, m) in &c.methods {
                 if n == "render" {
@@ -2930,7 +2938,7 @@ impl Js {
                 }
                 iprops.push(Prop::data(n.clone(), m.clone()));
             }
-            let instance = Abs::Ref(s.alloc(HeapObj::Object { props: iprops, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new() }));
+            let instance = Abs::Ref(s.alloc(HeapObj::Object { props: iprops, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary, private: Vec::new(), extensible: true }));
             let render = render.expect("a simple class has a render");
             let callee = match render {
                 Abs::Dyn(_) => self.known_callee(s, render),
@@ -3019,7 +3027,7 @@ impl Js {
                     _ => children.push(hval(v)?),
                 }
             } else {
-                props.push((x.key.clone(), hval(v)?));
+                props.push((x.key.as_str()?.to_string(), hval(v)?));
             }
         }
         Some(HoistElem { module, host, key, props, children, spread })
@@ -3579,7 +3587,7 @@ impl Js {
         for (j, d) in data.iter().enumerate() {
             let sh = match (j, d) {
                 (E_PROPS, Abs::Ref(p)) => {
-                    let Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary, private }) = heap.get(p) else { return None };
+                    let Some(HeapObj::Object { props, proto, class: ObjClass::Ordinary, private, .. }) = heap.get(p) else { return None };
                     // (A record is its properties: an object with private
                     // entries is more than that.)
                     if *proto != INTRINSIC_PROTO || !private.is_empty() {
@@ -3607,7 +3615,7 @@ impl Js {
                             }
                             v => part(self, v, budget, taker, path)?,
                         };
-                        fields.push((pr.key.clone(), fsh));
+                        fields.push((pr.key.as_str()?.to_string(), fsh));
                     }
                     Shape::Record(fields)
                 }
