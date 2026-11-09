@@ -74,6 +74,13 @@ pub(super) const FORWARD_REF: &str = "ReactForwardRef";
 /// parts), whose call runs `f` with that `this`.
 pub(super) const BIND_FN: &str = "ReactBindFn";
 pub(super) const BOUND: &str = "ReactBound";
+/// What `f.bind(this)` made of a function of known code and a `this` made
+/// here (an object of this program's, a primitive): `[f, this]`, its call
+/// `f`'s with that `this`; made at runtime, as `f.bind(this)`, only when it
+/// escapes (nothing it is made of is read when it is: a function's `name`
+/// and `length`, which runtime code may change once `f` escapes, `f`
+/// escaping only after it, see `Js::escape`).
+pub(super) const LAZY_BOUND: &str = "ReactBoundHere";
 /// A context `React.createContext` made, its Provider, its Consumer: each a
 /// handle (`[id, runtime value]`; the id tells the context apart).
 pub(super) const CONTEXT: &str = "ReactContext";
@@ -90,7 +97,7 @@ pub(super) fn is_handle(kind: &str) -> bool {
 /// when their inputs are known): `typeof` it is "function", and any other
 /// member of it is read at runtime.
 pub(super) fn is_callable_model(kind: &str) -> bool {
-    matches!(kind, CREATE_ELEMENT | CLONE_ELEMENT | CREATE_CONTEXT | FORWARD_REF_FN | CHILDREN_MAP | BIND_FN | BOUND)
+    matches!(kind, CREATE_ELEMENT | CLONE_ELEMENT | CREATE_CONTEXT | FORWARD_REF_FN | CHILDREN_MAP | BIND_FN | BOUND | LAZY_BOUND)
 }
 
 /// A built-in value this module makes that is an object of React's module
@@ -763,6 +770,11 @@ impl Js {
                 let f = mat(&data[0]);
                 RExpr::Get(Box::new(f), "bind".into())
             }
+            LAZY_BOUND => {
+                let f = mat(&data[0]);
+                let this = mat(&data[1]);
+                RExpr::Call(Box::new(RExpr::Get(Box::new(f), "bind".into())), vec![this])
+            }
             CREATE_CONTEXT => {
                 let m = mat(&data[0]);
                 RExpr::Get(Box::new(m), "createContext".into())
@@ -888,6 +900,18 @@ impl Js {
                 }
                 made?
             }
+            // (`f.bind(this)` of a `this` made here: made at runtime when it
+            // escapes, see `LAZY_BOUND`.)
+            HeapObj::Builtin { kind, data }
+                if kind == BIND_FN
+                    && args.len() == 1
+                    && !matches!(args[0], Abs::Dyn(_))
+                    && self.pristine("Function")
+                    && matches!(&data[0], Abs::Ref(f) if matches!(s.heap.get(f), Some(HeapObj::Closure { known: true, ident: None, .. }))) =>
+            {
+                let (f, this) = (data[0].clone(), args[0].clone());
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind: LAZY_BOUND.into(), data: vec![f, this].into() }))
+            }
             // (`f.bind(this)`: made at runtime as written, its value a handle
             // of `f` as made and that `this`.)
             HeapObj::Builtin { kind, data } if kind == BIND_FN && args.len() == 1 && self.react_trusts_statics() && self.pristine("Function") => {
@@ -913,7 +937,7 @@ impl Js {
                 Abs::Ref(s.alloc(HeapObj::Builtin { kind: BOUND.into(), data: vec![target, this, v].into() }))
             }
             // (A call of what `bind` made: its function with its `this`.)
-            HeapObj::Builtin { kind, data } if kind == BOUND => {
+            HeapObj::Builtin { kind, data } if kind == BOUND || kind == LAZY_BOUND => {
                 let (f, this) = (data[0].clone(), data[1].clone());
                 let f = match f {
                     Abs::Dyn(_) => self.known_callee(s, f),
@@ -1574,8 +1598,8 @@ impl Js {
                 HeapObj::Closure { fid, known: true, .. } => (*fid, self.fn_object(*a, &s.heap)),
                 // (What `bind` made: its function's code, called with its
                 // `this`, as React calls it; an object of its own, holding
-                // nothing React reads, see `BOUND`.)
-                HeapObj::Builtin { kind, data } if kind == BOUND => {
+                // nothing React reads, see `BOUND` and `LAZY_BOUND`.)
+                HeapObj::Builtin { kind, data } if kind == BOUND || kind == LAZY_BOUND => {
                     // (Its function: a closure, or, in a body it is given to,
                     // the variable it arrives in, see `Shape::Handle`.)
                     let fid = match &data[0] {
@@ -1756,6 +1780,21 @@ impl Js {
             return node;
         }
         Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
+    }
+
+    /// Whether what `bind` made at `a`, not yet made at runtime
+    /// (`LAZY_BOUND`), is given to a residual function as a handle of what
+    /// `bind` makes (`BOUND`): what React reads of it, its statics, then
+    /// assumed as made, its variable checked for writes of them (see
+    /// `react_statics_written`).
+    pub(super) fn react_lazy_bound_passed(&self, a: usize, heap: &Heap) -> bool {
+        let Some(react) = &self.react else { return false };
+        if !matches!(heap.get(&a), Some(HeapObj::Builtin { kind, .. }) if kind == LAZY_BOUND) || !self.react_trusts_statics() {
+            return false;
+        }
+        react.statics_assumed.set(true);
+        react.statics_vars.borrow_mut().insert(Js::escape_var(a));
+        true
     }
 
     /// Whether a function React renders (a component), escaped only into

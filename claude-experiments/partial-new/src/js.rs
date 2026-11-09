@@ -4647,6 +4647,28 @@ impl Js {
     fn shape_of(&self, v: &Abs, heap: &Heap, budget: &mut usize, path: &mut Vec<usize>, taker: &mut Taker) -> Shape {
         match v {
             Abs::Num(_) | Abs::Str(_) | Abs::Bool(_) | Abs::Undef | Abs::Null => Shape::Static(v.clone()),
+            // (What `bind` made, to be made at runtime: given as a handle of
+            // what `bind` makes, its runtime value what it is made as, see
+            // `react_lazy_bound_passed`.)
+            Abs::Ref(a) if self.react_lazy_bound_passed(*a, heap) => {
+                let mut parts = Vec::new();
+                if let Some(HeapObj::Builtin { data, .. }) = heap.get(a) {
+                    for &j in react::handle_value_parts(react::BOUND) {
+                        let part = data[j].clone();
+                        let sh = if let Some(al) = taker.alias(&part) {
+                            al
+                        } else if *budget == 0 {
+                            break;
+                        } else {
+                            *budget -= 1;
+                            taker.take(&part, heap);
+                            self.shape_of(&part, heap, budget, path, taker)
+                        };
+                        parts.push((j, sh));
+                    }
+                }
+                Shape::Handle(react::BOUND.into(), vec![RExpr::Undef, RExpr::Undef], parts)
+            }
             Abs::Ref(a) if Js::handle_parts(heap, *a).is_some() => {
                 let (kind, statics) = Js::handle_parts(heap, *a).expect("a handle");
                 let mut parts = Vec::new();
@@ -17554,6 +17576,34 @@ impl Js {
         }
         if escaped.contains(&addr) || s.escaped.contains(&addr) {
             return RExpr::Var(Js::escape_var(addr));
+        }
+        // (What `bind` made of a function this escape reaches, not yet made
+        // (`react::LAZY_BOUND`): made first, while what it copies of its
+        // function is as it was bound.)
+        let lazy: Vec<(usize, usize)> = if self.react.is_some() {
+            s.heap
+                .iter()
+                .filter_map(|(b, o)| match o {
+                    HeapObj::Builtin { kind, data } if kind == react::LAZY_BOUND && !escaped.contains(b) && !s.escaped.contains(b) => match &data[0] {
+                        Abs::Ref(f) => Some((*b, *f)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !lazy.is_empty() {
+            let mut reach = std::collections::HashSet::new();
+            Js::reachable(&s.heap, addr, &mut reach);
+            let bounds: Vec<usize> = lazy.iter().filter(|(b, f)| !reach.contains(b) && reach.contains(f)).map(|(b, _)| *b).collect();
+            for b in bounds {
+                self.escape(s, b, escaped, out);
+            }
+            if escaped.contains(&addr) || s.escaped.contains(&addr) {
+                return RExpr::Var(Js::escape_var(addr));
+            }
         }
         if env_flag!("ESCAPE_DEBUG") {
             let pc = s.top().pc;
