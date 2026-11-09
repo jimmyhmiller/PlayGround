@@ -126,7 +126,7 @@ pub fn op_exprs(op: &Op) -> Vec<&RExpr> {
     }
 }
 
-fn op_exprs_mut(op: &mut Op) -> Vec<&mut RExpr> {
+pub(crate) fn op_exprs_mut(op: &mut Op) -> Vec<&mut RExpr> {
     match op {
         Op::Assign { expr, .. } | Op::Eval { expr, .. } | Op::AssignGlobal { expr, .. } => vec![expr],
         Op::Return(e) | Op::Throw(e) | Op::Effect(e) => vec![e],
@@ -312,7 +312,7 @@ pub fn substitute_all(e: &RExpr, v: usize, value: &RExpr) -> RExpr {
 }
 
 /// The direct subexpressions of `e`, mutably.
-fn children_mut(e: &mut RExpr) -> Vec<&mut RExpr> {
+pub(crate) fn children_mut(e: &mut RExpr) -> Vec<&mut RExpr> {
     match e {
         RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) => vec![],
         RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![&mut **a, &mut **b],

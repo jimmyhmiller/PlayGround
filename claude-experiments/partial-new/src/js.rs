@@ -4462,6 +4462,7 @@ impl Js {
         let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
         keep.insert(self.input_var());
         keep.insert(ARGUMENTS_VAR_ID);
+        self.settle_branches(main);
         crate::inline::strip_bound_methods(main);
         crate::inline::drop_number_coercions(main, &keep);
         crate::inline::drop_dead_defs(main, &keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
@@ -4502,6 +4503,7 @@ impl Js {
     /// The cleanup of a residual function's body for output (see
     /// `coalesce`), but coalescing its variables.
     fn clean_up(&self, body: &mut Program<Op, Cond>, keep: &std::collections::HashSet<usize>) {
+        self.settle_branches(body);
         crate::inline::strip_bound_methods(body);
         crate::inline::drop_number_coercions(body, keep);
         crate::inline::drop_dead_defs(body, keep, &|e, num, defs| self.pure_builtin_call(e, num, defs));
@@ -11875,6 +11877,115 @@ impl Js {
         let r = mutate(self, &mut st, addr, m, args, pc)?;
         *s = st;
         Some(r)
+    }
+
+    /// `e` with each choice in it whose condition `facts` settle the side
+    /// it takes (`c ? x : y`; `c && y`, `c || y` the value they give);
+    /// whether any was. (A runtime value is made of reads that do nothing:
+    /// one that may throw is a temporary's where it runs, so a condition
+    /// left out is no evaluation lost.)
+    fn settle_deep(&self, facts: &crate::facts::Facts, e: &mut RExpr) -> bool {
+        let lookup = |v: usize| facts.get(&v).cloned();
+        let settled = |c: &RExpr| crate::facts::info_of(c, &lookup, self.typed_intrinsics()).truthiness();
+        let mut changed = false;
+        loop {
+            let pick = match &*e {
+                RExpr::Opaque(op, xs) if op == "?:" && xs.len() == 3 => settled(&xs[0]).map(|t| if t { 1 } else { 2 }),
+                RExpr::Opaque(op, xs) if op == "&&" && xs.len() == 2 => settled(&xs[0]).map(|t| if t { 1 } else { 0 }),
+                RExpr::Opaque(op, xs) if op == "||" && xs.len() == 2 => settled(&xs[0]).map(|t| if t { 0 } else { 1 }),
+                _ => None,
+            };
+            let Some(i) = pick else { break };
+            let RExpr::Opaque(_, xs) = &*e else { unreachable!("a choice, above") };
+            *e = xs[i].clone();
+            changed = true;
+        }
+        for c in crate::inline::children_mut(e) {
+            changed |= self.settle_deep(facts, c);
+        }
+        changed
+    }
+
+    /// Each runtime choice in `prog` that a branch before it settles (see
+    /// `settle_deep`), the side it takes: in a block reached only by that
+    /// branch (and in the blocks reached only from it, in turn), what the
+    /// branch's condition is there holds until an op assigns a variable it
+    /// reads. (Settled in the residual, not in the specializer's states:
+    /// arms whose values differ only so would no longer meet.)
+    /// (`PE_NO_SETTLE` skips it.)
+    fn settle_branches(&self, prog: &mut Program<Op, Cond>) {
+        use crate::residual::Terminator;
+        if env_flag!("PE_NO_SETTLE") || self.facts_off {
+            return;
+        }
+        let n = prog.blocks.len();
+        let mut preds = vec![0usize; n];
+        preds[prog.entry.0] += 1;
+        for b in &prog.blocks {
+            match &b.term {
+                Terminator::Br(t) => preds[t.0] += 1,
+                Terminator::Cond { t, f, .. } => {
+                    preds[t.0] += 1;
+                    preds[f.0] += 1;
+                }
+                _ => {}
+            }
+        }
+        // (Each block with what is known at its start, and the variables
+        // that knowledge reads.)
+        let mut seen = vec![false; n];
+        let mut work: Vec<(usize, crate::facts::Facts, Vec<usize>)> = vec![(prog.entry.0, crate::facts::Facts::default(), Vec::new())];
+        while let Some((b, mut facts, mut reads)) = work.pop() {
+            if std::mem::replace(&mut seen[b], true) {
+                continue;
+            }
+            for op in prog.blocks[b].ops.iter_mut() {
+                if !reads.is_empty() {
+                    for e in crate::inline::op_exprs_mut(op) {
+                        self.settle_deep(&facts, e);
+                    }
+                }
+                let mut defs = Vec::new();
+                op_defs_deep(op, &mut defs);
+                if matches!(op, Op::Try { .. }) || defs.iter().any(|d| reads.contains(d)) {
+                    facts = crate::facts::Facts::default();
+                    reads.clear();
+                }
+            }
+            let term = prog.blocks[b].term.clone();
+            match term {
+                Terminator::Br(t) => {
+                    if preds[t.0] == 1 {
+                        work.push((t.0, facts, reads));
+                    } else {
+                        work.push((t.0, crate::facts::Facts::default(), Vec::new()));
+                    }
+                }
+                Terminator::Cond { cond, t, f } => {
+                    let Cond::Falsy(mut r) = cond;
+                    if !reads.is_empty() && self.settle_deep(&facts, &mut r) {
+                        if let Terminator::Cond { cond, .. } = &mut prog.blocks[b].term {
+                            *cond = Cond::Falsy(r.clone());
+                        }
+                    }
+                    let mut rv = Vec::new();
+                    crate::coalesce::rexpr_vars(&r, &mut rv);
+                    // (`t` is taken when the condition is falsy.)
+                    for (succ, truthy) in [(t, false), (f, true)] {
+                        if preds[succ.0] == 1 {
+                            let mut kf = facts.clone();
+                            crate::facts::learn(&mut kf, &r, truthy, TYPED_INTRINSICS);
+                            let mut kr = reads.clone();
+                            kr.extend(rv.iter().copied());
+                            work.push((succ.0, kf, kr));
+                        } else {
+                            work.push((succ.0, crate::facts::Facts::default(), Vec::new()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `e` as what the path `st` knows makes it: a choice whose condition
