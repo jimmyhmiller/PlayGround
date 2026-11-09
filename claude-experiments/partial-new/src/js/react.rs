@@ -1459,7 +1459,6 @@ impl Js {
             && matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Arrow)
             && !self.is_async[fid]
             && self.arguments_slot[fid].is_none()
-            && self.nparams[fid] <= 1
     }
 
     /// The source function `t` is, when its code is known and React's
@@ -2267,11 +2266,19 @@ impl Js {
                 (callee, instance, vec![])
             }
             None => {
+                let fid = self.plain_function(s, &ty).map(|(f, _)| f);
                 let callee = match ty {
                     Abs::Dyn(_) => self.known_callee(s, ty),
                     t => t,
                 };
-                (callee, Abs::Undef, vec![props])
+                // (A function component of no `contextTypes` (see
+                // `plain_function`) is given React's empty legacy context.)
+                if fid.is_some_and(|f| self.nparams[f] >= 2) {
+                    let context = Abs::Ref(s.alloc(HeapObj::Object { props: vec![], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary }));
+                    (callee, Abs::Undef, vec![props, context])
+                } else {
+                    (callee, Abs::Undef, vec![props])
+                }
             }
         };
         s.top_mut().ostack.push(callee);
