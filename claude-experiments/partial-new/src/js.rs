@@ -1023,6 +1023,9 @@ impl BData {
     fn to_vec(&self) -> Vec<Abs> {
         self.v.iter().cloned().collect()
     }
+    fn get(&self, i: usize) -> Option<&Abs> {
+        self.v.get(i)
+    }
     fn first(&self) -> Option<&Abs> {
         self.v.front()
     }
@@ -8002,10 +8005,15 @@ impl Js {
                     // A data property the path knows something of (nothing
                     // has changed it since): its constant, or read with what
                     // is known.
-                    if let Some(pi) = s.facts.get(v).and_then(|i| i.props.iter().find(|(pk, _)| pk == k).map(|(_, pi)| pi.clone())) {
-                        if let Some(c) = pi.eq.as_ref().and_then(Abs::from_const_rexpr) {
-                            return self.push(s, c);
-                        }
+                    let known = s.facts.get(v).and_then(|i| i.props.iter().find(|(pk, _)| pk == k).map(|(_, pi)| pi.clone()));
+                    if let Some(c) = known.as_ref().and_then(|pi| pi.eq.as_ref()).and_then(Abs::from_const_rexpr) {
+                        return self.push(s, c);
+                    }
+                    // (React's props, read-only: read once.)
+                    if let Some(val) = self.react.as_ref().and_then(|_| self.react_props_read(s, *v, k, known.clone(), pc, out)) {
+                        return self.push(s, val);
+                    }
+                    if let Some(pi) = known {
                         let t = self.aux_var(52, pc, *v);
                         let read = RExpr::Get(Box::new(RExpr::Var(*v)), k.clone());
                         self.declared_types.borrow_mut().insert(t, (read.clone(), pi));
@@ -9957,10 +9965,14 @@ impl Js {
             *self.loop_cond_seen.borrow_mut() = saved.4.clone();
             *self.loop_exit_dynamic.borrow_mut() = saved.5.clone();
         };
-        // Run an arm to the join; false if it does anything at runtime or
-        // leaves the `if` (a `break`, a `continue`, a loop).
-        let run = |st: &mut State| -> bool {
-            let mut ops = Vec::new();
+        // (In a root's model body, an arm may do at runtime what each of its
+        // ops guarded by the condition does: see `guard_arm_ops`.)
+        let guarded = self.react.is_some() && self.react_building.get().is_some();
+        let saved_types = guarded.then(|| self.declared_types.borrow().clone());
+        // Run an arm to the join, its runtime ops into `ops`; false if it
+        // does anything at runtime (but what `guarded` allows) or leaves the
+        // `if` (a `break`, a `continue`, a loop).
+        let run = |st: &mut State, ops: &mut Vec<Op>| -> bool {
             let mut at_entry = false;
             for _ in 0..ARM_STEPS {
                 if st.frames.len() == depth && st.top().pc == end {
@@ -9983,11 +9995,14 @@ impl Js {
                         return false;
                     }
                 }
-                match self.step(st, &mut ops, at_entry) {
-                    Step::Continue if ops.is_empty() => at_entry = false,
+                let n0 = ops.len();
+                let step = self.step(st, ops, at_entry);
+                let quiet = ops.len() == n0 || (guarded && ops[n0..].iter().all(Js::guardable_op));
+                match step {
+                    Step::Continue if quiet => at_entry = false,
                     // (A jump within the arm, or a block boundary: the next
                     // step starts a block, as the engine's would.)
-                    Step::Jump(next) if ops.is_empty() => {
+                    Step::Jump(next) if quiet => {
                         *st = next;
                         at_entry = true;
                     }
@@ -10007,45 +10022,112 @@ impl Js {
             }
             false
         };
+        let restore_all = || {
+            restore();
+            if let Some(t) = &saved_types {
+                *self.declared_types.borrow_mut() = t.clone();
+            }
+        };
         let base = s.next_addr;
         let dbg = env_flag!("IFCONV_DEBUG");
+        let (mut ops_t, mut ops_f) = (Vec::new(), Vec::new());
         let mut st_t = s.clone();
         st_t.top_mut().pc = pc + 1;
         crate::facts::learn(&mut st_t.facts, r, true, self.typed_intrinsics());
-        if !run(&mut st_t) {
+        if !run(&mut st_t, &mut ops_t) {
             if dbg {
                 eprintln!("[IFCONV] pc={pc} end={end}: truthy arm stopped at pc={} {:?}", st_t.top().pc, self.code.get(st_t.top().pc));
             }
-            restore();
+            restore_all();
             return None;
         }
         let mut st_f = s.clone();
         st_f.top_mut().pc = else_pc;
         st_f.next_addr = st_t.next_addr;
         crate::facts::learn(&mut st_f.facts, r, false, self.typed_intrinsics());
-        if !run(&mut st_f) {
+        if !run(&mut st_f, &mut ops_f) {
             if dbg {
                 eprintln!("[IFCONV] pc={pc} end={end}: falsy arm stopped at pc={} {:?}", st_f.top().pc, self.code.get(st_f.top().pc));
             }
-            restore();
+            restore_all();
             return None;
         }
-        match self.merge_arms(s, &st_t, &st_f, r, base, pc, end, out) {
-            Ok(m) => Some(m),
+        // (Arms that did something at runtime: the condition read once,
+        // first, then each arm's ops guarded by it.)
+        let mut pre = Vec::new();
+        let mut defined = std::collections::HashSet::new();
+        let cond = if ops_t.is_empty() && ops_f.is_empty() {
+            r.clone()
+        } else {
+            let c = match r {
+                RExpr::Var(_) | RExpr::Global(_) => r.clone(),
+                e if Info::of_const(e).is_some() => r.clone(),
+                _ => {
+                    let t = self.aux_var(61, pc, 0);
+                    pre.push(Op::Assign { var: t, expr: r.clone() });
+                    RExpr::Var(t)
+                }
+            };
+            for op in ops_t.iter().chain(ops_f.iter()) {
+                let mut d = Vec::new();
+                op_defs_deep(op, &mut d);
+                defined.extend(d);
+            }
+            pre.extend(ops_t.into_iter().map(|op| Js::guard_op(op, &c, true)));
+            pre.extend(ops_f.into_iter().map(|op| Js::guard_op(op, &c, false)));
+            c
+        };
+        let mut merged_out = Vec::new();
+        match self.merge_arms(s, &st_t, &st_f, &cond, base, pc, end, &defined, &mut merged_out) {
+            Ok(m) => {
+                out.extend(pre);
+                out.extend(merged_out);
+                Some(m)
+            }
             Err(why) => {
                 if dbg {
                     eprintln!("[IFCONV] pc={pc} end={end}: arms do not merge: {why}");
                 }
-                restore();
+                restore_all();
                 None
             }
+        }
+    }
+
+    /// Whether a runtime op an if-converted arm made can run guarded by the
+    /// branch's condition (see `guard_op`): an assignment, an evaluation, an
+    /// effect, or a fresh literal object or array.
+    fn guardable_op(op: &Op) -> bool {
+        matches!(op, Op::Assign { .. } | Op::Eval { .. } | Op::Effect(_) | Op::NewObject { .. } | Op::NewArray { .. })
+    }
+
+    /// `op`, which an arm of a branch on `c` made (the truthy one when
+    /// `truthy`), run only where that arm is: `v = e` as `v = c ? e : v`,
+    /// `e;` as `c && e;` (`c || e;` for the falsy arm). Its effects and
+    /// exceptions happen where the arm's did; a variable it does not assign
+    /// keeps its value.
+    fn guard_op(op: Op, c: &RExpr, truthy: bool) -> Op {
+        let pick = |v: usize, e: RExpr| {
+            let (a, b) = if truthy { (e, RExpr::Var(v)) } else { (RExpr::Var(v), e) };
+            Op::Assign { var: v, expr: RExpr::Opaque("?:".into(), vec![c.clone(), a, b]) }
+        };
+        match op {
+            Op::Assign { var, expr } | Op::Eval { dst: var, expr } => pick(var, expr),
+            Op::NewObject { dst, fields } => pick(dst, RExpr::ObjectLit(fields)),
+            Op::NewArray { dst, elems } => pick(dst, RExpr::ArrayLit(elems)),
+            Op::Effect(e) => Op::Effect(RExpr::Opaque(if truthy { "&&" } else { "||" }.into(), vec![c.clone(), e])),
+            other => unreachable!("an op guardable_op allows: {other:?}"),
         }
     }
 
     /// The state after an if-converted branch (see `try_if_convert`): `a`
     /// (the truthy arm) and `b` (the falsy one) meet at `end`.
     #[allow(clippy::too_many_arguments)]
-    fn merge_arms(&self, s: &State, a: &State, b: &State, cond: &RExpr, base: usize, pc: usize, end: usize, out: &mut Vec<Op>) -> Result<State, &'static str> {
+    ///
+    /// `defined`: the variables the arms' runtime ops assign (what is known
+    /// of one before the branch no longer holds).
+    #[allow(clippy::too_many_arguments)]
+    fn merge_arms(&self, s: &State, a: &State, b: &State, cond: &RExpr, base: usize, pc: usize, end: usize, defined: &std::collections::HashSet<usize>, out: &mut Vec<Op>) -> Result<State, &'static str> {
         let fi = a.frames.len() - 1;
         if a.frames.len() != b.frames.len() || a.frames[..fi] != b.frames[..fi] {
             return Err("frames differ");
@@ -10100,12 +10182,12 @@ impl Js {
         m.heap = a.heap.iter().chain(b.heap.iter()).filter(|(addr, _)| **addr < base).map(|(k, v)| (*k, v.clone())).collect();
         m.next_addr = b.next_addr;
         // (What an arm no longer knows only because it no longer reached
-        // the variable, collected, it knew before the branch: its arms run
-        // no runtime operation, so no variable is defined anew in them.)
+        // the variable, collected, it knew before the branch: but for a
+        // variable an arm's runtime ops assign, `defined`.)
         let filled = |arm: &State| {
             let mut f = arm.facts.clone();
             for (v, i) in s.facts.iter() {
-                if f.get(v).is_none() {
+                if f.get(v).is_none() && !defined.contains(v) {
                     f.insert(*v, i.clone());
                 }
             }
@@ -10141,8 +10223,16 @@ impl Js {
             _ => false,
         };
         let static_prim = |v: &Abs| matches!(v, Abs::Null | Abs::Undef | Abs::Bool(_) | Abs::Num(_) | Abs::Str(_));
-        // (A side an object, the other one too or a static primitive.)
-        let choosable = |va: &Abs, vb: &Abs| (object(a, va) && (object(b, vb) || static_prim(vb))) || (static_prim(va) && object(b, vb));
+        // (A side an object, the other one too or a static primitive; in a
+        // root's model body, an element and a runtime value, which its
+        // reconciler renders each of, see `react::is_choice_side`.)
+        let element = |st: &State, v: &Abs| matches!(v, Abs::Ref(x) if matches!(st.heap.get(x), Some(HeapObj::Builtin { kind, .. }) if react::is_choice_side(kind)));
+        let in_root = self.react.is_some() && self.react_building.get().is_some();
+        let choosable = |va: &Abs, vb: &Abs| {
+            (object(a, va) && (object(b, vb) || static_prim(vb)))
+                || (static_prim(va) && object(b, vb))
+                || (in_root && ((element(a, va) && vb.is_dynamic()) || (va.is_dynamic() && element(b, vb))))
+        };
         for slot in 0..fa.locals.len() {
             let (va, vb) = (&fa.locals[slot], &fb.locals[slot]);
             if va == vb || !is_live(slot) {
@@ -10157,6 +10247,14 @@ impl Js {
                 object_choices.push((slot, va.clone(), vb.clone()));
                 continue;
             }
+            // (Two functions of known code, to a host model: see
+            // `react_fn_choice`.)
+            if !self.choices_off {
+                if let Some((x, y)) = self.react_fn_choice(&mut m, va, vb) {
+                    object_choices.push((slot, x, y));
+                    continue;
+                }
+            }
             let (ea, oa) = self.ite_operand(&mut m, a, va, base, &ra, out).ok_or("a value is no operand")?;
             let (eb, ob) = self.ite_operand(&mut m, b, vb, base, &rb, out).ok_or("a value is no operand")?;
             choices.push((slot, ea, eb, oa || ob));
@@ -10169,6 +10267,11 @@ impl Js {
                 for (st, root) in [(a, x), (b, y)] {
                     let Abs::Ref(root) = root else { continue };
                     let root = *root;
+                    // (One made in the merged state already, as a function's
+                    // closure: see `react_fn_choice`.)
+                    if !st.heap.contains_key(&root) {
+                        continue;
+                    }
                     let mut reach = std::collections::HashSet::new();
                     Js::reachable(&st.heap, root, &mut reach);
                     for r in reach {

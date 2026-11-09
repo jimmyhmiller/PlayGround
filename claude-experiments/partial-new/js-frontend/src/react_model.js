@@ -85,7 +85,7 @@ function __pe_react_reconcile(node, slot, env, unkeyed) {
   }
   node = __pe_react_first_render(node);
   if (!__pe_react_has_children(node)) return node;
-  var children = node.props.children;
+  var children = __pe_react_children(node);
   return __pe_react_with_children(node, __pe_react_is_static(children) ? __pe_react_reconcile(children, 0, env) : children);
 }
 
@@ -107,6 +107,12 @@ function __pe_react_settle(value, node, slot, env, unkeyed) {
 // (see `__pe_react_renderable`); a runtime value that may be text, itself
 // where at runtime it is (see `__pe_react_guarded`); else `node`, the
 // component then rendered nowhere in place in this root.
+// The children of element `node`, which `__pe_react_has_children` holds.
+function __pe_react_children(node) {
+  "use strict";
+  return node.props.children;
+}
+
 // Whether `value` is element `node` itself (decided statically: a
 // runtime value compared with it would make it).
 function __pe_react_is_node(value, node) {

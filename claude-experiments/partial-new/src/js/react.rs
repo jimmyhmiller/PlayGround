@@ -125,6 +125,7 @@ const TRACK: &str = "__pe_react_track";
 const FIRST_RENDER: &str = "__pe_react_first_render";
 const GUARD_NOW: &str = "__pe_react_guard_now";
 const IS_NODE: &str = "__pe_react_is_node";
+const CHILDREN: &str = "__pe_react_children";
 const SAME_COMPONENT: &str = "__pe_react_same_component";
 
 /// The module names `require` gives React's module for.
@@ -147,6 +148,11 @@ const E_PROPS_KNOWN: usize = 6;
 /// known `defaultProps` (an object of them): props made on their first read
 /// (see `element_props`); else `undefined`.
 const E_DEFAULTS: usize = 7;
+/// (Optional.) A host element's or fragment's children given with a runtime
+/// config (`<div {...props}>children</div>`): its props are that config's
+/// with them (React's), unknown here, but its children are these, which
+/// React renders as they are (`E_SPREAD` as for known props).
+const E_CHILDREN: usize = 8;
 
 pub(super) struct React {
     /// The functions `__optimizeReactComponentTree` named, by source fid.
@@ -203,6 +209,11 @@ pub(super) struct React {
     /// one reaching the residual has that class rendered as an element in
     /// that root (`react_note_escape`).
     tracked: RefCell<HashMap<usize, usize>>,
+    /// The variables holding props React passes or makes (a root's
+    /// parameter, a copy `element_props` made): read-only (React's
+    /// contract), so a key read twice is the value read once (see
+    /// `react_props_read`).
+    props_vars: RefCell<std::collections::HashSet<usize>>,
 }
 
 /// A static element a root's residual function is given (made once, where
@@ -242,7 +253,7 @@ impl Js {
 impl React {
     pub(super) fn new(names: &[String]) -> React {
         let mut model = HashMap::new();
-        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT, MOUNT, COMPONENT, SET_STATE, FORCE_UPDATE, NEW, INVOKE, TRACK, FIRST_RENDER, GUARD_NOW, SAME_COMPONENT, IS_NODE] {
+        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT, MOUNT, COMPONENT, SET_STATE, FORCE_UPDATE, NEW, INVOKE, TRACK, FIRST_RENDER, GUARD_NOW, SAME_COMPONENT, IS_NODE, CHILDREN] {
             let fid = names.iter().position(|m| m == n).unwrap_or_else(|| panic!("--react: the model function `{n}` (react_model.js) is not in the program"));
             model.insert(n, fid);
         }
@@ -264,6 +275,7 @@ impl React {
             never_consumed: RefCell::new(Default::default()),
             first_render: RefCell::new(Default::default()),
             tracked: RefCell::new(HashMap::new()),
+            props_vars: RefCell::new(Default::default()),
         }
     }
 
@@ -482,6 +494,7 @@ impl Js {
             }
         }
         self.emit_temp(s, t, made, pc, out);
+        self.react.as_ref().expect("--react").props_vars.borrow_mut().insert(t);
         for p in defaults.iter() {
             let PVal::Data(v) = &p.val else { unreachable!("defaults are data") };
             let cur = RExpr::Get(Box::new(RExpr::Var(t)), p.key.clone());
@@ -532,8 +545,23 @@ impl Js {
                 // object as the config (its own properties are what React
                 // copies), with the key and ref.
                 if let Abs::Dyn(p) = &data[E_PROPS] {
+                    // (Its children given apart: see `E_CHILDREN`.)
+                    let mut kids = Vec::new();
+                    if let Some(k) = data.get(E_CHILDREN) {
+                        match (k, &data[E_SPREAD]) {
+                            (Abs::Ref(c), Abs::Bool(true)) => {
+                                let Some(HeapObj::Array(arr)) = heap.get(&c) else { unreachable!("spread children are an array") };
+                                for e in arr.elems.iter() {
+                                    kids.push(mat(e));
+                                }
+                            }
+                            (k, _) => kids.push(mat(k)),
+                        }
+                    }
                     if data[E_KEY] == Abs::Null && data[E_REF] == Abs::Null {
-                        return create(module, vec![ty, p.clone()]);
+                        let mut args = vec![ty, p.clone()];
+                        args.extend(kids);
+                        return create(module, args);
                     }
                     assert!(self.pristine("Object"), "--react: an element with a key or ref whose props escaped, in a program that replaces Object.assign, is not supported");
                     let mut kr = Vec::new();
@@ -548,7 +576,9 @@ impl Js {
                     pre.push(Op::NewObject { dst: keyref, fields: kr });
                     let assign = RExpr::Get(Box::new(RExpr::Global("Object".into())), "assign".into());
                     let config = RExpr::Call(Box::new(assign), vec![RExpr::Var(empty), p.clone(), RExpr::Var(keyref)]);
-                    return create(module, vec![ty, config]);
+                    let mut args = vec![ty, config];
+                    args.extend(kids);
+                    return create(module, args);
                 }
                 let Abs::Ref(p) = &data[E_PROPS] else { unreachable!("an element's props are an object it made or a runtime one") };
                 let Some(HeapObj::Object { props, .. }) = heap.get(p) else { unreachable!("an element's props are an object it made") };
@@ -848,13 +878,23 @@ impl Js {
                     Some(e) if Js::is_element(&s.heap, Some(e)) => {
                         let Abs::Ref(e) = e else { unreachable!() };
                         let HeapObj::Builtin { data, .. } = &s.heap[e] else { unreachable!() };
-                        Js::renders_children(&s.heap, data) && matches!(&data[E_PROPS], Abs::Ref(p) if s.heap[p].own("children").is_some())
+                        Js::renders_children(&s.heap, data) && (data.get(E_CHILDREN).is_some() || matches!(&data[E_PROPS], Abs::Ref(p) if s.heap[p].own("children").is_some()))
                     }
                     _ => false,
                 }),
                 WITH_CHILDREN => {
                     let (Some(Abs::Ref(e)), Some(c)) = (args.first(), args.get(1)) else { unreachable!("__pe_react_with_children(element, children)") };
                     let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!("__pe_react_with_children of an element") };
+                    // (Children given apart: see `E_CHILDREN`.)
+                    if data.get(E_CHILDREN).is_some() {
+                        let mut nd = data.to_vec();
+                        nd[E_CHILDREN] = c.clone();
+                        nd[E_SPREAD] = Abs::Bool(matches!(c, Abs::Ref(x) if matches!(s.heap.get(x), Some(HeapObj::Array(_)))));
+                        let el = Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }));
+                        s.top_mut().pc += 1;
+                        self.finish_call(s, el, Abs::Undef, ret, pc, out);
+                        return Some(Step::Continue);
+                    }
                     let Abs::Ref(p) = &data[E_PROPS] else { unreachable!() };
                     let mut props = s.heap[p].clone();
                     if let HeapObj::Object { props, .. } = &mut props {
@@ -877,6 +917,19 @@ impl Js {
                 ROOT => return Some(self.call_root(s, args, Abs::Undef, pc, out, ret)),
                 // (`r` when it is, at runtime, what React renders in place as
                 // it renders a component's value; else the element.)
+                // (An element `HAS_CHILDREN` holds: its children.)
+                CHILDREN => {
+                    let Some(Abs::Ref(e)) = args.first() else { unreachable!("__pe_react_children of an element") };
+                    let HeapObj::Builtin { data, .. } = &s.heap[e] else { unreachable!("__pe_react_children of an element") };
+                    match (data.get(E_CHILDREN), &data[E_PROPS]) {
+                        (Some(k), _) => k.clone(),
+                        (None, Abs::Ref(p)) => match s.heap[p].own("children").map(|p| p.val.clone()) {
+                            Some(PVal::Data(v)) => v,
+                            _ => unreachable!("an element HAS_CHILDREN holds has children"),
+                        },
+                        _ => unreachable!("an element HAS_CHILDREN holds has children"),
+                    }
+                }
                 IS_NODE => Abs::Bool(matches!((args.first(), args.get(1)), (Some(Abs::Ref(a)), Some(Abs::Ref(b))) if a == b)),
                 GUARD_NOW => match (args.first(), args.get(1)) {
                     (Some(r), Some(_)) if Js::renderable(&s.heap, r) || self.renders_as_text(s, r) => r.clone(),
@@ -1559,6 +1612,28 @@ impl Js {
         v.is_dynamic() && self.info_abs(s, v).is_some_and(|i| i.types != 0 && i.types & !(T_STR | T_NUM | T_BOOL | T_NULL) == 0)
     }
 
+    /// `p.k` of a variable holding React's props (`props_vars`): the value
+    /// read once, into a variable, that the path knows `p.k` is from then
+    /// on (`facts::Info::fixed`: props are read-only).
+    ///
+    /// (`known`: what the path knows of `p.k`, the variable's then.)
+    pub(super) fn react_props_read(&self, s: &mut State, p: usize, k: &str, known: Option<Info>, pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
+        let react = self.react.as_ref()?;
+        if self.facts_off || !react.props_vars.borrow().contains(&p) {
+            return None;
+        }
+        let t = self.aux_var(62, pc, p);
+        let read = RExpr::Get(Box::new(RExpr::Var(p)), k.to_string());
+        if let Some(pi) = known {
+            self.declared_types.borrow_mut().insert(t, (read.clone(), pi));
+        }
+        self.emit_temp(s, t, read, pc, out);
+        let mut info = s.facts.get(&p).cloned().unwrap_or_else(Info::top);
+        info.fixed.push((k.to_string(), RExpr::Var(t)));
+        s.facts.insert(p, info);
+        Some(Abs::Dyn(RExpr::Var(t)))
+    }
+
     /// Whether runtime variable `p` holds React's `Component` or
     /// `PureComponent` (read from its module: see `module_member`).
     fn react_component_var(&self, p: usize) -> bool {
@@ -1854,8 +1929,29 @@ impl Js {
         // props: `Object.assign({}, props, {...})`), with no children after
         // it: its element's props are its own properties (React's copy of
         // them, with the type's `defaultProps` when there are some).
+        // (The same, with children, of a host component or a fragment: its
+        // children are known, its props are the config's with them.)
+        if let (Some(Abs::Dyn(RExpr::Var(c))), true) = (args.get(1), args.len() > 2 && (matches!(ty, Abs::Str(_)) || fragment)) {
+            let undef = |k: &str| {
+                s.facts.get(c).is_some_and(|i| i.props.iter().any(|(pk, pi)| pk == k && pi.eq == Some(RExpr::Undef)) || i.fixed.iter().any(|(pk, e)| pk == k && *e == RExpr::Undef))
+            };
+            if !(undef("key") && undef("ref")) {
+                return None;
+            }
+            let children = &args[2..];
+            let (kids, spread) = if children.len() == 1 {
+                (children[0].clone(), false)
+            } else {
+                let arr = s.alloc(HeapObj::Array(ArrayObj { elems: children.iter().cloned().collect(), props: Vec::new(), holes: Default::default() }));
+                (Abs::Ref(arr), true)
+            };
+            let data = vec![module, ty, Abs::Null, Abs::Null, Abs::Dyn(RExpr::Var(*c)), Abs::Bool(spread), Abs::Bool(false), Abs::Undef, kids];
+            return Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })));
+        }
         if let (Some(Abs::Dyn(RExpr::Var(c))), 2) = (args.get(1), args.len()) {
-            let undef = |k: &str| s.facts.get(c).is_some_and(|i| i.props.iter().any(|(pk, pi)| pk == k && pi.eq == Some(RExpr::Undef)));
+            let undef = |k: &str| {
+                s.facts.get(c).is_some_and(|i| i.props.iter().any(|(pk, pi)| pk == k && pi.eq == Some(RExpr::Undef)) || i.fixed.iter().any(|(pk, e)| pk == k && *e == RExpr::Undef))
+            };
             if !(undef("key") && undef("ref")) {
                 return None;
             }
@@ -2388,9 +2484,15 @@ impl Js {
                 types: crate::facts::T_OBJ,
                 truthy: Some(true),
                 props: vec![("key".to_string(), undef.clone()), ("ref".to_string(), undef)],
+                // (And for good: props are read-only, so no code changes
+                // what they hold, see `react_props_read`.)
+                fixed: vec![("key".to_string(), RExpr::Undef), ("ref".to_string(), RExpr::Undef)],
                 ..Info::top()
             };
             let param_facts: Vec<(usize, Info)> = if method { Vec::new() } else { vec![(0, props_info)] };
+            if !method {
+                react.props_vars.borrow_mut().insert(self.residual_param_var(rfid, 0));
+            }
             let made = self.make_model_body_fn(fid, rfid, forms, render, self.root_self_var(rfid), &param_facts);
             self.react_building.set(None);
             react.root.set(None);
