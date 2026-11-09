@@ -812,9 +812,10 @@ impl Js {
                     let (Some(v), Some(node), Some(Abs::Num(slot))) = (args.first(), args.get(1), args.get(2)) else {
                         unreachable!("__pe_react_keyed(rendered, element, slot)")
                     };
-                    // (Only an element is keyed: anything else, a runtime
-                    // value among them, stands as it is.)
-                    if !Js::is_element(&s.heap, Some(v)) {
+                    // (Only an element or an array is keyed: anything else, a
+                    // runtime value among them, stands as it is.)
+                    let array = matches!(v, Abs::Ref(a) if matches!(s.heap.get(a), Some(HeapObj::Array(_))));
+                    if !Js::is_element(&s.heap, Some(v)) && !array {
                         let v = v.clone();
                         s.top_mut().pc += 1;
                         self.finish_call(s, v, Abs::Undef, ret, pc, out);
@@ -840,6 +841,7 @@ impl Js {
                             Abs::Num(k) => Some(k.to_js_string()),
                             _ => None,
                         };
+                        let module = nd[E_MODULE].clone();
                         let v = match (outer, v) {
                             (Some(k), Abs::Ref(e)) if Js::is_element(&s.heap, Some(v)) => {
                                 let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!() };
@@ -847,6 +849,7 @@ impl Js {
                                 nd[E_KEY] = Abs::Str(k);
                                 Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
                             }
+                            (Some(k), a) if array => self.keyed_fragment(s, module, k, a.clone()),
                             (_, v) => v.clone(),
                         };
                         s.top_mut().pc += 1;
@@ -858,6 +861,7 @@ impl Js {
                         Abs::Num(k) => format!("pe{f}#{}", k.to_js_string()),
                         _ => format!("pe{f}@{}", slot.to_js_string()),
                     };
+                    let module = nd[E_MODULE].clone();
                     match v {
                         Abs::Ref(e) if Js::is_element(&s.heap, Some(v)) => {
                             let HeapObj::Builtin { data, .. } = s.heap[e].clone() else { unreachable!() };
@@ -868,6 +872,15 @@ impl Js {
                             });
                             Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
                         }
+                        // (An array a component rendered: its elements keyed
+                        // so, each `here.k`, when each has a key of its own,
+                        // else a fragment of it keyed so: React reconciles
+                        // either with what stood there as it does the
+                        // component's.)
+                        a if array => match self.rekeyed_items(s, a, &here) {
+                            Some(items) => items,
+                            None => self.keyed_fragment(s, module, here, a.clone()),
+                        },
                         v => v.clone(),
                     }
                 }
@@ -932,7 +945,10 @@ impl Js {
                 }
                 IS_NODE => Abs::Bool(matches!((args.first(), args.get(1)), (Some(Abs::Ref(a)), Some(Abs::Ref(b))) if a == b)),
                 GUARD_NOW => match (args.first(), args.get(1)) {
-                    (Some(r), Some(_)) if Js::renderable(&s.heap, r) || self.renders_as_text(s, r) => r.clone(),
+                    // (An array: what React renders the component's as, a
+                    // fragment of it, see `KEYED`.)
+                    // (A choice of such: each rendered on its path.)
+                    (Some(r), Some(_)) if self.renders_in_place(s, r, 0) => r.clone(),
                     (Some(r), Some(node)) if self.guardable(s, r) => {
                         let mut escaped = std::collections::HashSet::new();
                         let rv = match self.operand_rexpr(s, r, &mut escaped, out) {
@@ -1603,6 +1619,60 @@ impl Js {
             _ => None,
         };
         by_facts || text_outcome(e) || def.as_ref().is_some_and(text_outcome)
+    }
+
+    /// The array `items` with each element's key prefixed with `here`
+    /// (`here.k`), when each is an element with a static key of its own.
+    fn rekeyed_items(&self, s: &mut State, items: &Abs, here: &str) -> Option<Abs> {
+        let Abs::Ref(a) = items else { return None };
+        let Some(HeapObj::Array(arr)) = s.heap.get(a).cloned() else { return None };
+        let mut out = Vec::with_capacity(arr.elems.len());
+        for e in arr.elems.iter() {
+            let Abs::Ref(x) = e else { return None };
+            let Some(HeapObj::Builtin { kind, data }) = s.heap.get(x).cloned() else { return None };
+            if kind != ELEMENT {
+                return None;
+            }
+            let k = match &data[E_KEY] {
+                Abs::Str(k) => k.clone(),
+                Abs::Num(n) => n.to_js_string(),
+                _ => return None,
+            };
+            let mut nd = data.to_vec();
+            nd[E_KEY] = Abs::Str(format!("{here}.{k}"));
+            out.push(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() })));
+        }
+        if !arr.props.is_empty() || !arr.holes.is_empty() {
+            return None;
+        }
+        Some(Abs::Ref(s.alloc(HeapObj::Array(ArrayObj { elems: out.into_iter().collect(), props: Vec::new(), holes: Default::default() }))))
+    }
+
+    /// Whether a component's value `v` renders in place as React renders
+    /// the component's: an element, text, a number, a boolean or null
+    /// (`renderable`, or a runtime value known to be one), an array (see
+    /// `KEYED`), or a choice of such.
+    fn renders_in_place(&self, s: &State, v: &Abs, depth: usize) -> bool {
+        if Js::renderable(&s.heap, v) || self.renders_as_text(s, v) {
+            return true;
+        }
+        let Abs::Ref(a) = v else { return false };
+        match s.heap.get(a) {
+            Some(HeapObj::Array(_)) => true,
+            Some(HeapObj::Choice { a, b, .. }) if depth < 16 => self.renders_in_place(s, a, depth + 1) && self.renders_in_place(s, b, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// `<React.Fragment key={key}>{...items}</React.Fragment>` of React's
+    /// module `module` (its handle), the array `items` its children.
+    fn keyed_fragment(&self, s: &mut State, module: Abs, key: String, items: Abs) -> Abs {
+        let Abs::Ref(m) = &module else { unreachable!("an element's module is a handle") };
+        let HeapObj::Builtin { data: md, .. } = &s.heap[m] else { unreachable!("an element's module is a handle") };
+        let ty = Abs::Dyn(RExpr::Get(Box::new(module_value(md)), "Fragment".into()));
+        let props = s.alloc(HeapObj::Object { props: vec![Prop::data("children".into(), items)], proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
+        let data = vec![module, ty, Abs::Str(key), Abs::Null, Abs::Ref(props), Abs::Bool(true), Abs::Bool(true), Abs::Undef];
+        Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() }))
     }
 
     /// Whether `v` is a runtime value known to be one React renders in place
