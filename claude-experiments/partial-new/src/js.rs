@@ -1800,6 +1800,29 @@ impl State {
         }
     }
 
+    /// The variables the state's values name (its frames', functions',
+    /// globals' and heap objects'): ones it holds, in scope where it is.
+    fn value_vars(&self) -> std::collections::HashSet<usize> {
+        let mut vars = Vec::new();
+        let mut add = |v: &Abs| {
+            if let Abs::Dyn(e) = v {
+                crate::coalesce::rexpr_vars(e, &mut vars);
+            }
+        };
+        for v in self.frames.iter().flat_map(|f| f.values()).chain(self.fns.values()).chain(self.globals.values().map(|(v, _)| v)) {
+            add(v);
+        }
+        for (_, o) in self.heap.iter() {
+            if o.holds_no_dyn() {
+                continue;
+            }
+            for c in o.children() {
+                add(c);
+            }
+        }
+        vars.into_iter().collect()
+    }
+
     /// Keep only the facts about variables some value of the state still
     /// names (the others can never be consulted, and would only tell
     /// otherwise equal states apart).
@@ -5253,7 +5276,11 @@ impl Js {
     /// `param_facts`: what is known of its parameters (by index). `false`
     /// (the function unusable) when the body needs `me` itself, which no
     /// variable of the residual function holds.
-    fn make_model_body_fn(&self, fid: usize, rfid: usize, forms: &[CapForm], model: usize, me: usize, param_facts: &[(usize, Info)]) -> bool {
+    ///
+    /// `nextra` values it is given after those (`react::item_imports`),
+    /// `extra` what is known of them and of its captures (by variable).
+    #[allow(clippy::too_many_arguments)]
+    fn make_model_body_fn(&self, fid: usize, rfid: usize, forms: &[CapForm], model: usize, me: usize, param_facts: &[(usize, Info)], extra: &[(usize, Info)], nextra: usize) -> bool {
         let ncap = self.ncaptured[fid];
         let nparams = self.nparams[model];
         let ntake = ncap + Js::import_paths(forms).len();
@@ -5277,6 +5304,9 @@ impl Js {
         for (j, info) in param_facts {
             facts.insert(self.residual_param_var(rfid, *j), info.clone());
         }
+        for (v, info) in extra {
+            facts.insert(*v, info.clone());
+        }
         let mut start = self.body_start(model, rfid, facts, nparams);
         for j in 0..nparams {
             start.frames[0].locals[self.ncaptured[model] + j] = Abs::Dyn(RExpr::Var(self.residual_param_var(rfid, j)));
@@ -5288,14 +5318,24 @@ impl Js {
             return false;
         }
         self.drop_unread_captures(model, rfid, ntake, nparams, &body);
-        // (The static elements it is given, after the values it takes.)
+        // (The values it is given besides, then the static elements, after
+        // the values it takes.)
+        if nextra > 0 {
+            let mut rfs = self.residual_fns.borrow_mut();
+            let rf = &mut rfs[rfid];
+            let at = rf.ncaptured;
+            for k in 0..nextra {
+                rf.param_vars.insert(at + k, self.residual_cap_var(rfid, ntake + k));
+            }
+            rf.ncaptured += nextra;
+        }
         let nh = self.react_hoists(rfid).len();
         if nh > 0 {
             let mut rfs = self.residual_fns.borrow_mut();
             let rf = &mut rfs[rfid];
             let at = rf.ncaptured;
             for k in 0..nh {
-                rf.param_vars.insert(at + k, self.residual_cap_var(rfid, ntake + k));
+                rf.param_vars.insert(at + k, self.residual_cap_var(rfid, ntake + nextra + k));
             }
             rf.ncaptured += nh;
             rf.hoisted = nh;
@@ -13259,6 +13299,12 @@ impl Js {
         if let Some(step) = self.react_call(s, &callee, &args, pc, out, ret) {
             return step;
         }
+        // (A list a model body maps a callback over: see `react_map_call`.)
+        if self.react.is_some() && matches!(ret, RetMode::Value) {
+            if let Some(step) = self.react_map_call(s, &callee, &this, &args, pc, out) {
+                return step;
+            }
+        }
         // A runtime function whose code is known: that code runs.
         let callee = self.known_callee(s, callee);
         // `Object.freeze(o)` of a modeled object: the call runs at runtime;
@@ -16214,8 +16260,11 @@ impl Js {
                 let (forms, rfid, me) = match self.react_class_root_fn(fid, addr, &captured, once, heap) {
                     Some((forms, rfid)) => (forms, rfid, Some(Abs::Ref(addr))),
                     None => {
+                        // (A callback's item version is given what it was made
+                        // knowing: see `react_map_call`.)
+                        let once = once || self.react_item_closure_fn(addr).is_some();
                         let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                        let rfid = self.react_root_fn(fid, &forms, &captured, heap).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
+                        let rfid = self.react_item_closure_fn(addr).or_else(|| self.react_root_fn(fid, &forms, &captured, heap)).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
                         (forms, rfid, None)
                     }
                 };
@@ -16229,6 +16278,7 @@ impl Js {
                 let all_passed = passed.clone();
                 let captured: Vec<Abs> = passed.into_iter().zip(&keep).filter(|(_, k)| **k).map(|(c, _)| c).collect();
                 let mut caps: Vec<RExpr> = captured.iter().map(|c| self.mat_inline(c, heap, out, seen)).collect();
+                caps.extend(self.react_item_imports(rfid));
                 if self.residual_fns.borrow()[rfid].hoisted > 0 {
                     let mut pre = Vec::new();
                     let hs = {
@@ -16882,8 +16932,11 @@ impl Js {
                 let (forms, rfid, me) = match class_fn {
                     Some((forms, rfid)) => (forms, rfid, Some(Abs::Ref(addr))),
                     None => {
+                        // (A callback's item version is given what it was made
+                        // knowing: see `react_map_call`.)
+                        let once = once || self.react_item_closure_fn(addr).is_some();
                         let forms = self.cap_forms(fid, addr, &captured, once, heap);
-                        let rfid = self.react_root_fn(fid, &forms, &captured, heap).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
+                        let rfid = self.react_item_closure_fn(addr).or_else(|| self.react_root_fn(fid, &forms, &captured, heap)).unwrap_or_else(|| self.residual_fn_for_closure(fid, &forms));
                         (forms, rfid, None)
                     }
                 };
@@ -16923,6 +16976,7 @@ impl Js {
                 self.mat_closure_depth.set(self.mat_closure_depth.get() + 1);
                 self.mat_in_progress.borrow_mut().insert(addr);
                 let mut caps: Vec<RExpr> = captured.iter().map(|c| self.mat_value(c, heap, shells, fills, seen)).collect();
+                caps.extend(self.react_item_imports(rfid));
                 if self.residual_fns.borrow()[rfid].hoisted > 0 {
                     let mut pre = Vec::new();
                     let hs = {

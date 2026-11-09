@@ -127,6 +127,9 @@ const GUARD_NOW: &str = "__pe_react_guard_now";
 const IS_NODE: &str = "__pe_react_is_node";
 const CHILDREN: &str = "__pe_react_children";
 const SAME_COMPONENT: &str = "__pe_react_same_component";
+const RENDER_ITEM: &str = "__pe_react_render_item";
+const IS_MAPPED: &str = "__pe_react_is_mapped";
+const MAP_NOW: &str = "__pe_react_map_now";
 
 /// The module names `require` gives React's module for.
 const NAMES: &[&str] = &["react", "React"];
@@ -224,6 +227,34 @@ pub(super) struct React {
     /// (see `react_share_elements`).
     made_elements: RefCell<std::collections::HashSet<usize>>,
     element_configs: RefCell<std::collections::HashSet<usize>>,
+    /// The lists `Array.prototype.map` made in a body of a callback with an
+    /// item version, by the variable holding each (see `react_map_call`).
+    mapped: RefCell<HashMap<usize, MappedList>>,
+    /// Where React renders such a list as children: the body, the list's
+    /// variable, and the one standing for it there (`MAP_NOW`).
+    mapped_uses: RefCell<Vec<(usize, usize, usize)>>,
+    /// The copy of a callback being materialized as its item version (see
+    /// `react_map_call`): its address, in the state that makes it now, and
+    /// that version's residual function.
+    item_closure: std::cell::Cell<Option<(usize, usize)>>,
+    /// The item versions made, by function, forms and what is known of
+    /// the values they are given (`None`: refused).
+    item_memo: RefCell<HashMap<(usize, Vec<CapForm>, Vec<(usize, Option<Info>)>), Option<usize>>>,
+    /// The values an item version (by rfid) is given after those its
+    /// closure passes: variables what is known of its captures names.
+    item_imports: RefCell<HashMap<usize, Vec<RExpr>>>,
+}
+
+/// A list `Array.prototype.map` made (see `Js::react_map_call`): in the
+/// body `body`, `method` (the receiver's `map`, read) called on `recv` with
+/// the callback's value `plain`; `item` the value of its item version.
+#[derive(Clone, Debug)]
+pub(super) struct MappedList {
+    body: usize,
+    method: RExpr,
+    recv: RExpr,
+    plain: RExpr,
+    item: RExpr,
 }
 
 /// An element type a root's body renders as an element (see
@@ -274,7 +305,7 @@ impl Js {
 impl React {
     pub(super) fn new(names: &[String]) -> React {
         let mut model = HashMap::new();
-        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT, MOUNT, COMPONENT, SET_STATE, FORCE_UPDATE, NEW, INVOKE, TRACK, FIRST_RENDER, GUARD_NOW, SAME_COMPONENT, IS_NODE, CHILDREN] {
+        for n in [RENDER, RENDER1, RENDER_METHOD, ROOT, ROOT_METHOD, IS_ARRAY, IS_STATIC, INLINABLE, HAS_CHILDREN, WITH_CHILDREN, RENDERABLE, KEYED, RENDER_NOW, IS_CHOICE, CHOICE_COND, CHOICE_SIDE, EXTENDS_COMPONENT, PROVIDER_OF, CONSUMER_OF, IS_KNOWN_FN, CONSUMABLE, NEEDS_NO_CONTEXT, MOUNT, COMPONENT, SET_STATE, FORCE_UPDATE, NEW, INVOKE, TRACK, FIRST_RENDER, GUARD_NOW, SAME_COMPONENT, IS_NODE, CHILDREN, RENDER_ITEM, IS_MAPPED, MAP_NOW] {
             let fid = names.iter().position(|m| m == n).unwrap_or_else(|| panic!("--react: the model function `{n}` (react_model.js) is not in the program"));
             model.insert(n, fid);
         }
@@ -300,6 +331,11 @@ impl React {
             branch_types: RefCell::new(Vec::new()),
             made_elements: RefCell::new(Default::default()),
             element_configs: RefCell::new(Default::default()),
+            mapped: RefCell::new(HashMap::new()),
+            mapped_uses: RefCell::new(Vec::new()),
+            item_closure: std::cell::Cell::new(None),
+            item_memo: RefCell::new(HashMap::new()),
+            item_imports: RefCell::new(HashMap::new()),
         }
     }
 
@@ -319,6 +355,10 @@ impl React {
         self.contexts.set(0);
         self.first_render.borrow_mut().clear();
         self.again.set(false);
+        self.mapped.borrow_mut().clear();
+        self.mapped_uses.borrow_mut().clear();
+        self.item_memo.borrow_mut().clear();
+        self.item_imports.borrow_mut().clear();
     }
 }
 
@@ -798,8 +838,19 @@ impl Js {
                 // render.)
                 IS_STATIC => Abs::Bool(
                     Js::is_element(&s.heap, args.first())
-                        || matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Array(_) | HeapObj::Choice { .. }))),
+                        || matches!(args.first(), Some(Abs::Ref(x)) if matches!(s.heap.get(x), Some(HeapObj::Array(_) | HeapObj::Choice { .. })))
+                        || self.react_mapped_here(args.first()).is_some(),
                 ),
+                IS_MAPPED => Abs::Bool(self.react_mapped_here(args.first()).is_some()),
+                // (The list rendered here: what stands for it, see
+                // `react_settle_mapped`.)
+                MAP_NOW => {
+                    let m = self.react_mapped_here(args.first()).expect("__pe_react_map_now of a list map made here");
+                    let m2 = self.aux_var(65, m, 0);
+                    let body = self.react_building.get().expect("a list is rendered in a body");
+                    react.mapped_uses.borrow_mut().push((body, m, m2));
+                    Abs::Dyn(RExpr::Var(m2))
+                }
                 SAME_COMPONENT => Abs::Bool(match args.first() {
                     Some(Abs::Ref(x)) => match s.heap.get(x).cloned() {
                         Some(HeapObj::Choice { a, b, .. }) => {
@@ -2649,6 +2700,283 @@ impl Js {
         Some((proto, r))
     }
 
+    /// The list `v` is, when `Array.prototype.map` made it in the body being
+    /// made, of a callback with an item version (`react_map_call`): its
+    /// variable.
+    fn react_mapped_here(&self, v: Option<&Abs>) -> Option<usize> {
+        let react = self.react.as_ref()?;
+        let Some(Abs::Dyn(RExpr::Var(m))) = v else { return None };
+        let body = self.react_building.get()?;
+        react.mapped.borrow().get(m).is_some_and(|l| l.body == body).then_some(*m)
+    }
+
+    /// `recv.map(cb)` in a model body (a root's, or an item version's),
+    /// `cb` a closure of known code, `Array.prototype` the built-in's: the
+    /// call made at runtime as written, where it is written, and besides,
+    /// the callback's item version (`react_item_fn`: the callback's code,
+    /// what it returns rendered in place as React renders an item of a
+    /// list) made beside it, of the same captures. When React renders the
+    /// list as children and nothing else reads it, the call is made with
+    /// that version when the method is the built-in `map` (see
+    /// `react_settle_mapped`); else as written.
+    pub(super) fn react_map_call(&self, s: &mut State, callee: &Abs, this: &Abs, args: &[Abs], pc: usize, out: &mut Vec<Op>) -> Option<Step<Js>> {
+        let react = self.react.as_ref()?;
+        let body = self.react_building.get()?;
+        if self.facts_off || !self.pristine("Array") || args.len() != 1 || !s.handlers.is_empty() || self.probing.get() || env_flag!("TMP_NOMAP") {
+            return None;
+        }
+        // (The method `recv.map`: read as written, pending, or read already
+        // into a variable this block defines last as that read.)
+        let (recv, read) = match (callee, this) {
+            (Abs::Dyn(RExpr::Get(o, m)), Abs::Dyn(t)) if m == "map" && **o == *t => (t.clone(), None),
+            (Abs::Dyn(RExpr::Var(v)), Abs::Dyn(t)) => {
+                let def = out.iter().rev().find_map(|op| match op {
+                    Op::Eval { dst, expr } | Op::Assign { var: dst, expr } if dst == v => Some(expr.clone()),
+                    _ => None,
+                });
+                match def {
+                    Some(RExpr::Get(o, m)) if m == "map" && *o == *t => (t.clone(), Some(RExpr::Var(*v))),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let Abs::Ref(cb) = &args[0] else { return None };
+        let cb = *cb;
+        let o = s.heap.get(&cb).cloned()?;
+        let HeapObj::Closure { fid, captured, once, known: true, ident: None, .. } = o.clone() else { return None };
+        // (Its item version, of a copy of the closure: the same captures.)
+        let copy = s.alloc(o);
+        // (Made where it is made only: what it is given is what is known
+        // there, as of a closure made once.)
+        let _ = once;
+        let forms = self.cap_forms(fid, copy, &captured, true, &s.heap);
+        let heap = s.heap.clone();
+        // (A copy nothing names: collected with the state's garbage.)
+        let item = self.react_item_fn(fid, &forms, &captured, &heap, &s.facts, &s.value_vars())?;
+        if env_flag!("REACT_DEBUG") {
+            eprintln!("[REACT] map of {} with an item version", self.names[fid]);
+        }
+        self.forbid_residual_in_try(s, "an unmodeled call");
+        self.freeze_before_opaque_call(s, pc, out);
+        // (The receiver once, and its `map`, read as written.)
+        let recv = if matches!(recv, RExpr::Var(_) | RExpr::This) {
+            recv
+        } else {
+            let r = self.aux_var(66, pc, 0);
+            self.emit_temp(s, r, recv, pc, out);
+            RExpr::Var(r)
+        };
+        let f = match read {
+            Some(f) => f,
+            None => {
+                let f = self.aux_var(66, pc, 1);
+                self.emit_temp(s, f, RExpr::Get(Box::new(recv.clone()), "map".into()), pc, out);
+                RExpr::Var(f)
+            }
+        };
+        let mut escaped = std::collections::HashSet::new();
+        let plain = self.operand_rexpr(s, &Abs::Ref(cb), &mut escaped, out);
+        let saved = react.item_closure.replace(Some((copy, item)));
+        let item_value = self.operand_rexpr(s, &Abs::Ref(copy), &mut escaped, out);
+        react.item_closure.set(saved);
+        let call = RExpr::Get(Box::new(f.clone()), "call".into());
+        let v = self.runtime_call(s, call, vec![recv.clone(), plain.clone()], pc, out);
+        let Abs::Dyn(RExpr::Var(m)) = v else { unreachable!("a runtime call's value is its variable") };
+        react.mapped.borrow_mut().insert(m, MappedList { body, method: f, recv, plain, item: item_value });
+        s.top_mut().pc += 1;
+        s.top_mut().ostack.push(v);
+        Some(Step::Continue)
+    }
+
+    /// The residual function of the copy of a callback at `addr` made for
+    /// its item version (see `react_map_call`).
+    pub(super) fn react_item_closure_fn(&self, addr: usize) -> Option<usize> {
+        self.react.as_ref()?.item_closure.get().filter(|(a, _)| *a == addr).map(|(_, r)| r)
+    }
+
+    /// The values an item version (`rfid`) is given after those its closure
+    /// passes (see `react_item_fn`): none for any other function.
+    pub(super) fn react_item_imports(&self, rfid: usize) -> Vec<RExpr> {
+        self.react.as_ref().and_then(|r| r.item_imports.borrow().get(&rfid).cloned()).unwrap_or_default()
+    }
+
+    /// The item version of a callback (`fid`, its captures `captured` as
+    /// `forms`): `__pe_react_render_item`'s code, the callback called as
+    /// `map` calls it and what it returns rendered in place as React
+    /// renders the item of a list at that index (a model body of its own,
+    /// made aside the one being made). `None` for a callback the model
+    /// cannot run so, or whose body was not made.
+    ///
+    /// It is made where the callback is made, and only used there: what is
+    /// known there of a runtime value its closure passes is known in it,
+    /// and the variables that names are given to it besides (in order,
+    /// `item_imports`), when each is one the state holds there (`held`: in
+    /// scope; what is known of a value may name others, which it cannot be
+    /// given).
+    #[allow(clippy::too_many_arguments)]
+    fn react_item_fn(&self, fid: usize, forms: &[CapForm], captured: &[Abs], heap: &Heap, outer: &crate::facts::Facts, held: &std::collections::HashSet<usize>) -> Option<usize> {
+        let react = self.react.as_ref()?;
+        if !matches!(self.fn_kinds[fid], FnKind::Normal | FnKind::Arrow) || self.is_async[fid] || self.arguments_slot[fid].is_some() {
+            return None;
+        }
+        // (The runtime values its closure passes, by capture, and the
+        // variables what is known of them names, all of them.)
+        let ncap = self.ncaptured[fid];
+        let mut given: Vec<(usize, usize)> = Vec::new();
+        for (i, form) in forms.iter().enumerate().take(ncap) {
+            let value = match form {
+                CapForm::FinalCell(Shape::Runtime) => Js::final_cell_value(heap, &captured[i]),
+                CapForm::Value(Shape::Runtime) if !self.fn_cell_captures[fid].get(i).copied().unwrap_or(false) => Some(captured[i].clone()),
+                _ => None,
+            };
+            if let Some(Abs::Dyn(RExpr::Var(x))) = value {
+                if outer.contains_key(&x) {
+                    given.push((i, x));
+                }
+            }
+        }
+        let mut named: Vec<usize> = given.iter().map(|(_, x)| *x).collect();
+        let mut todo = named.clone();
+        while let Some(v) = todo.pop() {
+            let mut vs = Vec::new();
+            if let Some(i) = outer.get(&v) {
+                i.vars(&mut vs);
+            }
+            for w in vs {
+                if held.contains(&w) && !named.contains(&w) {
+                    named.push(w);
+                    todo.push(w);
+                }
+            }
+        }
+        let mut imports: Vec<usize> = named.iter().copied().filter(|v| !given.iter().any(|(_, x)| x == v)).collect();
+        imports.sort_unstable();
+        // (What is known of each, when all it names is given.)
+        let mut known: Vec<(usize, Option<Info>)> = given
+            .iter()
+            .map(|(_, x)| *x)
+            .chain(imports.iter().copied())
+            .map(|v| {
+                let info = outer.get(&v).filter(|i| {
+                    let mut vs = Vec::new();
+                    i.vars(&mut vs);
+                    vs.iter().all(|w| named.contains(w))
+                });
+                (v, info.cloned())
+            })
+            .collect();
+        known.sort_by_key(|(v, _)| *v);
+        known.dedup_by_key(|(v, _)| *v);
+        let key = (fid, forms.to_vec(), known.clone());
+        if let Some(r) = react.item_memo.borrow().get(&key) {
+            return *r;
+        }
+        // (The body being made goes on after: what it was making is kept.)
+        let saved_building = self.react_building.get();
+        let saved_root = react.root.get();
+        let saved_grew = react.grew.get();
+        let saved_ntake = react.building_ntake.get();
+        let saved_types = std::mem::take(&mut *react.branch_types.borrow_mut());
+        let saved_made = std::mem::take(&mut *react.made_elements.borrow_mut());
+        let saved_configs = std::mem::take(&mut *react.element_configs.borrow_mut());
+        let saved_tracked = std::mem::take(&mut *react.tracked.borrow_mut());
+        let made = loop {
+            let rfid = self.residual_fns.borrow().len();
+            let ntake = self.ncaptured[fid] + Js::import_paths(forms).len();
+            // (Its variables for what it is given: a capture's, or one
+            // after the values it takes.)
+            let inner: HashMap<usize, usize> = given
+                .iter()
+                .map(|(i, x)| (*x, self.residual_cap_var(rfid, *i)))
+                .chain(imports.iter().enumerate().map(|(k, y)| (*y, self.residual_cap_var(rfid, ntake + k))))
+                .collect();
+            let extra: Vec<(usize, Info)> = known
+                .iter()
+                .filter_map(|(v, i)| i.as_ref().map(|i| (inner[v], i.renamed(&|w| inner.get(&w).copied().unwrap_or(w)))))
+                .collect();
+            self.react_building.set(Some(rfid));
+            react.building_ntake.set(ntake + imports.len());
+            react.root.set(Some(fid));
+            react.grew.set(false);
+            react.branch_types.borrow_mut().clear();
+            react.made_elements.borrow_mut().clear();
+            react.element_configs.borrow_mut().clear();
+            let made = self.make_model_body_fn(fid, rfid, forms, react.model[RENDER_ITEM], self.root_self_var(rfid), &[], &extra, imports.len());
+            if made {
+                react.item_imports.borrow_mut().insert(rfid, imports.iter().map(|y| RExpr::Var(*y)).collect());
+            }
+            if made && react.grew.get() {
+                continue;
+            }
+            if made {
+                self.react_note_branch_roots(rfid, forms, captured, heap);
+                let mut rfs = self.residual_fns.borrow_mut();
+                self.react_share_elements(&mut rfs[rfid].body);
+                self.react_settle_mapped(rfid, &mut rfs[rfid].body);
+            } else if env_flag!("REACT_DEBUG") {
+                eprintln!("[REACT] item version of {}: refused (its model body was not made)", self.names[fid]);
+            }
+            break made.then_some(rfid);
+        };
+        self.react_building.set(saved_building);
+        react.root.set(saved_root);
+        react.grew.set(saved_grew);
+        react.building_ntake.set(saved_ntake);
+        *react.branch_types.borrow_mut() = saved_types;
+        *react.made_elements.borrow_mut() = saved_made;
+        *react.element_configs.borrow_mut() = saved_configs;
+        *react.tracked.borrow_mut() = saved_tracked;
+        react.item_memo.borrow_mut().insert(key, made);
+        made
+    }
+
+    /// After a body (`rfid`) was made: each list made in it that React
+    /// renders as children there (`MAP_NOW`) is made with its callback's
+    /// item version, `method === Array.prototype.map ? method.call(recv,
+    /// item) : method.call(recv, plain)`, when nothing else reads the list;
+    /// else the list stands where it was rendered, as made.
+    fn react_settle_mapped(&self, rfid: usize, body: &mut crate::residual::Program<Op, Cond>) {
+        let Some(react) = &self.react else { return };
+        let uses: Vec<(usize, usize)> = {
+            let mut all = react.mapped_uses.borrow_mut();
+            let mine = all.iter().filter(|(b, _, _)| *b == rfid).map(|(_, m, m2)| (*m, *m2)).collect();
+            all.retain(|(b, _, _)| *b != rfid);
+            mine
+        };
+        if uses.is_empty() {
+            return;
+        }
+        let counts = crate::inline::use_counts(body);
+        let mut back: HashMap<usize, usize> = HashMap::new();
+        for (m, m2) in uses {
+            if counts.get(&m2).copied().unwrap_or(0) == 0 || back.contains_key(&m2) {
+                continue;
+            }
+            let list = react.mapped.borrow()[&m].clone();
+            let mut rewritten = false;
+            if counts.get(&m).copied().unwrap_or(0) == 0 {
+                let call = |f: &RExpr| RExpr::Call(Box::new(RExpr::Get(Box::new(list.method.clone()), "call".into())), vec![list.recv.clone(), f.clone()]);
+                let builtin = RExpr::Get(Box::new(RExpr::Get(Box::new(RExpr::Global("Array".into())), "prototype".into())), "map".into());
+                let made = RExpr::Opaque("?:".into(), vec![RExpr::Bin(Bop::Eq, Box::new(list.method.clone()), Box::new(builtin)), call(&list.item), call(&list.plain)]);
+                for b in &mut body.blocks {
+                    for op in &mut b.ops {
+                        if matches!(op, Op::Eval { dst, .. } if *dst == m) {
+                            *op = Op::Eval { dst: m2, expr: made.clone() };
+                            rewritten = true;
+                        }
+                    }
+                }
+            }
+            if !rewritten {
+                back.insert(m2, m);
+            }
+        }
+        if !back.is_empty() {
+            crate::inline::rename_vars_in(body, &|v| back.get(&v).copied().unwrap_or(v));
+        }
+    }
+
     /// The element (`kind`) of a root's body just materialized into `dst`,
     /// after the ops `pre` (its config made among them): noted for
     /// `react_share_elements`.
@@ -2883,7 +3211,7 @@ impl Js {
             react.branch_types.borrow_mut().clear();
             react.made_elements.borrow_mut().clear();
             react.element_configs.borrow_mut().clear();
-            let made = self.make_model_body_fn(fid, rfid, forms, render, self.root_self_var(rfid), &param_facts);
+            let made = self.make_model_body_fn(fid, rfid, forms, render, self.root_self_var(rfid), &param_facts, &[], 0);
             self.react_building.set(None);
             react.root.set(None);
             if made && react.grew.get() {
@@ -2903,6 +3231,7 @@ impl Js {
             {
                 let mut rfs = self.residual_fns.borrow_mut();
                 self.react_share_elements(&mut rfs[rfid].body);
+                self.react_settle_mapped(rfid, &mut rfs[rfid].body);
             }
             // (A class's: a function component standing for it.)
             if class_root {

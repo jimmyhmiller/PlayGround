@@ -273,6 +273,28 @@ fn rename_in(e: &mut RExpr, f: &dyn Fn(usize) -> usize) {
     }
 }
 
+/// `prog` with each variable `v` it reads replaced by `f(v)` (anywhere,
+/// nested programs included).
+pub fn rename_vars_in(prog: &mut Program<Op, Cond>, f: &dyn Fn(usize) -> usize) {
+    for b in &mut prog.blocks {
+        for op in &mut b.ops {
+            if let Op::Try { body, catch_body, finally_body, .. } = op {
+                rename_vars_in(body, f);
+                rename_vars_in(catch_body, f);
+                if let Some(fb) = finally_body {
+                    rename_vars_in(fb, f);
+                }
+            }
+            for e in op_exprs_mut(op) {
+                rename_in(e, f);
+            }
+        }
+        if let Terminator::Cond { cond: Cond::Falsy(e), .. } = &mut b.term {
+            rename_in(e, f);
+        }
+    }
+}
+
 /// The uses of each variable `prog` reads (anywhere, nested programs
 /// included).
 pub fn use_counts(prog: &Program<Op, Cond>) -> HashMap<usize, usize> {

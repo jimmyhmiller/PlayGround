@@ -26,6 +26,26 @@ function __pe_react_render1(props) {
   return __pe_react_is_static(tree) ? __pe_react_reconcile(tree, 0, null) : tree;
 }
 
+// A callback `Array.prototype.map` calls, of a list React renders as
+// children (see the engine's `react_map_call`): the callback called as
+// `map` calls it, what it returned rendered in place as the item at
+// `index` (no Provider above it known).
+function __pe_react_render_item(item, index, array) {
+  "use strict";
+  var node = __pe_react_root(item, index, array);
+  return __pe_react_is_static(node) ? __pe_react_reconcile(node, index, null) : node;
+}
+
+function __pe_react_is_mapped(node) {
+  "use strict";
+  return false;
+}
+
+function __pe_react_map_now(node) {
+  "use strict";
+  throw new Error("__pe_react_map_now runs only as the specializer's");
+}
+
 // A class's `render` (`this` the instance React renders).
 function __pe_react_render_method() {
   "use strict";
@@ -45,6 +65,10 @@ function __pe_react_render_method() {
 // own (see `__pe_react_keyed`).
 function __pe_react_reconcile(node, slot, env, unkeyed) {
   "use strict";
+  // (A list `Array.prototype.map` made of a callback with an item version:
+  // React renders it here, each item as the callback's item version renders
+  // it, see the engine's `react_map_call`.)
+  if (__pe_react_is_mapped(node)) return __pe_react_map_now(node);
   // (A choice of two: each side rendered on the path its condition takes.)
   if (__pe_react_is_choice(node)) {
     var same = __pe_react_same_component(node);

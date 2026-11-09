@@ -820,6 +820,69 @@ impl Info {
         }
     }
 
+    /// Every variable this names (its cases' conditions, constants, known
+    /// and frozen properties, and what it knows of a function: captures,
+    /// methods, statics, parent).
+    pub fn vars(&self, out: &mut Vec<usize>) {
+        let mut e = |x: &RExpr| crate::coalesce::rexpr_vars(x, out);
+        if let Some(x) = &self.eq {
+            e(x);
+        }
+        self.ne.iter().for_each(&mut e);
+        for (_, x) in &self.fixed {
+            e(x);
+        }
+        if let Some(c) = &self.cases {
+            e(&c.0);
+        }
+        if let Some(kf) = &self.callee {
+            let known = kf.caps.iter().map(|c| &c.value).chain(kf.methods.iter().map(|(_, m)| m)).chain(kf.statics.iter().map(|(_, m)| m));
+            for k in known {
+                match k {
+                    KnownVal::Expr(x) => e(x),
+                    KnownVal::Handle(_, statics, x) => {
+                        e(x);
+                        statics.iter().for_each(&mut e);
+                    }
+                }
+            }
+            if let Some(p) = &kf.object.parent {
+                e(p);
+            }
+        }
+        if let Some(c) = &self.cases {
+            c.1.vars(out);
+            c.2.vars(out);
+        }
+        for (_, pi) in &self.props {
+            pi.vars(out);
+        }
+    }
+
+    /// This with each variable `v` it names replaced by `f(v)`.
+    pub fn renamed(&self, f: &dyn Fn(usize) -> usize) -> Info {
+        let r = |x: &RExpr| crate::inline::rename_vars(x, f);
+        let rk = |k: &KnownVal| match k {
+            KnownVal::Expr(x) => KnownVal::Expr(r(x)),
+            KnownVal::Handle(kind, statics, x) => KnownVal::Handle(kind.clone(), statics.iter().map(r).collect(), r(x)),
+        };
+        let mut i = self.clone();
+        i.eq = self.eq.as_ref().map(r);
+        i.ne = self.ne.iter().map(r).collect();
+        i.fixed = self.fixed.iter().map(|(k, x)| (k.clone(), r(x))).collect();
+        i.cases = self.cases.as_ref().map(|c| Box::new((r(&c.0), c.1.renamed(f), c.2.renamed(f))));
+        i.props = self.props.iter().map(|(k, pi)| (k.clone(), pi.renamed(f))).collect();
+        i.callee = self.callee.as_ref().map(|kf| {
+            let mut k = (**kf).clone();
+            k.caps = kf.caps.iter().map(|c| KnownCap { cell: c.cell, value: rk(&c.value) }).collect();
+            k.methods = kf.methods.iter().map(|(n, m)| (n.clone(), rk(m))).collect();
+            k.statics = kf.statics.iter().map(|(n, m)| (n.clone(), rk(m))).collect();
+            k.object.parent = kf.object.parent.as_ref().map(r);
+            std::rc::Rc::new(k)
+        });
+        i
+    }
+
     /// The variables the values of the object's known and frozen
     /// properties name (a property known to hold a residual binding's
     /// value: see `Js::object_assign_info`).
