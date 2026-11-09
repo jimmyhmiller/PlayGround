@@ -380,6 +380,8 @@ mod tests {
         is("-Infinity", f64::NEG_INFINITY);
         is("-0", -0.0);
         nan("abc");
+        nan("\u{200c}");
+        nan("😀");
         nan("1e");
         nan(".");
         nan("0x");

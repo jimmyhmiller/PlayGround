@@ -482,6 +482,25 @@ pub fn info_of(e: &RExpr, lookup: Lookup, typed_fns: &[&str]) -> Info {
     if let Some(i) = Info::of_const(e) {
         return i;
     }
+    // A property the object's facts know (a known or frozen one): what is
+    // known of it.
+    let property = match e {
+        RExpr::Get(base, key) | RExpr::OwnMember { obj: base, key, .. } => Some((&**base, key.as_str())),
+        RExpr::Index(base, key) => match &**key {
+            RExpr::Str(key) => Some((&**base, key.as_str())),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((base, key)) = property {
+        let object = info_of(base, lookup, typed_fns);
+        if let Some((_, field)) = object.props.iter().find(|(name, _)| name == key) {
+            return field.clone();
+        }
+        if let Some((_, value)) = object.fixed.iter().find(|(name, _)| name == key) {
+            return info_of(value, lookup, typed_fns);
+        }
+    }
     match e {
         RExpr::Var(v) => lookup(*v).unwrap_or_else(Info::top),
         RExpr::Bin(op, a, b) => {
@@ -533,6 +552,14 @@ pub fn info_of(e: &RExpr, lookup: Lookup, typed_fns: &[&str]) -> Info {
             opaque_info(op, &infos)
         }
         RExpr::Call(c, args) => {
+            // (The runtime helpers that make an object, `runtime.js`.)
+            if args.len() == 1 {
+                match &**c {
+                    RExpr::Global(g) if g == "__pe_objectCreate" => return Info { types: T_OBJ, truthy: Some(true), ..Info::top() },
+                    RExpr::Global(g) if g == "__pe_constructorPrototype" => return Info { types: T_OBJ | T_FUNC, truthy: Some(true), ..Info::top() },
+                    _ => {}
+                }
+            }
             if let (RExpr::Global(g), Some(RExpr::Str(t))) = (&**c, args.first()) {
                 if typed_fns.contains(&g.as_str()) {
                     if let Some(mask) = declared_type_mask(t) {
@@ -658,6 +685,8 @@ fn bin_info(op: Bop, a: &Info, b: &Info) -> Info {
 fn opaque_info(op: &str, xs: &[Info]) -> Info {
     match (op, xs) {
         ("typeof", _) => Info { truthy: Some(true), ..Info::of_types(T_STR) },
+        // (Unary `+`: ToNumber, which throws for a BigInt.)
+        ("+", [_]) => Info::of_types(T_NUM),
         ("!", [a]) => {
             let mut i = Info::of_types(T_BOOL);
             if let Some(t) = a.truthiness() {
@@ -848,14 +877,33 @@ impl Info {
     /// Whether this info's `cases` name variable `v` (they describe its
     /// value at the time: once `v` is assigned they no longer hold).
     pub fn mentions(&self, v: usize) -> bool {
-        match &self.cases {
-            Some(c) => {
-                let mut vs = Vec::new();
-                crate::coalesce::rexpr_vars(&c.0, &mut vs);
-                vs.contains(&v) || c.1.mentions(v) || c.2.mentions(v)
-            }
-            None => false,
-        }
+        let expression = |e: &RExpr| {
+            let mut vars = Vec::new();
+            crate::coalesce::rexpr_vars(e, &mut vars);
+            vars.contains(&v)
+        };
+        let known = |value: &KnownVal| {
+            let mut vars = Vec::new();
+            value.vars(&mut vars);
+            vars.contains(&v)
+        };
+        // (What it equals or not, its frozen and known properties, and what
+        // it knows of a function, as much as its cases.)
+        self.eq.iter().chain(self.ne.iter()).any(&expression)
+            || self.fixed.iter().any(|(_, e)| expression(e))
+            || self.props.iter().any(|(_, i)| i.mentions(v))
+            || self.cases.as_ref().is_some_and(|c| expression(&c.0) || c.1.mentions(v) || c.2.mentions(v))
+            || self.callee.as_ref().is_some_and(|f| {
+                f.caps.iter().any(|c| known(&c.value))
+                    || f.methods.iter().any(|(_, m)| known(m))
+                    || f.statics.iter().any(|(_, m)| known(m))
+                    || f.object.parent.as_ref().is_some_and(&expression)
+                    || f.object.props.iter().any(|(_, p)| match p {
+                        Some(FnObjectValue::Prim(e)) => expression(e),
+                        Some(FnObjectValue::Record(fields)) => fields.iter().any(|(_, e)| expression(e)),
+                        None => false,
+                    })
+            })
     }
 
     /// Every variable this names (its cases' conditions, constants, known

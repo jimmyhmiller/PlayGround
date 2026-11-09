@@ -6420,7 +6420,31 @@ impl Js {
     /// object whose `valueOf` throws). (Outside a try such a throw propagates
     /// from the residual expression as it would from the original.)
     fn throws_in(&self, s: &State, e: &RExpr) -> bool {
-        self.throws(e) || (!s.handlers.is_empty() && self.converts_unknown_in(s, e))
+        (self.throws(e) && !self.pure_data_read(s, e)) || (!s.handlers.is_empty() && self.converts_unknown_in(s, e))
+    }
+
+    /// Is `e` a read of a data property the path knows an object variable
+    /// has (its facts' known or frozen properties)? That runs no code and
+    /// cannot throw. (Only of a variable: what is known of the result says
+    /// nothing of an expression that made the object.)
+    fn pure_data_read(&self, s: &State, e: &RExpr) -> bool {
+        if self.facts_off {
+            return false;
+        }
+        let (base, key) = match e {
+            RExpr::Get(base, key) => (&**base, key.as_str()),
+            RExpr::Index(base, key) => match &**key {
+                RExpr::Str(key) => (&**base, key.as_str()),
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let RExpr::Var(var) = base else { return false };
+        s.facts.get(var).is_some_and(|info| {
+            info.types != 0
+                && info.types & !(crate::facts::T_OBJ | crate::facts::T_FUNC) == 0
+                && (info.props.iter().any(|(k, _)| k == key) || info.fixed.iter().any(|(k, _)| k == key))
+        })
     }
 
     /// `may_throw`, knowing the built-ins assumed unmodified: reading a
@@ -13599,7 +13623,7 @@ impl Js {
     fn keep_effects(&self, s: &mut State, operands: &[&Abs], pc: usize, out: &mut Vec<Op>) {
         for v in operands {
             if let Abs::Dyn(e) = v {
-                if self.throws(e) || self.converts_unknown_in(s, e) {
+                if (self.throws(e) && !self.pure_data_read(s, e)) || self.converts_unknown_in(s, e) {
                     self.forbid_residual_in_try(s, "a discarded may-throw expression");
                     out.push(Op::Eval { dst: self.discard_var(pc), expr: e.clone() });
                 }
@@ -18134,26 +18158,32 @@ impl Js {
         if !forgotten.is_empty() {
             self.forget_fns(&mut g, &forgotten, out);
         }
+        self.merge_global_facts(seen, &mut g, out);
+        self.merge_facts(seen, &mut g, &out[n0..]);
+        g.gc();
+        g
+    }
+
+    /// Keep the tracked globals `seen` and `g` agree on; write out (if
+    /// dirty) and forget the others (at a forward join).
+    fn merge_global_facts(&self, seen: &State, g: &mut State, out: &mut Vec<Op>) {
         let names: Vec<String> = g.globals.keys().cloned().collect();
         for name in names {
             let (v, dirty) = g.globals.get(&name).cloned().unwrap();
             match seen.globals.get(&name) {
                 Some((sv, sdirty)) if *sv == v => {
                     if dirty && !sdirty {
-                        self.write_global(&mut g, &name, out);
+                        self.write_global(g, &name, out);
                     }
                 }
                 _ => {
                     if dirty {
-                        self.write_global(&mut g, &name, out);
+                        self.write_global(g, &name, out);
                     }
                     g.globals.remove(&name);
                 }
             }
         }
-        self.merge_facts(seen, &mut g, &out[n0..]);
-        g.gc();
-        g
     }
 
     /// Write every dirty tracked global out at runtime (in assignment order of
