@@ -17857,9 +17857,13 @@ impl Js {
         } else {
             s.facts.iter().filter(|(_, i)| i.callee.as_ref().is_some_and(|k| matches!(self.fn_kinds[k.fid], FnKind::ClassCtor { .. }))).map(|(v, _)| *v).collect()
         };
+        // (Nor what a host model's module exports, which its contract keeps:
+        // `React.Fragment`, see `react_module_values`.)
+        let modules = self.react_module_values(s);
         self.freeze_readers(s, pc, out, &|e| {
             matches!(e, RExpr::Get(..) | RExpr::Index(..) | RExpr::Global(..))
                 && !builtin_path(self, e)
+                && !matches!(e, RExpr::Get(b, _) if modules.contains(b))
                 && !matches!(e, RExpr::Global(g) if (g == "globalThis" && self.pristine("globalThis")) || g == "new.target")
                 && !matches!(e, RExpr::Get(c, k) if k == "prototype" && matches!(&**c, RExpr::Var(v) if classes.contains(v)))
         });

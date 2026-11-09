@@ -92,6 +92,27 @@ pub(super) fn handle_value(data: &BData) -> RExpr {
     }
 }
 
+impl Js {
+    /// The runtime values of the React modules the state holds handles of:
+    /// what such a module exports never changes (React's contract), so a
+    /// read of it needs no snapshot before code runs.
+    pub(super) fn react_module_values(&self, s: &State) -> Vec<RExpr> {
+        if self.react.is_none() {
+            return Vec::new();
+        }
+        let mut vals: Vec<RExpr> = s
+            .heap
+            .iter()
+            .filter_map(|(_, o)| match o {
+                HeapObj::Builtin { kind, data } if kind == MODULE => Some(module_value(data)),
+                _ => None,
+            })
+            .collect();
+        vals.dedup();
+        vals
+    }
+}
+
 /// The model functions of `react_model.js`, by name.
 const RENDER: &str = "__pe_react_render";
 const RENDER1: &str = "__pe_react_render1";
@@ -3030,10 +3051,13 @@ impl Js {
     /// else the list stands where it was rendered, as made.
     fn react_settle_mapped(&self, rfid: usize, body: &mut crate::residual::Program<Op, Cond>) {
         let Some(react) = &self.react else { return };
+        // (Each list once: React may render one where two paths meet.)
         let uses: Vec<(usize, usize)> = {
             let mut all = react.mapped_uses.borrow_mut();
-            let mine = all.iter().filter(|(b, _, _)| *b == rfid).map(|(_, m, m2)| (*m, *m2)).collect();
+            let mut mine: Vec<(usize, usize)> = all.iter().filter(|(b, _, _)| *b == rfid).map(|(_, m, m2)| (*m, *m2)).collect();
             all.retain(|(b, _, _)| *b != rfid);
+            mine.sort_unstable();
+            mine.dedup();
             mine
         };
         if uses.is_empty() {
