@@ -1748,6 +1748,12 @@ struct Frame {
     /// pc moves on as it runs, and comes back to one only by a jump, which
     /// clears it. Not part of the frame's identity.
     cleared_at: usize,
+    /// How many times each static loop of this activation (by its head's
+    /// pc) went around in the block it runs in (see `jump_to`), up to
+    /// `STATIC_UNROLL_INLINE`. The activation's own: blocks run interleaved,
+    /// so a count kept apart from the state would mix activations. Not part
+    /// of the frame's identity.
+    static_iters: Vec<(usize, u32)>,
 }
 
 /// `undefined`, shared (a frame's `new.target` and generator mostly are).
@@ -5869,6 +5875,7 @@ impl Js {
                 new_target: std::rc::Rc::new(Abs::Dyn(RExpr::Global("new.target".to_string()))),
                 generator: rc_undef(),
                 cleared_at: usize::MAX,
+                static_iters: Vec::new(),
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -6094,6 +6101,7 @@ impl Js {
                 new_target: rc_undef(),
                 generator: rc_undef(),
                 cleared_at: usize::MAX,
+                static_iters: Vec::new(),
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -6529,6 +6537,7 @@ impl Js {
                 new_target: rc_undef(),
                 generator: rc_undef(),
                 cleared_at: usize::MAX,
+                static_iters: Vec::new(),
             }],
             heap: Heap::new(),
             next_addr: 0,
@@ -7185,6 +7194,11 @@ fn closure_chain_standard(heap: &Heap, addr: usize) -> bool {
     }
     panic!("prototype chain too long (a cycle?)")
 }
+
+/// How many times one static loop of an activation goes around in its
+/// block before blocks are made per iteration again, for the engine's
+/// unroll backstop (its `UNROLL_BOUND`).
+const STATIC_UNROLL_INLINE: usize = 5_000;
 
 /// (`MEM_DEBUG`: the process's peak resident size, from `getrusage`.)
 #[repr(C)]
@@ -8155,6 +8169,72 @@ fn is_function_own_or_proto_member(k: &str) -> bool {
 /// The string-keyed members of the standard `Symbol` constructor: its own
 /// (the well-known symbols, `for`, `keyFor`, ...) and those it inherits
 /// from `Function.prototype` and `Object.prototype`.
+/// Is `g.m` a static method of a standard namespace that does not use its
+/// `this` (so `g.m.call(t, ...)` is `g.m(...)`)? (`Array.from`/`of` and
+/// `Promise`'s statics construct `this`, so they are not.)
+fn static_method_ignores_this(g: &str, m: &str) -> bool {
+    match g {
+        "Object" | "Math" | "JSON" | "Reflect" | "Number" | "String" => standard_static_method(g, m),
+        "Array" => m == "isArray",
+        _ => false,
+    }
+}
+
+/// Is `g.m` a static method of a standard global (one every current engine
+/// has)?
+fn standard_static_method(g: &str, m: &str) -> bool {
+    let ms: &[&str] = match g {
+        "Object" => &[
+            "assign", "create", "defineProperties", "defineProperty", "entries", "freeze", "fromEntries",
+            "getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames",
+            "getOwnPropertySymbols", "getPrototypeOf", "hasOwn", "is", "isExtensible", "isFrozen", "isSealed",
+            "keys", "preventExtensions", "seal", "setPrototypeOf", "values",
+        ],
+        "Math" => &[
+            "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh", "cbrt", "ceil", "clz32", "cos",
+            "cosh", "exp", "expm1", "floor", "fround", "hypot", "imul", "log", "log10", "log1p", "log2", "max",
+            "min", "pow", "random", "round", "sign", "sin", "sinh", "sqrt", "tan", "tanh", "trunc",
+        ],
+        "JSON" => &["parse", "stringify"],
+        "Reflect" => &[
+            "apply", "construct", "defineProperty", "deleteProperty", "get", "getOwnPropertyDescriptor",
+            "getPrototypeOf", "has", "isExtensible", "ownKeys", "preventExtensions", "set", "setPrototypeOf",
+        ],
+        "Number" => &["isFinite", "isInteger", "isNaN", "isSafeInteger", "parseFloat", "parseInt"],
+        "String" => &["fromCharCode", "fromCodePoint", "raw"],
+        "Array" => &["from", "isArray", "of"],
+        "Promise" => &["all", "allSettled", "any", "race", "reject", "resolve"],
+        "Symbol" => &["for", "keyFor"],
+        _ => &[],
+    };
+    ms.contains(&m)
+}
+
+/// The value of a constant data property of the standard `Math` or `Number`
+/// (each non-writable and non-configurable).
+fn builtin_constant(global: &str, k: &str) -> Option<f64> {
+    use std::f64::consts;
+    Some(match (global, k) {
+        ("Math", "E") => consts::E,
+        ("Math", "LN10") => consts::LN_10,
+        ("Math", "LN2") => consts::LN_2,
+        ("Math", "LOG10E") => consts::LOG10_E,
+        ("Math", "LOG2E") => consts::LOG2_E,
+        ("Math", "PI") => consts::PI,
+        ("Math", "SQRT1_2") => consts::FRAC_1_SQRT_2,
+        ("Math", "SQRT2") => consts::SQRT_2,
+        ("Number", "EPSILON") => f64::EPSILON,
+        ("Number", "MAX_SAFE_INTEGER") => 9007199254740991.0,
+        ("Number", "MIN_SAFE_INTEGER") => -9007199254740991.0,
+        ("Number", "MAX_VALUE") => f64::MAX,
+        ("Number", "MIN_VALUE") => 5e-324,
+        ("Number", "NaN") => f64::NAN,
+        ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
+        ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
+        _ => return None,
+    })
+}
+
 fn is_symbol_ctor_member(k: &str) -> bool {
     matches!(
         k,
@@ -8861,8 +8941,16 @@ impl Js {
                     s.escaped.len(),
                     s.globals.len()
                 );
+                if self.spec_blocks.get() % 2000 == 0 {
+                    let h = self.block_hist.borrow();
+                    let mut v: Vec<_> = h.iter().collect();
+                    v.sort_by(|a, b| b.1.cmp(a.1));
+                    for ((f, pc), n) in v.iter().take(10) {
+                        eprintln!("[MEM]   {n:>6} blocks at {}:pc{} {:?}", self.names[*f], pc, self.code.get(*pc));
+                    }
+                }
             }
-            if env_flag!("BUDGET_DEBUG") {
+            if env_flag!("BUDGET_DEBUG") || env_flag!("MEM_DEBUG") {
                 *self.block_hist.borrow_mut().entry((s.top().func, s.top().pc)).or_insert(0) += 1;
             }
             let accum = self.spec_weight.get() + s.weight();
@@ -9383,6 +9471,15 @@ impl Js {
                 // (`Symbol.metadata`, a proposal's): `undefined`.
                 if matches!(&o, Abs::Dyn(RExpr::Global(g)) if g == "Symbol") && self.pristine("Symbol") && !is_symbol_ctor_member(k) {
                     return self.push(s, Abs::Undef);
+                }
+                // A constant of the standard `Math` or `Number` (`Math.PI`,
+                // `Number.EPSILON`: non-writable, non-configurable).
+                if let Abs::Dyn(RExpr::Global(g)) = &o {
+                    if let Some(n) = builtin_constant(g, k) {
+                        if self.pristine(g) {
+                            return self.push(s, Abs::Num(JsNum(n)));
+                        }
+                    }
                 }
                 // A well-known symbol's `description` (`Symbol.iterator`).
                 if k == "description" && self.well_known_symbol(&o).is_some() {
@@ -10994,6 +11091,14 @@ impl Js {
                     }
                 }
                 if op == "typeof" && operands.len() == 1 {
+                    // A static method of a standard global (`Object.freeze`).
+                    if let Abs::Dyn(RExpr::Get(g, m)) = &operands[0] {
+                        if let RExpr::Global(g) = &**g {
+                            if standard_static_method(g, m) && self.pristine(g) {
+                                return self.push(s, Abs::Str("function".into()));
+                            }
+                        }
+                    }
                     if let Abs::Ref(a) = &operands[0] {
                         // (A proxy's is its target's.)
                         let mut a = *a;
@@ -15931,6 +16036,35 @@ impl Js {
                 }
             }
         }
+        // `Object.freeze.call(t, o)` / `.apply(t, [o])` (how a callback such
+        // as `forEach(Object.freeze)` is invoked), for a static method of a
+        // standard namespace that ignores its `this`: the method's call.
+        if let Abs::Dyn(RExpr::Get(f, m)) = &callee {
+            if let (RExpr::Get(g, sm), "call" | "apply") = (&**f, m.as_str()) {
+                if let RExpr::Global(g) = &**g {
+                    if static_method_ignores_this(g, sm) && self.pristine(g) && self.pristine("Function") {
+                        let list: Option<Vec<Abs>> = match m.as_str() {
+                            "call" => Some(args.iter().skip(1).cloned().collect()),
+                            _ => match args.get(1) {
+                                None | Some(Abs::Undef) | Some(Abs::Null) => Some(vec![]),
+                                Some(Abs::Ref(a)) => match &s.heap[a] {
+                                    HeapObj::Array(xs) if xs.holes.is_empty() => Some(xs.elems.clone()),
+                                    _ => None,
+                                },
+                                _ => None,
+                            },
+                        };
+                        let droppable = |a: &Abs| !matches!(a, Abs::Dyn(e) if self.throws(e));
+                        if let Some(list) = list.filter(|_| args.first().is_none_or(droppable)) {
+                            let n = list.len();
+                            s.top_mut().ostack.push(Abs::Dyn((**f).clone()));
+                            s.top_mut().ostack.extend(list);
+                            return self.do_call(s, n, pc, out, Abs::Undef, ret, Abs::Undef);
+                        }
+                    }
+                }
+            }
+        }
         // `String.call(t, v)` / `String.apply(t, [v])` (how a callback such
         // as `map(String)` is invoked): the conversion of the arguments.
         if let Abs::Dyn(RExpr::Get(f, m)) = &callee {
@@ -16440,6 +16574,7 @@ impl Js {
                 new_target: rc_undef(),
                 generator: rc_undef(),
                 cleared_at: usize::MAX,
+                static_iters: Vec::new(),
             };
             let g = s.alloc(HeapObj::Generator { frame: Some(Box::new(frame)), state: GEN_START, func: fid });
             self.creation_pc.borrow_mut().insert(g, pc);
@@ -16460,6 +16595,7 @@ impl Js {
             new_target: std::rc::Rc::new(new_target),
             generator: rc_undef(),
             cleared_at: usize::MAX,
+            static_iters: Vec::new(),
         });
         Step::Continue
     }
@@ -16705,7 +16841,7 @@ impl Js {
             // object (whose own properties are what it has: no arguments
             // object's mapped elements); `isFrozen` / `isSealed` /
             // `isExtensible` of one.
-            ("Object", m @ ("freeze" | "seal" | "preventExtensions" | "isFrozen" | "isSealed" | "isExtensible")) if args.len() == 1 => {
+            ("Object", m @ ("freeze" | "seal" | "preventExtensions" | "isFrozen" | "isSealed" | "isExtensible")) if !args.is_empty() => {
                 let Abs::Ref(o) = arg(0) else {
                     // (Of a primitive: it, or what it is.)
                     return match (m, arg(0)) {
@@ -21107,6 +21243,86 @@ impl Js {
             self.passed_leader.set(Some(target));
             return Step::Continue;
         }
+        // A back edge of a loop whose guards are all static, in such an
+        // activation: no earlier state at its head could fire the whistle
+        // (`whistle_class`) or tie (that would be a loop making no
+        // progress), so a block there would tie nothing either; the
+        // iteration goes on in this block. (A block per iteration
+        // canonicalized the whole state each time: with engine262's realm
+        // modeled, most of the time.) Past the engine's unroll bound per loop
+        // the blocks are made again, for its backstop. The loop's entry
+        // still makes a block at its head: should an iteration later branch
+        // dynamically, the whistle generalizes against the entry state (an
+        // iteration run before the head's first block is peeled off).
+        let static_loop = self.loop_head[target]
+            && target <= from
+            && !s.top().branched
+            && s.handlers.is_empty()
+            && !s.pending_joins.iter().any(|j| j.end == target)
+            && {
+                // (Judged at the loop's head.)
+                s.top_mut().pc = target;
+                let ok = self.whistle_class(s).is_some() && !self.dynamically_controlled(s);
+                s.top_mut().pc = from;
+                ok
+            };
+        if env_flag!("LOOP_DEBUG") && self.loop_head[target] && !static_loop {
+            s.top_mut().pc = target;
+            eprintln!(
+                "[LOOP] {}:pc{target} not inline: branched={} handlers={} join={} class={} dynamic={}",
+                self.names[s.top().func],
+                s.top().branched,
+                s.handlers.len(),
+                s.pending_joins.iter().any(|j| j.end == target),
+                self.whistle_class(s).is_some(),
+                self.dynamically_controlled(s)
+            );
+            s.top_mut().pc = from;
+        }
+        if static_loop {
+            let iters = &mut s.top_mut().static_iters;
+            let n = match iters.iter_mut().find(|(h, _)| *h == target) {
+                Some((_, n)) => {
+                    *n += 1;
+                    *n as usize
+                }
+                None => {
+                    iters.push((target, 1));
+                    1
+                }
+            };
+            if env_flag!("LOOP_DEBUG") && (n <= 3 || n % 500 == 0) {
+                eprintln!(
+                    "[LOOPN] {} {from}->{target} n={n} locals={:?} depth={}",
+                    self.names[s.top().func],
+                    s.top().locals.iter().map(|l| match l { Abs::Num(n) => format!("{}", n.0), Abs::Ref(a) => format!("@{a}"), Abs::Dyn(_) => "D".into(), _ => "_".into() }).collect::<Vec<_>>(),
+                    s.frames.len()
+                );
+            }
+            if n <= STATIC_UNROLL_INLINE {
+                s.top_mut().pc = target;
+                prune_joins(s);
+                self.clear_dead_moved(s);
+                self.passed_leader.set(Some(target));
+                if n % 64 == 0 {
+                    s.gc();
+                }
+                return Step::Continue;
+            }
+        }
+        if env_flag!("BLOCK_DEBUG") && (self.names[s.top().func].starts_with("__pe_Array") || env_flag!("BLOCK_DEBUG_ALL")) {
+            eprintln!(
+                "[BLOCK] {} {from}->{target} n={:?} locals={:?} head={} branched={} joins={:?} handlers={} frames={}",
+                self.names[s.top().func],
+                s.top().static_iters.iter().find(|(h, _)| *h == target).map(|(_, n)| *n),
+                s.top().locals.iter().map(|l| match l { Abs::Num(n) => format!("{}", n.0), Abs::Ref(a) => format!("@{a}"), Abs::Dyn(_) => "D".into(), _ => "_".into() }).collect::<Vec<_>>(),
+                self.loop_head[target],
+                s.top().branched,
+                s.pending_joins.iter().map(|j| j.end).collect::<Vec<_>>(),
+                s.handlers.len(),
+                s.frames.iter().map(|f| self.names[f.func].to_string()).collect::<Vec<_>>().join(">")
+            );
+        }
         let mut ns = s.clone();
         ns.top_mut().pc = target;
         prune_joins(&mut ns);
@@ -22477,6 +22693,7 @@ fn canonicalize_state(s: &State) -> State {
             new_target: if remap(&f.new_target) == *f.new_target { f.new_target.clone() } else { std::rc::Rc::new(remap(&f.new_target)) },
             generator: if remap(&f.generator) == *f.generator { f.generator.clone() } else { std::rc::Rc::new(remap(&f.generator)) },
             cleared_at: f.cleared_at,
+            static_iters: f.static_iters.clone(),
         })
         .collect();
     State {
