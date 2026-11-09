@@ -59,6 +59,7 @@ use super::*;
 pub(super) const MODULE: &str = "Module";
 pub(super) const ELEMENT: &str = "ReactElement";
 pub(super) const CREATE_ELEMENT: &str = "ReactCreateElement";
+pub(super) const CLONE_ELEMENT: &str = "ReactCloneElement";
 pub(super) const CREATE_CONTEXT: &str = "ReactCreateContext";
 /// `React.forwardRef` as read from React's module, and what its call made:
 /// a handle (`[render, runtime value]`, the function it was given a value
@@ -81,7 +82,7 @@ pub(super) fn is_handle(kind: &str) -> bool {
 /// when their inputs are known): `typeof` it is "function", and any other
 /// member of it is read at runtime.
 pub(super) fn is_callable_model(kind: &str) -> bool {
-    matches!(kind, CREATE_ELEMENT | CREATE_CONTEXT | FORWARD_REF_FN)
+    matches!(kind, CREATE_ELEMENT | CLONE_ELEMENT | CREATE_CONTEXT | FORWARD_REF_FN)
 }
 
 /// The runtime value a handle (`data`, see `is_handle`) is.
@@ -572,6 +573,10 @@ impl Js {
             let c = s.alloc(HeapObj::Builtin { kind: CREATE_CONTEXT.into(), data: vec![Abs::Ref(addr)].into() });
             return Abs::Ref(c);
         }
+        if k == "cloneElement" {
+            let c = s.alloc(HeapObj::Builtin { kind: CLONE_ELEMENT.into(), data: vec![Abs::Ref(addr)].into() });
+            return Abs::Ref(c);
+        }
         if k == "forwardRef" {
             let c = s.alloc(HeapObj::Builtin { kind: FORWARD_REF_FN.into(), data: vec![Abs::Ref(addr)].into() });
             return Abs::Ref(c);
@@ -699,6 +704,10 @@ impl Js {
                 let m = mat(&data[0]);
                 RExpr::Get(Box::new(m), "createElement".into())
             }
+            CLONE_ELEMENT => {
+                let m = mat(&data[0]);
+                RExpr::Get(Box::new(m), "cloneElement".into())
+            }
             ELEMENT => {
                 // `React.createElement(type, config, ...children)`: the
                 // config its props but `children`, with its key and ref.
@@ -797,6 +806,13 @@ impl Js {
                 let made = self.create_element(s, module, args, pc, out);
                 if made.is_none() && env_flag!("REACT_DEBUG") {
                     eprintln!("[REACT] createElement not modeled: {:?}", args.iter().map(|a| match a { Abs::Ref(x) => format!("ref {:?}", s.heap.get(x).map(|o| format!("{o:?}").chars().take(60).collect::<String>())), o => format!("{o:?}") }).collect::<Vec<_>>());
+                }
+                made?
+            }
+            HeapObj::Builtin { kind, .. } if kind == CLONE_ELEMENT => {
+                let made = self.clone_element(s, args, pc, out);
+                if made.is_none() && env_flag!("REACT_DEBUG") {
+                    eprintln!("[REACT] cloneElement not modeled: {args:?}");
                 }
                 made?
             }
@@ -1773,7 +1789,7 @@ impl Js {
     pub(super) fn pure_model_callee(&self, s: &State, callee: &Abs) -> bool {
         self.react.is_some()
             && self.react_building.get().is_some()
-            && matches!(callee, Abs::Ref(c) if matches!(s.heap.get(c), Some(HeapObj::Builtin { kind, .. }) if kind == CREATE_ELEMENT))
+            && matches!(callee, Abs::Ref(c) if matches!(s.heap.get(c), Some(HeapObj::Builtin { kind, .. }) if kind == CREATE_ELEMENT || kind == CLONE_ELEMENT))
     }
 
     /// What React's contract says a runtime call of `callee` returns: an
@@ -1783,7 +1799,7 @@ impl Js {
         self.react.as_ref()?;
         let Abs::Ref(c) = callee else { return None };
         match s.heap.get(c)? {
-            HeapObj::Builtin { kind, .. } if kind == CREATE_ELEMENT => Some(Info { types: crate::facts::T_OBJ, truthy: Some(true), ..Info::top() }),
+            HeapObj::Builtin { kind, .. } if kind == CREATE_ELEMENT || kind == CLONE_ELEMENT => Some(Info { types: crate::facts::T_OBJ, truthy: Some(true), ..Info::top() }),
             _ => None,
         }
     }
@@ -2351,6 +2367,119 @@ impl Js {
         let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
         let data = vec![module, ty, key, r, Abs::Ref(p), Abs::Bool(spread), Abs::Bool(props_known), Abs::Undef];
         Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: data.into() })))
+    }
+
+    /// `React.cloneElement(element, config, ...children)` of an element
+    /// whose props are known, as React makes it: those props, then each of
+    /// the config's own (its type's default where one is `undefined`), its
+    /// key and ref where the config's are defined, the children given;
+    /// `None` when what it makes is not known.
+    fn clone_element(&self, s: &mut State, args: &[Abs], pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
+        // (A config's runtime key, taken as `create_element` takes one.)
+        let runtime_key = match args.get(1) {
+            Some(Abs::Ref(c)) => match s.heap.get(c).and_then(|o| o.own("key")).map(|p| (p.attrs & ENUMERABLE != 0, p.val.clone())) {
+                Some((true, PVal::Data(Abs::Dyn(e)))) => Some((self.aux_var(64, pc, 1), e)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let made = self.clone_element_keyed(s, args, runtime_key.as_ref().map(|(k, _)| Abs::Dyn(RExpr::Var(*k))))?;
+        if let Some((k, e)) = runtime_key {
+            let coerced = RExpr::Bin(Bop::Add, Box::new(RExpr::Str(String::new())), Box::new(e.clone()));
+            self.emit_temp(s, k, RExpr::Opaque("?:".into(), vec![undefined_test(&e), RExpr::Undef, coerced]), pc, out);
+        }
+        Some(made)
+    }
+
+    fn clone_element_keyed(&self, s: &mut State, args: &[Abs], runtime_key: Option<Abs>) -> Option<Abs> {
+        let Some(Abs::Ref(e)) = args.first() else { return None };
+        let HeapObj::Builtin { kind, data } = s.heap.get(e).cloned()? else { return None };
+        if kind != ELEMENT || data.len() > E_CHILDREN || data[E_PROPS_KNOWN] != Abs::Bool(true) {
+            return None;
+        }
+        let Abs::Ref(p) = &data[E_PROPS] else { return None };
+        let HeapObj::Object { props: given, proto, class: ObjClass::Ordinary } = s.heap.get(p).cloned()? else { return None };
+        if proto != INTRINSIC_PROTO || given.iter().any(|q| !matches!(q.val, PVal::Data(_))) {
+            return None;
+        }
+        let mut props: Vec<Prop> = given.to_vec();
+        let (mut key, mut r) = (data[E_KEY].clone(), data[E_REF].clone());
+        // (Its type's `defaultProps`: a host component's none.)
+        let defaults: Option<Vec<(String, Abs)>> = match &data[E_TYPE] {
+            Abs::Str(_) => Some(Vec::new()),
+            t => self.plain_function(s, t).map(|(_, d)| d).or_else(|| self.simple_class(s, t).map(|c| c.defaults)),
+        };
+        let mut spread = data[E_SPREAD].clone();
+        match args.get(1).cloned().unwrap_or(Abs::Undef) {
+            Abs::Null | Abs::Undef => {}
+            Abs::Ref(c) => {
+                let HeapObj::Object { props: cp, proto, class: ObjClass::Ordinary } = s.heap.get(&c).cloned()? else { return None };
+                if proto != INTRINSIC_PROTO {
+                    return None;
+                }
+                for q in cp.iter() {
+                    let PVal::Data(v) = &q.val else { return None };
+                    if q.attrs & ENUMERABLE == 0 {
+                        continue;
+                    }
+                    let v = match q.key.as_str() {
+                        "key" => {
+                            match v {
+                                Abs::Undef => {}
+                                Abs::Str(_) => key = v.clone(),
+                                Abs::Num(n) => key = Abs::Str(n.to_js_string()),
+                                // (`undefined` for none: the element's then.)
+                                Abs::Dyn(_) => {
+                                    let k = runtime_key.clone().expect("a runtime key is taken first").to_rexpr();
+                                    key = Abs::Dyn(RExpr::Opaque("?:".into(), vec![undefined_test(&k), match &key {
+                                        Abs::Null => RExpr::Undef,
+                                        o => o.to_rexpr(),
+                                    }, k]));
+                                }
+                                _ => return None,
+                            }
+                            continue;
+                        }
+                        "ref" => {
+                            if *v != Abs::Undef {
+                                r = v.clone();
+                            }
+                            continue;
+                        }
+                        "__self" | "__source" => continue,
+                        k if *v == Abs::Undef => match &defaults {
+                            Some(d) => d.iter().find(|(n, _)| n == k).map(|(_, dv)| dv.clone()).unwrap_or(Abs::Undef),
+                            None => return None,
+                        },
+                        _ => v.clone(),
+                    };
+                    if q.key == "children" {
+                        spread = Abs::Bool(false);
+                    }
+                    match props.iter_mut().find(|x| x.key == q.key) {
+                        Some(x) => x.val = PVal::Data(v),
+                        None => props.push(Prop::data(q.key.clone(), v)),
+                    }
+                }
+            }
+            _ => return None,
+        }
+        let children = &args[args.len().min(2)..];
+        if !children.is_empty() {
+            let kids = if children.len() == 1 {
+                children[0].clone()
+            } else {
+                Abs::Ref(s.alloc(HeapObj::Array(ArrayObj { elems: children.iter().cloned().collect(), props: Vec::new(), holes: Default::default() })))
+            };
+            spread = Abs::Bool(children.len() > 1);
+            match props.iter_mut().find(|x| x.key == "children") {
+                Some(x) => x.val = PVal::Data(kids),
+                None => props.push(Prop::data("children".into(), kids)),
+            }
+        }
+        let p = s.alloc(HeapObj::Object { props, proto: INTRINSIC_PROTO, class: ObjClass::Ordinary });
+        let nd = vec![data[E_MODULE].clone(), data[E_TYPE].clone(), key, r, Abs::Ref(p), spread, Abs::Bool(true), Abs::Undef];
+        Some(Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() })))
     }
 
     /// `__pe_react_root(props, context)` in a root's model body: the root
