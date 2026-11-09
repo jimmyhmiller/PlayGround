@@ -1284,6 +1284,9 @@ impl<'a> IntoIterator for &'a BData {
 #[derive(Default)]
 pub struct FxHasher(u64);
 
+/// `FxHasher` for a `HashMap`/`HashSet`.
+type FxBuild = std::hash::BuildHasherDefault<FxHasher>;
+
 impl std::hash::Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
         for chunk in bytes.chunks(8) {
@@ -1429,55 +1432,89 @@ impl HeapObj {
     /// field generalization and freezing).
     fn children(&self) -> Vec<&Abs> {
         let mut out = Vec::new();
-        fn props<'a>(ps: &'a [Prop], out: &mut Vec<&'a Abs>) {
+        self.for_each_child(&mut |c| out.push(c));
+        out
+    }
+    /// `f` on each child value, in `children`'s order (without collecting
+    /// them: the collector walks every live object at each block boundary).
+    fn for_each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Abs)) {
+        fn props<'a>(ps: &'a [Prop], f: &mut dyn FnMut(&'a Abs)) {
             for p in ps {
                 match &p.val {
-                    PVal::Data(v) => out.push(v),
+                    PVal::Data(v) => f(v),
                     PVal::Accessor { get, set } => {
-                        out.push(get);
-                        out.push(set);
+                        f(get);
+                        f(set);
                     }
                 }
             }
         }
         match self {
             HeapObj::Object { props: ps, proto, private, .. } => {
-                props(ps, &mut out);
-                out.push(proto);
-                out.extend(private.iter().filter_map(|e| e.val.as_ref()));
+                props(ps, f);
+                f(proto);
+                private.iter().filter_map(|e| e.val.as_ref()).for_each(&mut *f);
             }
             HeapObj::Array(a) => {
-                out.extend(a.elems.iter());
-                props(&a.props, &mut out);
-                out.push(&a.proto);
+                a.elems.iter().for_each(&mut *f);
+                props(&a.props, f);
+                f(&a.proto);
             }
             HeapObj::Builtin { data: xs, ext, .. } => {
-                out.extend(xs.iter());
+                xs.iter().for_each(&mut *f);
                 if let Some(e) = ext {
-                    props(&e.props, &mut out);
-                    out.push(&e.proto);
+                    props(&e.props, f);
+                    f(&e.proto);
                 }
             }
             HeapObj::Closure { captured, props: ps, proto, .. } => {
-                out.extend(captured.iter());
-                props(ps, &mut out);
-                out.push(proto);
+                captured.iter().for_each(&mut *f);
+                props(ps, f);
+                f(proto);
             }
             HeapObj::Generator { frame, .. } => {
-                if let Some(f) = frame {
-                    out.extend(f.values());
+                if let Some(fr) = frame {
+                    fr.values().for_each(&mut *f);
                 }
             }
-            HeapObj::Choice { cond, a, b } => out.extend([cond, a, b]),
+            HeapObj::Choice { cond, a, b } => {
+                f(cond);
+                f(a);
+                f(b);
+            }
             HeapObj::Log { base, writes } => {
-                out.push(base);
+                f(base);
                 for (k, v) in writes {
-                    out.push(k);
-                    out.push(v);
+                    f(k);
+                    f(v);
                 }
             }
         }
-        out
+    }
+    /// Its residual-expression nodes (each value not a runtime one weighs
+    /// 1): what holding a copy of it costs, for `SPEC_WEIGHT_BUDGET`.
+    fn weight(&self) -> u64 {
+        match self {
+            HeapObj::Builtin { data, ext: None, .. } if !data.has_dyns() => data.len() as u64,
+            o => {
+                let mut w = 0;
+                o.for_each_child(&mut |c| w += abs_weight(c));
+                w
+            }
+        }
+    }
+    /// `f` on each heap address this object references directly.
+    fn for_each_child_ref(&self, f: &mut dyn FnMut(usize)) {
+        if let HeapObj::Builtin { data, ext: None, .. } = self {
+            if !data.has_refs() {
+                return;
+            }
+        }
+        self.for_each_child(&mut |c| {
+            if let Abs::Ref(a) = c {
+                f(*a)
+            }
+        });
     }
     /// `children`, mutably, in the same order.
     fn children_mut(&mut self) -> Vec<&mut Abs> {
@@ -1610,9 +1647,27 @@ impl HeapObj {
 /// The abstract heap: a persistent map from address to object, each object
 /// shared between the states (and memo keys) that hold it until one changes
 /// it (a path copy then copies small entries, not whole objects).
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Default)]
 struct Heap {
     m: im::OrdMap<usize, std::rc::Rc<HeapObj>>,
+    /// The weight of the objects this heap made since the count was last
+    /// taken (`take_charge`): each object allocated, and each copied because
+    /// a write found it shared with another heap. What a block holds that no
+    /// other block does, for `SPEC_WEIGHT_BUDGET`. Not part of the heap's
+    /// identity.
+    charge: u64,
+}
+
+impl PartialEq for Heap {
+    fn eq(&self, o: &Self) -> bool {
+        self.m == o.m
+    }
+}
+impl Eq for Heap {}
+impl std::hash::Hash for Heap {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.m.hash(h);
+    }
 }
 
 impl Heap {
@@ -1623,10 +1678,19 @@ impl Heap {
         self.m.get(k).map(|r| &**r)
     }
     fn get_mut(&mut self, k: &usize) -> Option<&mut HeapObj> {
-        self.m.get_mut(k).map(std::rc::Rc::make_mut)
+        let r = self.m.get_mut(k)?;
+        if std::rc::Rc::strong_count(r) > 1 {
+            self.charge += r.weight();
+        }
+        Some(std::rc::Rc::make_mut(r))
     }
     fn insert(&mut self, k: usize, v: HeapObj) -> Option<HeapObj> {
+        self.charge += v.weight();
         self.m.insert(k, std::rc::Rc::new(v)).map(|r| std::rc::Rc::unwrap_or_clone(r))
+    }
+    /// The charge accrued since it was last taken (see `charge`), reset.
+    fn take_charge(&mut self) -> u64 {
+        std::mem::take(&mut self.charge)
     }
     /// Insert an object another heap holds, sharing it.
     fn insert_shared(&mut self, k: usize, v: std::rc::Rc<HeapObj>) {
@@ -1660,10 +1724,18 @@ impl Heap {
                         }
                     }
                 }
+                self.charge += o2.weight();
                 m.insert(*a, std::rc::Rc::new(o2));
             }
         }
         self.m = m;
+    }
+    /// Drop the objects `keep` does not keep (the rest stay shared).
+    fn retain(&mut self, keep: &dyn Fn(usize) -> bool) {
+        let dead: Vec<usize> = self.m.keys().copied().filter(|a| !keep(*a)).collect();
+        for a in dead {
+            self.m.remove(&a);
+        }
     }
     fn contains_key(&self, k: &usize) -> bool {
         self.m.contains_key(k)
@@ -1688,7 +1760,15 @@ impl std::ops::Index<&usize> for Heap {
 
 impl FromIterator<(usize, HeapObj)> for Heap {
     fn from_iter<I: IntoIterator<Item = (usize, HeapObj)>>(it: I) -> Heap {
-        Heap { m: it.into_iter().map(|(k, v)| (k, std::rc::Rc::new(v))).collect() }
+        let mut charge = 0;
+        let m = it
+            .into_iter()
+            .map(|(k, v)| {
+                charge += v.weight();
+                (k, std::rc::Rc::new(v))
+            })
+            .collect();
+        Heap { m, charge }
     }
 }
 
@@ -1919,14 +1999,26 @@ impl State {
     /// shifts. Roots are every `Ref` in the frames' locals and operand stacks;
     /// reachability follows object/array/closure/built-in children.
     fn gc(&mut self) {
-        let mut live = std::collections::HashSet::new();
+        let mut live: std::collections::HashSet<usize, FxBuild> =
+            std::collections::HashSet::with_capacity_and_hasher(self.heap.len(), FxBuild::default());
+        let mut work: Vec<usize> = Vec::new();
         for v in self.frames.iter().flat_map(|f| f.values()).chain(self.fns.values()).chain(self.globals.values().map(|(v, _)| v)) {
             if let Abs::Ref(addr) = v {
-                Js::reachable(&self.heap, *addr, &mut live);
+                work.push(*addr);
             }
         }
+        while let Some(a) = work.pop() {
+            if !live.insert(a) {
+                continue;
+            }
+            self.heap[&a].for_each_child_ref(&mut |c| {
+                if !live.contains(&c) {
+                    work.push(c)
+                }
+            });
+        }
         if live.len() != self.heap.len() {
-            self.heap.retain_redirect(&|a| live.contains(&a), &|_| None);
+            self.heap.retain(&|a| live.contains(&a));
         }
         self.prune_facts();
     }
@@ -2059,9 +2151,7 @@ impl State {
             if o.holds_no_dyn() {
                 continue;
             }
-            for c in o.children() {
-                add(c);
-            }
+            o.for_each_child(&mut add);
         }
         let mut named: std::collections::HashSet<usize> = vars.into_iter().collect();
         // (And what a kept fact names: a known function's captures, its
@@ -2099,27 +2189,21 @@ impl State {
         }
     }
 
-    /// A cheap proxy for this state's memory footprint: the total number of
-    /// residual-expression nodes held across all live abstract values (frame
-    /// locals/operand stacks plus heap objects). Residualized abstract values
-    /// (`Abs::Dyn`) carry `RExpr` trees that can grow without bound when a
-    /// program branch-explodes (e.g. each `x++` wraps the prior tree), so this is
-    /// what actually blows up — block and live-object counts stay small while the
-    /// trees, cloned into every memoized state, dominate memory. Used only to
-    /// enforce `SPEC_WEIGHT_BUDGET`.
-    fn weight(&self) -> u64 {
-        let mut w = 0u64;
+    /// What a block starting in this state holds that no other block does,
+    /// in residual-expression nodes (each value not a runtime one weighs 1):
+    /// its frames (copied with every state) and the heap objects made since
+    /// the last block on its path began (allocated, or copied because a
+    /// write found them shared; the rest of its heap is shared with the
+    /// states before it). Taking it starts the next block's count. Used
+    /// only to enforce `SPEC_WEIGHT_BUDGET`. (`Abs::Dyn` values carry `RExpr`
+    /// trees that grow without bound when a program branch-explodes, each
+    /// `x++` wrapping the prior tree: they weigh their size.)
+    fn take_block_weight(&mut self) -> u64 {
+        let mut w = self.heap.take_charge();
         for f in &self.frames {
             for v in f.values() {
                 w += abs_weight(v);
             }
-        }
-        for (_, o) in self.heap.iter() {
-            w += match o {
-                // (Each value not a runtime one weighs 1.)
-                HeapObj::Builtin { data, .. } if !data.has_dyns() => data.len() as u64,
-                o => o.children().into_iter().map(abs_weight).sum::<u64>(),
-            };
         }
         w
     }
@@ -3458,22 +3542,20 @@ const LET_WEIGHT: u64 = 32;
 
 
 
-/// Upper bound on accumulated `State::weight` (residual-expression nodes summed
-/// over residual block entries) in one specialization. This is the
-/// memory-proportional bound: each memoized block clones its state, and the
-/// abstract values' `RExpr` trees are what grow without bound in a
-/// branch-exploding program.
+/// Upper bound on the weight a specialization accumulates over its blocks
+/// (`State::take_block_weight`: what each block holds that no other block
+/// does, in residual-expression nodes). A guard against runaway
+/// specialization, which exhausts memory: the abstract values' `RExpr` trees
+/// grow without bound in a branch-exploding program. Not a soundness
+/// mechanism.
 ///
-/// The default suits direct CLI use on real inputs: the simple.js deobfuscation,
-/// the hardest real input, accumulates ~141M and peaks under 700 MB, so 300M
-/// clears it with headroom. The fuzzer only ever specializes small generated
-/// programs (the largest observed weight is ~1.4k), so it lowers this to ~1M via
-/// the `SPEC_WEIGHT_BUDGET` env var; a generated branch-exploder then refuses at
-/// a few hundred MB instead of exhausting memory. (A blowup and simple.js are
-/// within ~1.4x on every cheap count metric — steps, blocks, live heap — so only
-/// a budget tuned to the workload separates them; there is no single threshold
-/// that fits both, hence the env knob.)
-const SPEC_WEIGHT_BUDGET: u64 = 300_000_000;
+/// Set with the `SPEC_WEIGHT_BUDGET` variable or the CLI's `--budget N`
+/// (`Js::set_spec_budget` for a host). The simple.js deobfuscation, the
+/// hardest small real input, weighs 2.1M (354 MB peak); engine262's module
+/// initialization and realm, about 0.5k a block (9.4M at 20k blocks). The
+/// fuzzer, whose generated programs weigh at most a few thousand, sets
+/// 100k, so a generated branch-exploder refuses early.
+const SPEC_WEIGHT_BUDGET: u64 = 100_000_000;
 
 /// What a residual variable is for: each purpose (with its key) has one
 /// variable, the same every time it is asked for, so a loop's iterations or
@@ -8935,8 +9017,9 @@ impl Js {
                 let slots: usize = s.frames.iter().map(|f| f.locals.len() + f.ostack.len()).sum();
                 let props: usize = s.heap.iter().map(|(_, o)| o.children().len()).sum();
                 eprintln!(
-                    "[MEM] blocks={} maxrss={} (bytes on macOS, KiB on Linux) heap={} children={} frames={} slots={} facts={} escaped={} globals={}",
+                    "[MEM] blocks={} weight={} maxrss={} (bytes on macOS, KiB on Linux) heap={} children={} frames={} slots={} facts={} escaped={} globals={}",
                     self.spec_blocks.get(),
+                    self.spec_weight.get(),
                     ru.ru_maxrss,
                     s.heap.len(),
                     props,
@@ -8958,7 +9041,7 @@ impl Js {
             if env_flag!("BUDGET_DEBUG") || env_flag!("MEM_DEBUG") {
                 *self.block_hist.borrow_mut().entry((s.top().func, s.top().pc)).or_insert(0) += 1;
             }
-            let accum = self.spec_weight.get() + s.weight();
+            let accum = self.spec_weight.get() + s.take_block_weight();
             self.spec_weight.set(accum);
             if accum > self.spec_budget {
                 if env_flag!("BUDGET_DEBUG") {
@@ -8979,7 +9062,7 @@ impl Js {
                 panic!(
                     "specialization budget exceeded ({budget} residual-expression nodes): the \
                      program drives the partial evaluator into runaway (branch-exploding) \
-                     residual growth"
+                     residual growth (raise it with --budget N or SPEC_WEIGHT_BUDGET)"
                 );
             }
         }

@@ -14,6 +14,18 @@ use std::process::ExitCode;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// A weight: a count, or one with a `K`, `M` or `G` suffix (thousands,
+/// millions, billions).
+fn parse_budget(v: &str) -> Option<u64> {
+    let (digits, scale) = match v.chars().last()? {
+        'k' | 'K' => (&v[..v.len() - 1], 1_000),
+        'm' | 'M' => (&v[..v.len() - 1], 1_000_000),
+        'g' | 'G' => (&v[..v.len() - 1], 1_000_000_000),
+        _ => (v, 1),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(scale)
+}
+
 fn main() -> ExitCode {
     let mut raw: Vec<String> = std::env::args().collect();
     let emit_js = raw.iter().any(|a| a == "--js");
@@ -63,6 +75,35 @@ fn main() -> ExitCode {
             i += 1;
         }
     }
+    // `--budget N` (or `--budget=N`; `K`/`M`/`G` suffixes): the
+    // specialization weight budget, as the `SPEC_WEIGHT_BUDGET` variable sets
+    // it (see the engine's `SPEC_WEIGHT_BUDGET`).
+    let mut i = 1;
+    while i < raw.len() {
+        let v = if raw[i] == "--budget" {
+            if i + 1 >= raw.len() {
+                eprintln!("--budget needs a weight (a count, or with a K/M/G suffix)");
+                return ExitCode::FAILURE;
+            }
+            let v = raw.remove(i + 1);
+            raw.remove(i);
+            v
+        } else if let Some(v) = raw[i].strip_prefix("--budget=") {
+            let v = v.to_string();
+            raw.remove(i);
+            v
+        } else {
+            i += 1;
+            continue;
+        };
+        match parse_budget(&v) {
+            Some(n) => std::env::set_var("SPEC_WEIGHT_BUDGET", n.to_string()),
+            None => {
+                eprintln!("--budget {v}: not a weight (a count, or with a K/M/G suffix)");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     // `--link-only`: print the linked program (of a program of modules) and stop.
     let link_only = raw.iter().any(|a| a == "--link-only");
     // `--commonjs`: the entry is a CommonJS module (as Node runs a `.js`
@@ -83,6 +124,7 @@ fn main() -> ExitCode {
         eprintln!("  --conditions NAME  a package exports/imports condition (as node --conditions); repeatable");
         eprintln!("  --link-only   print the linked program of a program of modules, and stop");
         eprintln!("  --commonjs    the entry is a CommonJS module (a .js file of no declared format is otherwise a plain script)");
+        eprintln!("  --budget N    the specialization weight budget (K/M/G suffixes; as SPEC_WEIGHT_BUDGET)");
         return ExitCode::FAILURE;
     }
     let path = &args[1];

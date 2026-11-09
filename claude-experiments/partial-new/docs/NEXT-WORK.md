@@ -18,7 +18,7 @@ Standing facts you need:
   `--seed N --count 1 --batch 1` shrinks a single seed.
 - simple.js (`/Users/jimmyhmiller/Documents/Code/deob/simple.js`) is the hardest real
   input and the regression anchor: after any eval-core change it must keep specializing
-  cleanly (`rc=0`, weight ~141M) and the residual must stay correct (observationally
+  cleanly (`rc=0`, weight ~2.1M since block weights count only unshared state) and the residual must stay correct (observationally
   equivalent to the original). Check with
   `SPEC_WEIGHT_BUDGET=999999999 ./target/release/js-frontend --js <simple.js>` and, for
   behavior, run the residual against the original (see `docs/HANDOFF.md` for the
