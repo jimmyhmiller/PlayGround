@@ -1639,6 +1639,32 @@ impl Heap {
     fn len(&self) -> usize {
         self.m.len()
     }
+    /// Drop the objects `keep` does not keep, and in the rest replace each
+    /// reference `replace` gives a value for. Only the objects that change
+    /// are copied: the rest, and the map's structure, stay shared with the
+    /// heaps this one was copied from (a rebuild copied every object, so
+    /// each memoized state held a heap of its own).
+    fn retain_redirect(&mut self, keep: &dyn Fn(usize) -> bool, replace: &dyn Fn(usize) -> Option<Abs>) {
+        let mut m = self.m.clone();
+        for (a, o) in self.m.iter() {
+            if !keep(*a) {
+                m.remove(a);
+                continue;
+            }
+            if o.child_refs().into_iter().any(|c| replace(c).is_some()) {
+                let mut o2 = (**o).clone();
+                for v in o2.children_mut() {
+                    if let Abs::Ref(c) = v {
+                        if let Some(r) = replace(*c) {
+                            *v = r;
+                        }
+                    }
+                }
+                m.insert(*a, std::rc::Rc::new(o2));
+            }
+        }
+        self.m = m;
+    }
     fn contains_key(&self, k: &usize) -> bool {
         self.m.contains_key(k)
     }
@@ -1894,12 +1920,7 @@ impl State {
             }
         }
         if live.len() != self.heap.len() {
-            self.heap = self
-                .heap
-                .iter()
-                .filter(|(addr, _)| live.contains(*addr))
-                .map(|(k, v)| (*k, v.clone()))
-                .collect();
+            self.heap.retain_redirect(&|a| live.contains(&a), &|_| None);
         }
         self.prune_facts();
     }
@@ -7165,6 +7186,18 @@ fn closure_chain_standard(heap: &Heap, addr: usize) -> bool {
     panic!("prototype chain too long (a cycle?)")
 }
 
+/// (`MEM_DEBUG`: the process's peak resident size, from `getrusage`.)
+#[repr(C)]
+struct libc_rusage {
+    ru_utime: [i64; 2],
+    ru_stime: [i64; 2],
+    ru_maxrss: i64,
+    rest: [i64; 13],
+}
+unsafe extern "C" {
+    fn getrusage(who: i32, usage: *mut libc_rusage) -> i32;
+}
+
 /// A modeled proxy (`new Proxy(target, handler)`): `HeapObj::Builtin` of
 /// kind `Proxy`, its data `[target, handler]`, each a modeled object.
 const PROXY: &str = "Proxy";
@@ -8811,6 +8844,24 @@ impl Js {
         self.spec_steps.set(self.spec_steps.get() + 1);
         if at_entry {
             self.spec_blocks.set(self.spec_blocks.get() + 1);
+            if env_flag!("MEM_DEBUG") && self.spec_blocks.get() % 250 == 0 {
+                let mut ru: libc_rusage = unsafe { std::mem::zeroed() };
+                unsafe { getrusage(0, &mut ru) };
+                let slots: usize = s.frames.iter().map(|f| f.locals.len() + f.ostack.len()).sum();
+                let props: usize = s.heap.iter().map(|(_, o)| o.children().len()).sum();
+                eprintln!(
+                    "[MEM] blocks={} maxrss={} (bytes on macOS, KiB on Linux) heap={} children={} frames={} slots={} facts={} escaped={} globals={}",
+                    self.spec_blocks.get(),
+                    ru.ru_maxrss,
+                    s.heap.len(),
+                    props,
+                    s.frames.len(),
+                    slots,
+                    s.facts.len(),
+                    s.escaped.len(),
+                    s.globals.len()
+                );
+            }
             if env_flag!("BUDGET_DEBUG") {
                 *self.block_hist.borrow_mut().entry((s.top().func, s.top().pc)).or_insert(0) += 1;
             }
@@ -10915,8 +10966,11 @@ impl Js {
                         }
                     }
                     let key = object_key(&s.heap, &operands[1], operands[0].clone());
+                    // (A generator has no own property: `%GeneratorPrototype%`'s
+                    // members, `next` and the iterator helpers, and
+                    // `Object.prototype`'s.)
                     if let (Abs::Str(k), Abs::Ref(addr)) = (&key, &operands[1]) {
-                        if matches!(&s.heap[addr], HeapObj::Object { .. } | HeapObj::Closure { .. }) {
+                        if matches!(&s.heap[addr], HeapObj::Object { .. } | HeapObj::Closure { .. } | HeapObj::Generator { .. }) {
                             if k == "prototype" {
                                 self.ensure_prototype(s, *addr);
                             }
@@ -20215,15 +20269,7 @@ impl Js {
                         (k.clone(), (v, *d))
                     })
                     .collect();
-                s.heap = s
-                    .heap
-                    .iter()
-                    .map(|(a, h)| {
-                        let mut h = h.clone();
-                        h.children_mut().into_iter().for_each(swap);
-                        (*a, h)
-                    })
-                    .collect();
+                s.heap.retain_redirect(&|_| true, &|a| forget.get(&a).map(|e| Abs::Dyn(e.clone())));
             }
         }
         // What runtime code can reach now is what was made of it: the
@@ -20261,15 +20307,7 @@ impl Js {
             .collect();
         // (The escaped objects' abstract copies stay until the next GC: a
         // reference still held by the current step may look them up.)
-        s.heap = s
-            .heap
-            .iter()
-            .map(|(addr, h)| {
-                let mut h = h.clone();
-                h.children_mut().into_iter().for_each(|v| invalidate_abs(self, v, &reach));
-                (*addr, h)
-            })
-            .collect();
+        s.heap.retain_redirect(&|_| true, &|a| reach.contains(&a).then(|| Abs::Dyn(RExpr::Var(self.escape_var(a)))));
         // (A final cell's value is a fact of its runtime variable: no code
         // can change it; so are a frozen object's data properties, which
         // nothing can change, `Object.freeze` having made them read-only.)
@@ -21381,16 +21419,7 @@ impl Js {
             for f in &mut ns.frames {
                 f.values_mut().for_each(redirect);
             }
-            ns.heap = ns
-                .heap
-                .iter()
-                .filter(|(a, _)| !seen.contains_key(a))
-                .map(|(a, o)| {
-                    let mut o = o.clone();
-                    o.children_mut().into_iter().for_each(redirect);
-                    (*a, o)
-                })
-                .collect();
+            ns.heap.retain_redirect(&|a| !seen.contains_key(&a), &|a| seen.get(&a).map(|&var| Abs::Dyn(RExpr::Var(var))));
             ns.fns = ns
                 .fns
                 .iter()

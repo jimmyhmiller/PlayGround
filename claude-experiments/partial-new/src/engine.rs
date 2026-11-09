@@ -112,7 +112,14 @@ pub enum Step<C: Client + ?Sized> {
 /// All the mutable bookkeeping for one specialization run.
 struct Ctx<C: Client> {
     blocks: Vec<Block<C::Op, C::Cond>>,
-    memo: HashMap<Hashed<C::Key>, BlockId>,
+    /// The blocks by their key's hash. A key is not kept: it is recomputed
+    /// from the block's state (`block_states`) to confirm a match. (A key is
+    /// a canonical copy of the whole state, sharing nothing with it or with
+    /// other keys: kept, every block held a full copy of its heap.)
+    memo: HashMap<u64, Vec<BlockId>>,
+    /// Each block's state, as it was memoized (sharing structure with the
+    /// states around it).
+    block_states: Vec<C::State>,
     /// States already specialized, grouped by point, for the whistle.
     seen: HashMap<C::Point, Vec<C::State>>,
     /// Per point: the indices into `seen` of each whistle class, and of the
@@ -130,6 +137,7 @@ pub fn specialize<C: Client>(client: &C, init: C::State) -> Program<C::Op, C::Co
     let mut cx = Ctx {
         blocks: Vec::new(),
         memo: HashMap::new(),
+        block_states: Vec::new(),
         seen: HashMap::new(),
         classes: HashMap::new(),
         work: Vec::new(),
@@ -216,9 +224,15 @@ fn create_or_get<C: Client>(client: &C, st: C::State, cx: &mut Ctx<C>) -> BlockI
     create_or_get_keyed(client, st, k, cx)
 }
 
+/// The block memoized with key `k`, if any: one whose key has `k`'s hash and,
+/// recomputed from its state, equals `k`.
+fn memo_get<C: Client>(client: &C, cx: &Ctx<C>, k: &Hashed<C::Key>) -> Option<BlockId> {
+    cx.memo.get(&k.hash)?.iter().copied().find(|b| client.key(&cx.block_states[b.0]) == k.key)
+}
+
 /// `create_or_get`, with `st`'s key already computed.
 fn create_or_get_keyed<C: Client>(client: &C, st: C::State, k: Hashed<C::Key>, cx: &mut Ctx<C>) -> BlockId {
-    if let Some(&b) = cx.memo.get(&k) {
+    if let Some(b) = memo_get(client, cx, &k) {
         return b;
     }
     let id = BlockId(cx.blocks.len());
@@ -226,7 +240,8 @@ fn create_or_get_keyed<C: Client>(client: &C, st: C::State, k: Hashed<C::Key>, c
         ops: Vec::new(),
         term: Terminator::Unset,
     });
-    cx.memo.insert(k, id);
+    cx.memo.entry(k.hash).or_default().push(id);
+    cx.block_states.push(st.clone());
     let p = client.point(&st);
     let list = cx.seen.entry(p.clone()).or_default();
     let i = list.len();
@@ -251,7 +266,7 @@ fn resolve_jump<C: Client>(
 ) -> BlockId {
     loop {
         let k = Hashed::new(client.key(&target));
-        if let Some(&b) = cx.memo.get(&k) {
+        if let Some(b) = memo_get(client, cx, &k) {
             return b;
         }
 
@@ -330,7 +345,7 @@ fn generalize_upward<C: Client>(
     general_key: &C::Key,
     cx: &mut Ctx<C>,
 ) {
-    let Some(&seen_bid) = cx.memo.get(&Hashed::new(client.key(seen))) else { return };
+    let Some(seen_bid) = memo_get(client, cx, &Hashed::new(client.key(seen))) else { return };
     if cx.replaced.contains(&seen_bid) {
         return;
     }
