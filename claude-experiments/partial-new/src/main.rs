@@ -125,6 +125,7 @@ fn js_demos() {
                 Let(1, obj(vec![("x", num(3)), ("y", num(4))])),
                 Return(bin(Add, get(var(1), "x"), get(var(1), "y"))),
             ],
+            source_text: None,
         }],
         &[0, 99],
     );
@@ -157,6 +158,7 @@ fn js_demos() {
                 Let(1, obj(vec![("x", var(0)), ("y", num(10))])),
                 Return(bin(Mul, get(var(1), "x"), get(var(1), "y"))),
             ],
+            source_text: None,
         }],
         &[2, 7],
     );
@@ -198,6 +200,7 @@ fn js_demos() {
                 ),
                 Return(var(2)),
             ],
+            source_text: None,
         }],
         &[0],
     );
@@ -228,6 +231,7 @@ fn js_demos() {
                 is_async: false,
                 strict: false,
                 body: vec![Return(closure(1, vec![var(0)]))],
+                source_text: None,
             },
             FuncDef {
                 name: "addN",
@@ -250,6 +254,7 @@ fn js_demos() {
                 is_async: false,
                 strict: false,
                 body: vec![Return(bin(Add, var(1), var(0)))],
+                source_text: None,
             },
             FuncDef {
                 name: "main",
@@ -275,6 +280,7 @@ fn js_demos() {
                     Let(1, call(func(0), vec![num(5)])),
                     Return(call(var(1), vec![var(0)])),
                 ],
+                source_text: None,
             },
         ],
         &[3, 10],
@@ -330,6 +336,7 @@ fn js_demos() {
                         )],
                     ),
                 ],
+                source_text: None,
             },
             FuncDef {
                 name: "main",
@@ -371,6 +378,7 @@ fn js_demos() {
                         obj(vec![("x", var(0))]),
                     ],
                 ))],
+                source_text: None,
             },
         ],
         &[0, 5, 21],
@@ -411,6 +419,7 @@ fn js_demos() {
                     vec![Return(num(0))],
                 ),
             ],
+            source_text: None,
         }],
         &[0, 1, 9],
     );
@@ -451,6 +460,7 @@ fn js_demos() {
                 ),
                 Return(var(1)),
             ],
+            source_text: None,
         }],
         &[0, 3, 5],
     );
@@ -484,6 +494,7 @@ fn js_demos() {
                 ("doubled", bin(Mul, var(0), num(2))),
                 ("plus1", bin(Add, var(0), num(1))),
             ]))],
+            source_text: None,
         }],
         &[5, 10],
     );
@@ -520,6 +531,7 @@ fn js_demos() {
                     ("val", bin(Sub, num(0), var(0))),
                 ]))],
             )],
+            source_text: None,
         }],
         &[7, 0, -4],
     );
@@ -553,6 +565,7 @@ fn js_demos() {
                 ("pair", arr(vec![var(0), bin(Mul, var(0), var(0))])),
                 ("meta", obj(vec![("x", var(0))])),
             ]))],
+            source_text: None,
         }],
         &[3, 6],
     );
@@ -584,6 +597,7 @@ fn js_demos() {
                 is_async: false,
                 strict: false,
                 body: vec![Return(bin(Mul, var(0), num(2)))],
+                source_text: None,
             },
             FuncDef {
                 name: "map",
@@ -617,6 +631,7 @@ fn js_demos() {
                     ),
                     Return(var(2)),
                 ],
+                source_text: None,
             },
             FuncDef {
                 name: "main",
@@ -645,6 +660,7 @@ fn js_demos() {
                         func(0),
                     ],
                 ))],
+                source_text: None,
             },
         ],
         &[5, 8],
@@ -676,6 +692,7 @@ fn js_demos() {
                 is_async: false,
                 strict: false,
                 body: vec![Return(bin(Add, var(0), var(1)))],
+                source_text: None,
             },
             FuncDef {
                 name: "reduce",
@@ -709,6 +726,7 @@ fn js_demos() {
                     ),
                     Return(var(3)),
                 ],
+                source_text: None,
             },
             FuncDef {
                 name: "main",
@@ -738,6 +756,7 @@ fn js_demos() {
                         num(0),
                     ],
                 ))],
+                source_text: None,
             },
         ],
         &[5, 100],
@@ -770,6 +789,7 @@ fn js_demos() {
                 is_async: false,
                 strict: false,
                 body: vec![Return(bin(Gt, var(0), num(2)))],
+                source_text: None,
             },
             FuncDef {
                 name: "filter",
@@ -807,6 +827,7 @@ fn js_demos() {
                     ),
                     Return(var(2)),
                 ],
+                source_text: None,
             },
             FuncDef {
                 name: "main",
@@ -835,6 +856,7 @@ fn js_demos() {
                         func(0),
                     ],
                 ))],
+                source_text: None,
             },
         ],
         &[0],
@@ -878,6 +900,7 @@ fn js_demos() {
                 ),
                 Return(var(1)),
             ],
+            source_text: None,
         }],
         &[0, 1, 4, 7],
     );
@@ -919,6 +942,7 @@ fn js_demos() {
                 ),
                 Return(var(1)),
             ],
+            source_text: None,
         }],
         &[0, 5],
     );
@@ -951,6 +975,7 @@ fn js_demos() {
                 is_async: false,
                 strict: false,
                 body: vec![Return(bin(Gt, var(0), num(0)))],
+                source_text: None,
             },
             FuncDef {
                 name: "filter",
@@ -988,6 +1013,7 @@ fn js_demos() {
                     ),
                     Return(var(2)),
                 ],
+                source_text: None,
             },
             FuncDef {
                 name: "main",
@@ -1021,6 +1047,7 @@ fn js_demos() {
                         func(0),
                     ],
                 ))],
+                source_text: None,
             },
         ],
         &[5, 2, 0, -1],
