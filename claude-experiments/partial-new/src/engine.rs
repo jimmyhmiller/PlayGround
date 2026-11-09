@@ -99,6 +99,12 @@ pub enum Step<C: Client + ?Sized> {
     /// Unconditional transfer. Subject to the whistle: this is where loop
     /// back-edges are tied off (and, if needed, generalized).
     Jump(C::State),
+    /// `Jump`, to a state the client knows no other path reaches (a static
+    /// loop's entry, in an activation that took no dynamic branch): no memo
+    /// entry could match it, so its key is not computed (a key is a
+    /// canonical copy of the whole state). Its block is still weighed by the
+    /// whistle and kept for it; a jump the whistle fires on is a `Jump`.
+    JumpFresh(C::State),
     /// Two-way dynamic branch. Each arm is specialized independently.
     Branch {
         cond: C::Cond,
@@ -120,8 +126,9 @@ struct Ctx<C: Client> {
     /// Each block's state, as it was memoized (sharing structure with the
     /// states around it).
     block_states: Vec<C::State>,
-    /// States already specialized, grouped by point, for the whistle.
-    seen: HashMap<C::Point, Vec<C::State>>,
+    /// States already specialized, grouped by point, for the whistle, with
+    /// their blocks.
+    seen: HashMap<C::Point, Vec<(C::State, BlockId)>>,
     /// Per point: the indices into `seen` of each whistle class, and of the
     /// states of none (see `Client::whistle_class`), ascending.
     classes: HashMap<C::Point, (HashMap<u64, Vec<usize>>, Vec<usize>)>,
@@ -162,6 +169,13 @@ pub fn specialize<C: Client>(client: &C, init: C::State) -> Program<C::Op, C::Co
                     // Back-edges run through the whistle and may append bridge
                     // ops (materializations) to this block before transferring.
                     let succ = resolve_jump(client, next, &mut ops, &mut cx);
+                    break Terminator::Br(succ);
+                }
+                Step::JumpFresh(next) => {
+                    let succ = match whistle_candidate(client, &next, &cx) {
+                        None => create_fresh(client, next, &mut cx),
+                        Some(_) => resolve_jump(client, next, &mut ops, &mut cx),
+                    };
                     break Terminator::Br(succ);
                 }
                 Step::Branch { cond, t, f } => {
@@ -241,18 +255,74 @@ fn create_or_get_keyed<C: Client>(client: &C, st: C::State, k: Hashed<C::Key>, c
         term: Terminator::Unset,
     });
     cx.memo.entry(k.hash).or_default().push(id);
+    add_block(client, st, id, cx);
+    id
+}
+
+/// A fresh block for `st`, not memoized (see `Step::JumpFresh`).
+fn create_fresh<C: Client>(client: &C, st: C::State, cx: &mut Ctx<C>) -> BlockId {
+    let id = BlockId(cx.blocks.len());
+    cx.blocks.push(Block {
+        ops: Vec::new(),
+        term: Terminator::Unset,
+    });
+    add_block(client, st, id, cx);
+    id
+}
+
+/// Record block `id`'s state (for the memo's confirmation and the whistle)
+/// and queue it.
+fn add_block<C: Client>(client: &C, st: C::State, id: BlockId, cx: &mut Ctx<C>) {
     cx.block_states.push(st.clone());
     let p = client.point(&st);
     let list = cx.seen.entry(p.clone()).or_default();
     let i = list.len();
-    list.push(st.clone());
+    list.push((st.clone(), id));
     let (by_class, unclassed) = cx.classes.entry(p).or_default();
     match client.whistle_class(&st) {
         Some(c) => by_class.entry(c).or_default().push(i),
         None => unclassed.push(i),
     }
     cx.work.push((id, st));
-    id
+}
+
+/// The most recent state seen at `target`'s point the whistle fires on
+/// against `target` (or that the unroll backstop forces), with its block.
+fn whistle_candidate<C: Client>(client: &C, target: &C::State, cx: &Ctx<C>) -> Option<(C::State, BlockId)> {
+    let p = client.point(target);
+    let v = cx.seen.get(&p)?;
+    let force = v.len() >= UNROLL_BOUND;
+    let facts = client.cand_facts(target);
+    let class = if force { None } else { client.cand_class(target, &facts) };
+    match class {
+        None => v.iter().rev().find(|(s, _)| force || client.whistle_given(s, target, &facts)).cloned(),
+        // (Only its class and the unclassed, most recent first.)
+        Some(c) => {
+            let (by_class, unclassed) = &cx.classes[&p];
+            let same = by_class.get(&c).map(Vec::as_slice).unwrap_or(&[]);
+            let (mut i, mut j) = (same.len(), unclassed.len());
+            loop {
+                let next = match (i.checked_sub(1).map(|x| same[x]), j.checked_sub(1).map(|x| unclassed[x])) {
+                    (Some(a), Some(b)) if a > b => {
+                        i -= 1;
+                        a
+                    }
+                    (_, Some(b)) => {
+                        j -= 1;
+                        b
+                    }
+                    (Some(a), None) => {
+                        i -= 1;
+                        a
+                    }
+                    (None, None) => break None,
+                };
+                if client.whistle_given(&v[next].0, target, &facts) {
+                    break Some(v[next].clone());
+                }
+            }
+        }
+    }
 }
 
 /// Resolve a back-edge target, applying the generalization whistle. If re-entry
@@ -270,42 +340,8 @@ fn resolve_jump<C: Client>(
             return b;
         }
 
-        let p = client.point(&target);
-        let force = cx.seen.get(&p).map_or(0, |v| v.len()) >= UNROLL_BOUND;
-        let facts = client.cand_facts(&target);
-        let class = if force { None } else { client.cand_class(&target, &facts) };
-        let candidate = cx.seen.get(&p).and_then(|v| match class {
-            None => v.iter().rev().find(|s| force || client.whistle_given(s, &target, &facts)).cloned(),
-            // (Only its class and the unclassed, most recent first.)
-            Some(c) => {
-                let (by_class, unclassed) = &cx.classes[&p];
-                let same = by_class.get(&c).map(Vec::as_slice).unwrap_or(&[]);
-                let (mut i, mut j) = (same.len(), unclassed.len());
-                loop {
-                    let next = match (i.checked_sub(1).map(|x| same[x]), j.checked_sub(1).map(|x| unclassed[x])) {
-                        (Some(a), Some(b)) if a > b => {
-                            i -= 1;
-                            a
-                        }
-                        (_, Some(b)) => {
-                            j -= 1;
-                            b
-                        }
-                        (Some(a), None) => {
-                            i -= 1;
-                            a
-                        }
-                        (None, None) => break None,
-                    };
-                    if client.whistle_given(&v[next], &target, &facts) {
-                        break Some(v[next].clone());
-                    }
-                }
-            }
-        });
-
-        match candidate {
-            Some(seen_state) => {
+        match whistle_candidate(client, &target, cx) {
+            Some((seen_state, seen_bid)) => {
                 let general = client.generalize(&seen_state, &target, ops);
                 // Generalization must make progress (a strictly more general
                 // key), otherwise we would loop forever resolving the same key.
@@ -314,10 +350,10 @@ fn resolve_jump<C: Client>(
                     // `target` is already the general state (a forward join
                     // whose other path is the more specific one): `seen` may
                     // still generalize up to it.
-                    generalize_upward(client, &seen_state, &target, &general, &gk, cx);
+                    generalize_upward(client, &seen_state, seen_bid, &target, &general, &gk, cx);
                     return create_or_get(client, target, cx);
                 }
-                generalize_upward(client, &seen_state, &target, &general, &gk, cx);
+                generalize_upward(client, &seen_state, seen_bid, &target, &general, &gk, cx);
                 target = general;
             }
             None => return create_or_get_keyed(client, target, k, cx),
@@ -340,12 +376,12 @@ fn resolve_jump<C: Client>(
 fn generalize_upward<C: Client>(
     client: &C,
     seen: &C::State,
+    seen_bid: BlockId,
     target: &C::State,
     general: &C::State,
     general_key: &C::Key,
     cx: &mut Ctx<C>,
 ) {
-    let Some(seen_bid) = memo_get(client, cx, &Hashed::new(client.key(seen))) else { return };
     if cx.replaced.contains(&seen_bid) {
         return;
     }

@@ -8854,6 +8854,11 @@ impl Client for Js {
                 next.prune_facts();
                 Step::Jump(next)
             }
+            Step::JumpFresh(mut next) => {
+                self.track_defs(&mut next, &out[n0..]);
+                next.prune_facts();
+                Step::JumpFresh(next)
+            }
             Step::Branch { cond, mut t, mut f } => {
                 self.track_defs(&mut t, &out[n0..]);
                 self.track_defs(&mut f, &out[n0..]);
@@ -11760,7 +11765,7 @@ impl Js {
                     Step::Continue if quiet => at_entry = false,
                     // (A jump within the arm, or a block boundary: the next
                     // step starts a block, as the engine's would.)
-                    Step::Jump(next) if quiet => {
+                    Step::Jump(next) | Step::JumpFresh(next) if quiet => {
                         *st = next;
                         at_entry = true;
                     }
@@ -11768,7 +11773,7 @@ impl Js {
                         if env_flag!("IFCONV_DEBUG") {
                             let kind = match other {
                                 Step::Continue => "continue",
-                                Step::Jump(_) => "jump",
+                                Step::Jump(_) | Step::JumpFresh(_) => "jump",
                                 Step::Branch { .. } => "branch",
                                 Step::Halt => "halt",
                             };
@@ -21253,9 +21258,10 @@ impl Js {
         // the blocks are made again, for its backstop. The loop's entry
         // still makes a block at its head: should an iteration later branch
         // dynamically, the whistle generalizes against the entry state (an
-        // iteration run before the head's first block is peeled off).
-        let static_loop = self.loop_head[target]
-            && target <= from
+        // iteration run before the head's first block is peeled off). No
+        // other path reaches that state, so it is a fresh block, never
+        // memoized (`Step::JumpFresh`: its key is not computed).
+        let static_guards = self.loop_head[target]
             && !s.top().branched
             && s.handlers.is_empty()
             && !s.pending_joins.iter().any(|j| j.end == target)
@@ -21266,7 +21272,9 @@ impl Js {
                 s.top_mut().pc = from;
                 ok
             };
-        if env_flag!("LOOP_DEBUG") && self.loop_head[target] && !static_loop {
+        let static_loop = static_guards && target <= from;
+        let fresh_entry = static_guards && target > from;
+        if env_flag!("LOOP_DEBUG") && self.loop_head[target] && !static_guards {
             s.top_mut().pc = target;
             eprintln!(
                 "[LOOP] {}:pc{target} not inline: branched={} handlers={} join={} class={} dynamic={}",
@@ -21436,7 +21444,11 @@ impl Js {
         // by the live set (otherwise long static unrolling accumulates dead
         // objects forever, which is what made `simple.js` blow up).
         ns.gc();
-        Step::Jump(ns)
+        if fresh_entry {
+            Step::JumpFresh(ns)
+        } else {
+            Step::Jump(ns)
+        }
     }
 
     /// Would materializing `slots` emit any expression that can throw at runtime?
