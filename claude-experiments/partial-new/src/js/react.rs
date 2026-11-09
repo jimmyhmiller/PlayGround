@@ -2254,7 +2254,8 @@ impl Js {
     }
 
     /// `React.createElement(type, config, ...children)` of a function
-    /// component whose code is known (`plain_function`) and a runtime
+    /// component whose code is known (`plain_function`, or what
+    /// `React.forwardRef` made of one, given the ref) and a runtime
     /// config not known to give no key or ref: made as React makes it, its
     /// ref, then its key, read then (a runtime one, see `create_element`),
     /// its props made then as React makes them (`__pe_reactProps`, the
@@ -2267,7 +2268,8 @@ impl Js {
         }
         let Abs::Dyn(c) = &args[1] else { return None };
         let ty = args[0].clone();
-        let (_, defaults) = self.plain_function(s, &ty)?;
+        // (Or what `React.forwardRef` made: its function given the ref.)
+        let (_, defaults) = self.plain_function(s, &ty).or_else(|| self.forward_ref(s, &ty).map(|(f, _)| (f, Vec::new())))?;
         // (One known to give no key or ref, with no children: React's props
         // spread, the config standing for its props, see
         // `create_element_keyed`.)
