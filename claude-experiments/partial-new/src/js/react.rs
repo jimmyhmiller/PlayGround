@@ -69,6 +69,11 @@ pub(super) const CREATE_CONTEXT: &str = "ReactCreateContext";
 /// part: see `handle_value_parts`).
 pub(super) const FORWARD_REF_FN: &str = "ReactForwardRefFn";
 pub(super) const FORWARD_REF: &str = "ReactForwardRef";
+/// `f.bind` of a function of known code (`[f]`), and what its call with a
+/// `this` made: a handle (`[f as made, this, runtime value]`, both value
+/// parts), whose call runs `f` with that `this`.
+pub(super) const BIND_FN: &str = "ReactBindFn";
+pub(super) const BOUND: &str = "ReactBound";
 /// A context `React.createContext` made, its Provider, its Consumer: each a
 /// handle (`[id, runtime value]`; the id tells the context apart).
 pub(super) const CONTEXT: &str = "ReactContext";
@@ -78,14 +83,14 @@ pub(super) const CONSUMER: &str = "ReactConsumer";
 /// A built-in value that is a runtime value's handle: its data are static
 /// parts, then that runtime value (see `Js::handle_parts`).
 pub(super) fn is_handle(kind: &str) -> bool {
-    matches!(kind, MODULE | CONTEXT | PROVIDER | CONSUMER | FORWARD_REF)
+    matches!(kind, MODULE | CONTEXT | PROVIDER | CONSUMER | FORWARD_REF | BOUND)
 }
 
 /// A function of React's module as this module models it (its calls folded
 /// when their inputs are known): `typeof` it is "function", and any other
 /// member of it is read at runtime.
 pub(super) fn is_callable_model(kind: &str) -> bool {
-    matches!(kind, CREATE_ELEMENT | CLONE_ELEMENT | CREATE_CONTEXT | FORWARD_REF_FN | CHILDREN_MAP)
+    matches!(kind, CREATE_ELEMENT | CLONE_ELEMENT | CREATE_CONTEXT | FORWARD_REF_FN | CHILDREN_MAP | BIND_FN | BOUND)
 }
 
 /// A built-in value this module makes that is an object of React's module
@@ -294,6 +299,8 @@ pub(super) struct React {
     /// pass; and whether a pass found that wrong (see `react_as_made`).
     statics_assumed: std::cell::Cell<bool>,
     statics_off: std::cell::Cell<bool>,
+    /// Their runtime values' variables.
+    statics_vars: RefCell<std::collections::HashSet<usize>>,
 }
 
 /// A list made of a callback's values (see `Js::react_map_call`): in the
@@ -435,6 +442,7 @@ impl React {
             method_off: RefCell::new(Default::default()),
             statics_assumed: std::cell::Cell::new(false),
             statics_off: std::cell::Cell::new(false),
+            statics_vars: RefCell::new(Default::default()),
         }
     }
 
@@ -462,6 +470,7 @@ impl React {
         self.body_facts.borrow_mut().clear();
         self.method_assumed.borrow_mut().clear();
         self.statics_assumed.set(false);
+        self.statics_vars.borrow_mut().clear();
     }
 }
 
@@ -476,7 +485,7 @@ pub(super) fn is_choice_side(kind: &str) -> bool {
 /// value is lost when runtime code may reach it (see `Js::escape`): a
 /// forwardRef's (that it holds no `defaultProps`, which code may write).
 pub(super) fn handle_forgets_on_escape(kind: &str) -> bool {
-    kind == FORWARD_REF
+    kind == FORWARD_REF || kind == BOUND
 }
 
 /// The parts of a handle of kind `kind` that are values (passed into a
@@ -487,6 +496,7 @@ pub(super) fn handle_forgets_on_escape(kind: &str) -> bool {
 pub(super) fn handle_value_parts(kind: &str) -> &'static [usize] {
     match kind {
         FORWARD_REF => &[0],
+        BOUND => &[0, 1],
         _ => &[],
     }
 }
@@ -742,7 +752,11 @@ impl Js {
         mat: &mut dyn FnMut(&Abs) -> RExpr,
     ) -> RExpr {
         match kind {
-            MODULE | CONTEXT | PROVIDER | CONSUMER | FORWARD_REF => handle_value(data),
+            MODULE | CONTEXT | PROVIDER | CONSUMER | FORWARD_REF | BOUND => handle_value(data),
+            BIND_FN => {
+                let f = mat(&data[0]);
+                RExpr::Get(Box::new(f), "bind".into())
+            }
             CREATE_CONTEXT => {
                 let m = mat(&data[0]);
                 RExpr::Get(Box::new(m), "createContext".into())
@@ -867,6 +881,44 @@ impl Js {
                     eprintln!("[REACT] createElement not modeled: {:?}", args.iter().map(|a| match a { Abs::Ref(x) => format!("ref {:?}", s.heap.get(x).map(|o| format!("{o:?}").chars().take(60).collect::<String>())), o => format!("{o:?}") }).collect::<Vec<_>>());
                 }
                 made?
+            }
+            // (`f.bind(this)`: made at runtime as written, its value a handle
+            // of `f` as made and that `this`.)
+            HeapObj::Builtin { kind, data } if kind == BIND_FN && args.len() == 1 && self.react_trusts_statics() && self.pristine("Function") => {
+                let f = data[0].clone();
+                let mut escaped = std::collections::HashSet::new();
+                let fr = self.operand_rexpr(s, &f, &mut escaped, out);
+                let tr = self.operand_rexpr(s, &args[0], &mut escaped, out);
+                let v = self.runtime_call(s, RExpr::Get(Box::new(fr.clone()), "bind".into()), vec![tr.clone()], pc, out);
+                let target = self.react_as_made(s, Abs::Dyn(fr), 0);
+                if !matches!(&target, Abs::Ref(c) if matches!(s.heap.get(c), Some(HeapObj::Closure { known: true, .. }))) {
+                    s.top_mut().pc += 1;
+                    self.finish_call(s, v, Abs::Undef, ret, pc, out);
+                    return Some(Step::Continue);
+                }
+                react.statics_assumed.set(true);
+                if let Abs::Dyn(RExpr::Var(b)) = &v {
+                    react.statics_vars.borrow_mut().insert(*b);
+                }
+                let this = match &args[0] {
+                    Abs::Ref(_) => Abs::Dyn(tr),
+                    t => t.clone(),
+                };
+                Abs::Ref(s.alloc(HeapObj::Builtin { kind: BOUND.into(), data: vec![target, this, v].into() }))
+            }
+            // (A call of what `bind` made: its function with its `this`.)
+            HeapObj::Builtin { kind, data } if kind == BOUND => {
+                let (f, this) = (data[0].clone(), data[1].clone());
+                let f = match f {
+                    Abs::Dyn(_) => self.known_callee(s, f),
+                    f => f,
+                };
+                s.top_mut().ostack.push(f);
+                s.top_mut().ostack.extend(args.iter().cloned());
+                let saved = self.probing_known_call.replace(true);
+                let step = self.do_call(s, args.len(), pc, out, this, ret, Abs::Undef);
+                self.probing_known_call.set(saved);
+                return Some(step);
             }
             HeapObj::Builtin { kind, data } if kind == CHILDREN_MAP => {
                 let Abs::Ref(ch) = &data[0] else { unreachable!("React.Children.map of React.Children") };
@@ -1514,6 +1566,22 @@ impl Js {
             // (A runtime function known as made too: see `react_as_made`.)
             Abs::Ref(a) => match s.heap.get(a)? {
                 HeapObj::Closure { fid, known: true, .. } => (*fid, self.fn_object(*a, &s.heap)),
+                // (What `bind` made: its function's code, called with its
+                // `this`, as React calls it; an object of its own, holding
+                // nothing React reads, see `BOUND`.)
+                HeapObj::Builtin { kind, data } if kind == BOUND => {
+                    // (Its function: a closure, or, in a body it is given to,
+                    // the variable it arrives in, see `Shape::Handle`.)
+                    let fid = match &data[0] {
+                        Abs::Ref(f) => match s.heap.get(f)? {
+                            HeapObj::Closure { fid, known: true, .. } => *fid,
+                            _ => return None,
+                        },
+                        Abs::Dyn(RExpr::Var(v)) if !self.facts_off => s.facts.get(v)?.callee.as_ref()?.fid,
+                        _ => return None,
+                    };
+                    return matches!(self.fn_kinds[fid], FnKind::Normal).then(|| (fid, Vec::new()));
+                }
                 _ => return None,
             },
             Abs::Dyn(RExpr::Var(v)) => {
@@ -1709,6 +1777,9 @@ impl Js {
                 let Some(a) = x.checked_sub(Js::escape_var(0)).filter(|a| Js::escape_var(*a) == x && s.escaped.contains(a)) else { return v };
                 let Some(HeapObj::Closure { fid, captured, props, proto, once, ident: None, .. }) = s.heap.get(&a).cloned() else { return v };
                 let captured = captured.into_iter().map(|c| self.react_as_made(s, c, depth + 1)).collect();
+                if let Some(react) = &self.react {
+                    react.statics_vars.borrow_mut().insert(x);
+                }
                 Abs::Ref(s.alloc(HeapObj::Closure { fid, captured, props, proto, known: true, once, ident: Some(x) }))
             }
             Abs::Ref(c) => {
@@ -3299,19 +3370,14 @@ impl Js {
     /// key on one (`pristine::Writes`). A class whose method may be written
     /// so has its methods read at runtime from then on; `true` when that is
     /// new (the program is then specialized again).
-    pub(super) fn react_check_methods(&self, w: &crate::pristine::Writes) -> bool {
+    pub(super) fn react_check_methods(&self, w: &crate::pristine::Writes, progs: &[&crate::residual::Program<Op, Cond>]) -> bool {
         let Some(react) = &self.react else { return false };
         let mut again = false;
         // (A component known as made, escaped only into React's API: the
         // statics React reads of one not written by the residual on an
         // object not made fresh, nor any computed key. See `react_as_made`.)
-        const READ: &[&str] = &["defaultProps", "contextTypes", "contextType", "childContextTypes", "getDerivedStateFromProps", "getDerivedStateFromError", "prototype", "isReactComponent"];
-        if react.statics_assumed.get() && (w.wild || READ.iter().any(|k| w.keys.contains(*k))) && !react.statics_off.replace(true) {
-            if env_flag!("REACT_DEBUG") {
-                eprintln!("[REACT] a static React reads may be written: forwardRef's functions known as runtime values");
-            }
-            again = true;
-        }
+        let _ = w;
+        again |= self.react_statics_written(progs);
         for (class, m) in react.method_assumed.borrow().iter() {
             if (w.wild || w.keys.contains(m)) && react.method_off.borrow_mut().insert(*class) {
                 if env_flag!("REACT_DEBUG") {
@@ -3321,6 +3387,29 @@ impl Js {
             }
         }
         again
+    }
+
+    /// Whether a function known as made, escaped only into React's API
+    /// (`react_as_made`, `BOUND`), may have a static React reads written by
+    /// the residual (`progs`): one of `defaultProps`, ..., or a computed key,
+    /// on its runtime value or an object that may be it (`pristine::writes_to`).
+    /// Then the functions are runtime values of unknown contents from then
+    /// on; `true` when that is new.
+    fn react_statics_written(&self, progs: &[&crate::residual::Program<Op, Cond>]) -> bool {
+        let Some(react) = &self.react else { return false };
+        const READ: &[&str] = &["defaultProps", "contextTypes", "contextType", "childContextTypes", "getDerivedStateFromProps", "getDerivedStateFromError", "prototype", "isReactComponent"];
+        if !react.statics_assumed.get() || react.statics_off.get() {
+            return false;
+        }
+        let vars = react.statics_vars.borrow().clone();
+        if !crate::pristine::writes_to(progs, &vars, READ) {
+            return false;
+        }
+        react.statics_off.set(true);
+        if env_flag!("REACT_DEBUG") {
+            eprintln!("[REACT] a static React reads may be written: functions escaped into React's API known as runtime values");
+        }
+        true
     }
 
     /// A model body (`rfid`) begins knowing `facts` (see `body_facts`).
@@ -3394,6 +3483,15 @@ impl Js {
         // (The callback: a closure, or `f.bind(t)` of one that escaped as
         // `f`, made in this block: its item version bound to `t` too.)
         let (cb, bound) = match &args[0] {
+            // (What `bind` made of a function of known code: a closure of
+            // that code for its item version, bound to its `this` too.)
+            Abs::Ref(b) if matches!(s.heap.get(b), Some(HeapObj::Builtin { kind, .. }) if kind == BOUND) => {
+                let Some(HeapObj::Builtin { data, .. }) = s.heap.get(b).cloned() else { unreachable!("a bound handle") };
+                let Abs::Ref(t) = &data[0] else { return None };
+                let Some(HeapObj::Closure { fid, captured, props, proto, once, .. }) = s.heap.get(t).cloned() else { return None };
+                let code = s.alloc(HeapObj::Closure { fid, captured, props, proto, known: true, once, ident: None });
+                (code, Some((handle_value(&data), data[1].to_rexpr())))
+            }
             Abs::Ref(cb) => (*cb, None),
             Abs::Dyn(RExpr::Var(b)) if self.pristine("Function") => {
                 let def = out.iter().rev().find_map(|op| match op {

@@ -62,6 +62,8 @@ pub struct Writes {
     /// The static keys written to targets not known fresh (see
     /// `Js::react_check_methods`).
     pub keys: BTreeSet<String>,
+    /// A write may touch a watched object (see `writes_to`).
+    pub watched: bool,
 }
 
 impl Writes {
@@ -69,6 +71,7 @@ impl Writes {
         self.names.extend(o.names.iter().cloned());
         self.wild |= o.wild;
         self.keys.extend(o.keys.iter().cloned());
+        self.watched |= o.watched;
     }
 }
 
@@ -111,12 +114,32 @@ pub fn scan_all(progs: &[&Program<Op, Cond>]) -> Writes {
 
 /// Scan one residual function body.
 fn scan(prog: &Program<Op, Cond>, trust: &BTreeSet<&'static str>) -> Writes {
+    scan_watching(prog, trust, None)
+}
+
+fn scan_watching(prog: &Program<Op, Cond>, trust: &BTreeSet<&'static str>, watch: Option<&Watch>) -> Writes {
     let mut defs: HashMap<usize, Vec<Def>> = HashMap::new();
     collect_defs(prog, &mut defs);
     let num = crate::inline::number_vars(prog, &std::collections::HashSet::new());
     let mut w = Writes::default();
-    scan_program(prog, &Ctx { defs, num, trust: trust.clone() }, &mut w);
+    scan_program(prog, &Ctx { defs, num, trust: trust.clone(), watch: watch.cloned() }, &mut w);
     w
+}
+
+/// Whether the residual (`progs`) writes one of `keys`, or a computed key,
+/// on an object that is, or may be, one of `vars` (a variable whose value
+/// it holds, or an object of no known origin: not one the residual made
+/// plainly, nor a function it made in another variable).
+pub fn writes_to(progs: &[&Program<Op, Cond>], vars: &std::collections::HashSet<usize>, keys: &[&str]) -> bool {
+    let watch = Watch { vars: vars.clone(), keys: keys.iter().map(|k| k.to_string()).collect() };
+    let trust: BTreeSet<&'static str> = TRUSTED.iter().copied().collect();
+    progs.iter().any(|p| scan_watching(p, &trust, Some(&watch)).watched)
+}
+
+#[derive(Clone)]
+struct Watch {
+    vars: std::collections::HashSet<usize>,
+    keys: BTreeSet<String>,
 }
 
 struct Ctx {
@@ -126,6 +149,35 @@ struct Ctx {
     num: std::collections::HashSet<usize>,
     /// The trusted built-ins (see `TRUSTED`) the program does not write.
     trust: BTreeSet<&'static str>,
+    /// Objects watched for writes of some keys (see `writes_to`).
+    watch: Option<Watch>,
+}
+
+/// The variable `e` holds the value of, through copies, if it is one.
+fn base_var(e: &RExpr, cx: &Ctx, depth: usize) -> Option<usize> {
+    let RExpr::Var(v) = e else { return None };
+    match cx.defs.get(v).map(|d| d.as_slice()) {
+        Some([Def::Expr(x @ RExpr::Var(_))]) if depth < 32 => base_var(x, cx, depth + 1).or(Some(*v)),
+        _ => Some(*v),
+    }
+}
+
+/// Whether a write of `key` on `target` may touch a watched object.
+fn watched_write(target: &RExpr, key: Option<&str>, cx: &Ctx) -> bool {
+    let Some(w) = &cx.watch else { return false };
+    if key.is_some_and(|k| !w.keys.contains(k)) {
+        return false;
+    }
+    if plain_fresh(target, cx, 0) {
+        return false;
+    }
+    match base_var(target, cx, 0) {
+        Some(v) if w.vars.contains(&v) => true,
+        // (A function the residual made, in a variable of its own: another
+        // object than any watched one.)
+        Some(v) if cx.defs.get(&v).is_some_and(|ds| !ds.is_empty() && ds.iter().all(|d| matches!(d, Def::Expr(RExpr::FnRef { .. }) | Def::Fresh))) => false,
+        _ => true,
+    }
 }
 
 /// Is `e` certainly a symbol (a fresh one from the trusted `Symbol`), so no
@@ -253,6 +305,9 @@ fn plain_fresh(e: &RExpr, cx: &Ctx, depth: usize) -> bool {
 /// Record a write of `key` (a static key, or `None` for a computed one) to
 /// `target`.
 fn write(target: &RExpr, key: Option<&str>, cx: &Ctx, w: &mut Writes) {
+    if watched_write(target, key, cx) {
+        w.watched = true;
+    }
     let class = classify(target, cx, 0);
     // (A key written on anything but an object or array the residual made
     // plainly: a function it made counts, see `Writes::keys`.)

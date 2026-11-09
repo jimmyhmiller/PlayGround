@@ -5886,12 +5886,20 @@ impl Js {
             // Built-ins assumed standard that the residual may write: treat
             // them as unknown and specialize again (see `crate::pristine`).
             {
-                let w = {
+                let (w, react_again) = {
                     let fns = self.residual_fns.borrow();
                     let mut progs: Vec<&Program<Op, Cond>> = vec![&prog];
                     progs.extend(fns.iter().enumerate().filter(|(r, _)| live.contains(r)).map(|(_, rf)| &rf.body));
-                    crate::pristine::scan_all(&progs)
+                    let w = crate::pristine::scan_all(&progs);
+                    // (A class's method read from its instance where nothing
+                    // writes that key, and functions known as made: see
+                    // `react_this_method`, `react_as_made`.)
+                    let again = self.react_check_methods(&w, &progs);
+                    (w, again)
                 };
+                if react_again {
+                    added = true;
+                }
                 let mut assumed = self.assumed_pristine.borrow().clone();
                 // (The residual cleanup deletes unread `Date.now()` and `Math`
                 // calls, relying on these: see `pure_builtin_call`.)
@@ -5899,11 +5907,6 @@ impl Js {
                 assumed.insert("Math".to_string());
                 if env_flag!("PRISTINE_DEBUG") {
                     eprintln!("[PRISTINE] assumed={assumed:?} written={:?} wild={}", w.names, w.wild);
-                }
-                // (A class's method read from its instance where nothing
-                // writes that key: see `react_this_method`.)
-                if self.react_check_methods(&w) {
-                    added = true;
                 }
                 if w.wild && !assumed.is_empty() && !self.all_unpristine.get() {
                     self.all_unpristine.set(true);
@@ -8433,6 +8436,12 @@ impl Js {
                                     // `call`, ...) is a built-in value; the call
                                     // folds when it can.
                                     let is_fn = matches!(&s.heap[&addr], HeapObj::Closure { .. });
+                                    // (`f.bind` of a function of known code, with
+                                    // React's model: see `react::BOUND`.)
+                                    if is_fn && k == "bind" && self.react.is_some() && self.pristine("Function") && matches!(&s.heap[&addr], HeapObj::Closure { known: true, ident: None, .. }) {
+                                        let b = s.alloc(HeapObj::Builtin { kind: react::BIND_FN.into(), data: vec![Abs::Ref(addr)].into() });
+                                        return self.push(s, Abs::Ref(b));
+                                    }
                                     let kind = if is_fn && MODELED_FUNCTION_PROTO_METHODS.contains(&k.as_str()) && self.pristine("Function") {
                                         Some(format!("Function.prototype.{k}"))
                                     } else if MODELED_OBJECT_PROTO_METHODS.contains(&k.as_str())
