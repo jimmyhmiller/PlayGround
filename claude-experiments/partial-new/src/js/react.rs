@@ -1735,6 +1735,41 @@ impl Js {
         Some(Abs::Dyn(RExpr::Var(t)))
     }
 
+    /// What is known of props React passes: an object on which `key` and
+    /// `ref` read `undefined` (React's element props never hold them), for
+    /// good (props are read-only, so no code changes what they hold, see
+    /// `react_props_read`).
+    fn react_props_info() -> Info {
+        let undef = Info::of_const(&RExpr::Undef).expect("undefined is a constant");
+        Info {
+            types: crate::facts::T_OBJ,
+            truthy: Some(true),
+            props: vec![("key".to_string(), undef.clone()), ("ref".to_string(), undef)],
+            fixed: vec![("key".to_string(), RExpr::Undef), ("ref".to_string(), RExpr::Undef)],
+            ..Info::top()
+        }
+    }
+
+    /// `this.props` in the body of a class root's `render` (`this` the
+    /// instance React renders, and its methods' it calls on it): the props
+    /// React set on the instance before rendering it (React's contract:
+    /// no code assigns `this.props`), read here, known as a root's props
+    /// are (`react_props_info`, read once: `props_vars`).
+    pub(super) fn react_this_props(&self, s: &mut State, pc: usize, out: &mut Vec<Op>) -> Option<Abs> {
+        let react = self.react.as_ref()?;
+        self.react_building.get()?;
+        if self.facts_off || !react.methods.borrow().contains(&react_root(self)) {
+            return None;
+        }
+        let t = self.aux_var(63, pc, 0);
+        self.emit_temp(s, t, RExpr::Get(Box::new(RExpr::This), "props".into()), pc, out);
+        // (What the assignment is tracked as: see `track_defs_inner`.)
+        self.pending_info.borrow_mut().insert(t, Js::react_props_info());
+        s.facts.insert(t, Js::react_props_info());
+        react.props_vars.borrow_mut().insert(t);
+        Some(Abs::Dyn(RExpr::Var(t)))
+    }
+
     /// Whether runtime variable `p` holds React's `Component` or
     /// `PureComponent` (read from its module: see `module_member`).
     fn react_component_var(&self, p: usize) -> bool {
@@ -2652,18 +2687,7 @@ impl Js {
             react.building_ntake.set(self.ncaptured[fid] + Js::import_paths(forms).len());
             react.root.set(Some(fid));
             react.grew.set(false);
-            // (React's props: `key` and `ref` read `undefined` on them.)
-            let undef = Info::of_const(&RExpr::Undef).expect("undefined is a constant");
-            let props_info = Info {
-                types: crate::facts::T_OBJ,
-                truthy: Some(true),
-                props: vec![("key".to_string(), undef.clone()), ("ref".to_string(), undef)],
-                // (And for good: props are read-only, so no code changes
-                // what they hold, see `react_props_read`.)
-                fixed: vec![("key".to_string(), RExpr::Undef), ("ref".to_string(), RExpr::Undef)],
-                ..Info::top()
-            };
-            let param_facts: Vec<(usize, Info)> = if method { Vec::new() } else { vec![(0, props_info)] };
+            let param_facts: Vec<(usize, Info)> = if method { Vec::new() } else { vec![(0, Js::react_props_info())] };
             if !method {
                 react.props_vars.borrow_mut().insert(self.residual_param_var(rfid, 0));
             }

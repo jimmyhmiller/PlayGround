@@ -8012,6 +8012,13 @@ impl Js {
                         return self.push(s, Abs::Dyn(RExpr::Global(k.clone())));
                     }
                 }
+                // (A class root's `this.props`: React's props, see
+                // `react_this_props`.)
+                if k == "props" && matches!(o, Abs::Dyn(RExpr::This)) {
+                    if let Some(v) = self.react.as_ref().and_then(|_| self.react_this_props(s, pc, out)) {
+                        return self.push(s, v);
+                    }
+                }
                 // A property of a frozen object the path knows.
                 if let Abs::Dyn(RExpr::Var(v)) = &o {
                     if let Some(e) = s.facts.get(v).and_then(|i| i.fixed.iter().find(|(pk, _)| pk == k).map(|(_, e)| e.clone())) {
