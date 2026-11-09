@@ -1860,6 +1860,9 @@ impl State {
                 let stride = collection_stride(kind);
                 for i in (0..data.len()).step_by(stride) {
                     if matches!(&data[i], Abs::Ref(k) if !live.contains(k)) {
+                        if env_flag!("PRIV_DEBUG") && is_private_store(kind) && data[i + stride - 1] == Abs::Bool(true) {
+                            eprintln!("[PRIV] prune store @{a} key {:?}", data[i]);
+                        }
                         data.set(i + stride - 1, Abs::Bool(false));
                     }
                 }
@@ -3724,22 +3727,12 @@ pub struct Js {
     /// a dynamic branch was taken, in this specialization. A later call in the
     /// same context shares a residual function (see `do_call`).
     branched_contexts: std::cell::RefCell<std::collections::HashSet<(usize, std::rc::Rc<[Skel]>)>>,
-    /// Per heap address, how many DISTINCT `materialize` calls reconstructed it
-    /// (a fresh `NewArray`/`NewObject` each). Filled during specialization. An
-    /// address reconstructed by >= 2 materialize calls is realized as that many
-    /// distinct runtime objects — an identity bug (a write to one copy is
-    /// invisible to a read of another). Its creation pc is then escaped eagerly.
-    dup_counts: std::cell::RefCell<HashMap<usize, usize>>,
-    /// Creation pcs (`NewArray`/`NewObject`) whose objects must be escaped
-    /// EAGERLY at construction (built once as a runtime variable that dominates
-    /// every use) rather than kept as a foldable static object that `materialize`
-    /// could reconstruct at multiple merge points. Grown to a fixpoint by
-    /// `specialize_program`: each pass flags the creation pcs of objects that
-    /// still duplicated, then re-specializes. Escaping at creation is always
-    /// sound — it only costs folding — so over-flagging cannot break correctness.
-    escape_at_creation: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// The objects on the top frame's operand stack as the current step
+    /// began: its operands, in use while it runs though it pops them (roots
+    /// for `escape`'s pruning of weak entries).
+    step_operands: std::cell::RefCell<Vec<usize>>,
     /// Stress/verification mode (env `FORCE_ESCAPE_ALL`): escape EVERY object at
-    /// its creation, not just the duplicating ones. This forgoes all object
+    /// its creation. This forgoes all object
     /// folding, so it is never used in production — but because escape-at-creation
     /// must be observationally transparent (it only changes whether an object is
     /// a static literal or a runtime variable, never its behavior), the residual
@@ -4486,8 +4479,7 @@ impl Js {
             passed_leader: std::cell::Cell::new(None),
             block_hist: std::cell::RefCell::new(HashMap::new()),
             branched_contexts: std::cell::RefCell::new(std::collections::HashSet::new()),
-            dup_counts: std::cell::RefCell::new(HashMap::new()),
-            escape_at_creation: std::cell::RefCell::new(std::collections::HashSet::new()),
+            step_operands: std::cell::RefCell::new(Vec::new()),
             force_escape_all: std::cell::Cell::new(env_flag!("FORCE_ESCAPE_ALL")),
         }
     }
@@ -6295,26 +6287,16 @@ impl Js {
         0
     }
 
-    /// Specialize the whole program with eager-escape duplication repair.
+    /// Specialize the whole program, again while a pass finds that it
+    /// assumed what its residual contradicts (a built-in it took as
+    /// standard that the residual writes, a React root's `render` found
+    /// late, a function made in two forms).
     ///
-    /// The partial-static heap model can realize ONE abstract heap object as
-    /// SEVERAL distinct runtime objects: an object carried through multiple
-    /// control-flow merge points is reconstructed (`materialize`) at each, so a
-    /// runtime write to one copy is invisible to a read of another (this is what
-    /// broke `simple.js`'s byte array — the decrypt and the decode hit different
-    /// arrays). A flat "materialize once, reuse the var" memo is unsound: the one
-    /// construction does not dominate the later references.
-    ///
-    /// The sound repair is to construct such an object exactly once, at its
-    /// CREATION site — the one program point that provably dominates every use —
-    /// and represent it as a runtime variable from then on (`escape`), so no
-    /// merge point can reconstruct it. We discover precisely which creation sites
-    /// need this by specializing and counting, per abstract object, how many
-    /// distinct `materialize` constructions it received (`dup_counts`); any with
-    /// >= 2 are flagged by creation pc and the program is re-specialized. Escaping
-    /// at creation is always sound (it only forgoes folding), so over-flagging
-    /// cannot break correctness; the loop runs to a fixpoint because escaping one
-    /// object can reveal another that only duplicated behind it.
+    /// (A modeled object is made at runtime at most once on any path:
+    /// `materialize` and `escape` redirect every reference to it to its
+    /// runtime variable, so no later point on the path can make it again.
+    /// Paths that each make it are alternatives; where they meet, the join
+    /// merges their variables.)
     pub fn specialize_program(&self) -> Program<Op, Cond> {
         if env_flag!("SIZE_DEBUG") {
             Js::print_sizes();
@@ -6326,33 +6308,7 @@ impl Js {
         for _ in 0..MAX_PASSES {
             self.reset_for_respecialization();
             let prog = crate::engine::specialize(self, self.start());
-            // Flag the creation pc of every object realized as >= 2 runtime
-            // objects this pass. `flagged.insert` returns false for an already
-            // known site, so a site that keeps duplicating does not loop forever.
             let mut added = false;
-            {
-                let counts = self.dup_counts.borrow();
-                let creation = self.creation_pc.borrow();
-                let mut flagged = self.escape_at_creation.borrow_mut();
-                for (addr, &cnt) in counts.iter() {
-                    if cnt >= 2 {
-                        if let Some(&cpc) = creation.get(addr) {
-                            if flagged.insert(cpc) {
-                                added = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if env_flag!("DUP_DEBUG") {
-                let counts = self.dup_counts.borrow();
-                let mx = counts.values().copied().max().unwrap_or(0);
-                let ndup = counts.values().filter(|&&c| c >= 2).count();
-                eprintln!(
-                    "[DUP] pass: max_construct={mx} duplicated_addrs={ndup} flagged_pcs={:?} added={added}",
-                    self.escape_at_creation.borrow()
-                );
-            }
             // (The residual functions the residual has: those it reaches.
             // Others were made on a path given up, or to be measured.)
             let live = reachable_residual_fns(&prog, &self.residual_fns.borrow());
@@ -6429,8 +6385,8 @@ impl Js {
     }
 
     /// Clear all per-specialization mutable state so a fresh `engine::specialize`
-    /// pass starts from scratch. The `escape_at_creation` flags PERSIST (they
-    /// accumulate toward the fixpoint); everything else is rebuilt each pass.
+    /// pass starts from scratch. What a pass found to assume differently
+    /// (`unpristine`, `no_unbox_fids`, React's) persists.
     fn reset_for_respecialization(&self) {
         self.residual_fns.borrow_mut().clear();
         self.fn_memo.borrow_mut().clear();
@@ -6454,7 +6410,6 @@ impl Js {
         self.spec_blocks.set(0);
         self.spec_weight.set(0);
         self.creation_pc.borrow_mut().clear();
-        self.dup_counts.borrow_mut().clear();
         self.branched_contexts.borrow_mut().clear();
     }
 
@@ -8146,6 +8101,13 @@ impl Client for Js {
             return Step::Halt;
         }
         self.guard_choices(s, out);
+        // (The objects the step's operands are: in use while it runs, though
+        // it pops them; see `escape`'s pruning.)
+        {
+            let mut ops = self.step_operands.borrow_mut();
+            ops.clear();
+            ops.extend(s.frames.last().map(|f| f.ostack.iter().filter_map(as_ref_addr).collect::<Vec<_>>()).unwrap_or_default());
+        }
         let r = self.step_inner(s, out, at_entry);
         if self.straight_probe.get() && matches!(r, Step::Branch { .. }) {
             self.straight_failed.set(true);
@@ -8718,7 +8680,7 @@ impl Js {
                 }
                 let addr = s.alloc(HeapObj::object(props));
                 self.creation_pc.borrow_mut().insert(addr, pc);
-                if self.force_escape_all.get() || self.escape_at_creation.borrow().contains(&pc) {
+                if self.force_escape_all.get() {
                     let r = self.escape(s, addr, &mut std::collections::HashSet::new(), out);
                     return self.push(s, Abs::Dyn(r));
                 }
@@ -8730,7 +8692,7 @@ impl Js {
                 let vals = self.emit_maythrow_elems(s, pc, vals, out);
                 let addr = s.alloc(HeapObj::Array(ArrayObj::from(vals)));
                 self.creation_pc.borrow_mut().insert(addr, pc);
-                if self.force_escape_all.get() || self.escape_at_creation.borrow().contains(&pc) {
+                if self.force_escape_all.get() {
                     let r = self.escape(s, addr, &mut std::collections::HashSet::new(), out);
                     return self.push(s, Abs::Dyn(r));
                 }
@@ -17793,6 +17755,9 @@ impl Js {
                 let arr = self.aux_var(18, addr, 0);
                 out.push(Op::NewArray { dst: arr, elems: items });
                 out.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(collection_ctor(&kind).to_string())), vec![RExpr::Var(arr)]) });
+                if env_flag!("PRIV_DEBUG") && is_private_store(&kind) {
+                    eprintln!("[PRIV] store @{addr} made as v{dst} (inline)");
+                }
                 if is_private_store(&kind) {
                     self.private_store_vars.borrow_mut().insert((dst, self.current_body.get()), kind == "PrivateMap");
                 }
@@ -18301,6 +18266,9 @@ impl Js {
     fn private_entry_ops(&self, dst: usize, addr: usize, heap: &Heap, vals: Vec<Option<RExpr>>) -> Vec<Op> {
         let Some(HeapObj::Object { private, .. }) = heap.get(&addr) else { return Vec::new() };
         let body = self.current_body.get();
+        if env_flag!("PRIV_DEBUG") && !private.is_empty() {
+            eprintln!("[PRIV] make @{addr} as v{dst}: entries {:?}", private.iter().map(|e| e.store).collect::<Vec<_>>());
+        }
         let mut ops = Vec::new();
         for (j, (e, val)) in private.iter().zip(vals).enumerate() {
             let map = *self.private_store_vars.borrow().get(&(e.store, body)).unwrap_or_else(|| {
@@ -18622,6 +18590,9 @@ impl Js {
                 let (kind, data) = (kind.clone(), data.clone());
                 let stride = collection_stride(&kind);
                 shells.push(Op::Eval { dst, expr: RExpr::New(Box::new(RExpr::Global(collection_ctor(&kind).to_string())), vec![]) });
+                if env_flag!("PRIV_DEBUG") && is_private_store(&kind) {
+                    eprintln!("[PRIV] store @{addr} made as v{dst} (fills) live keys {:?}", data.chunks(stride).iter().filter(|c| c[stride - 1] == Abs::Bool(true)).map(|c| c[0].clone()).collect::<Vec<_>>());
+                }
                 if is_private_store(&kind) {
                     self.private_store_vars.borrow_mut().insert((dst, self.current_body.get()), kind == "PrivateMap");
                 }
@@ -18791,6 +18762,9 @@ impl Js {
                 }
                 let Some(HeapObj::Object { private, .. }) = s.heap.get_mut(&k) else { continue };
                 let val = (stride == 3).then(|| data[i + 1].clone());
+                if env_flag!("PRIV_DEBUG") {
+                    eprintln!("[PRIV] detach store @{p} (v{store}) key @{k}");
+                }
                 private.retain(|e| e.store != store);
                 private.push(PrivEntry { store, val });
                 private.sort_by_key(|e| e.store);
@@ -18820,6 +18794,9 @@ impl Js {
             return None;
         }
         let Some(HeapObj::Object { private, .. }) = s.heap.get_mut(&k) else { return None };
+        if env_flag!("PRIV_DEBUG") {
+            eprintln!("[PRIV] call v{v}.{m}(@{k})");
+        }
         let at = private.iter().position(|e| e.store == v);
         let put = |private: &mut Vec<PrivEntry>, val: Option<Abs>| match at {
             Some(i) => private[i].val = val,
@@ -18884,10 +18861,16 @@ impl Js {
     ) -> RExpr {
         self.forbid_residual_in_try(s, "an object escaping into unmodeled code");
         // (Weak entries whose keys nothing live reaches: a local no longer
-        // live is no root.)
+        // live is no root; what this step operates on is, though it popped
+        // it, and so is what this escape makes.)
         if s.heap.iter().any(|(_, o)| matches!(o, HeapObj::Builtin { kind, .. } if is_weak(kind))) {
             let mut probe = s.clone();
             self.clear_dead(&mut probe);
+            let mut extra: Vec<Abs> = vec![Abs::Ref(addr)];
+            extra.extend(escaped.iter().map(|a| Abs::Ref(*a)));
+            extra.extend(self.step_operands.borrow().iter().map(|a| Abs::Ref(*a)));
+            let extra: Vec<Abs> = extra.into_iter().filter(|v| matches!(v, Abs::Ref(a) if probe.heap.get(a).is_some())).collect();
+            probe.top_mut().ostack.extend(extra);
             probe.prune_weak_entries();
             for (a, o) in probe.heap.iter() {
                 if matches!(o, HeapObj::Builtin { kind, .. } if is_weak(kind)) {
@@ -20242,21 +20225,6 @@ impl Js {
         }
         for (id, tmp) in copies {
             out.push(Op::Assign { var: id, expr: RExpr::Var(tmp) });
-        }
-        // Duplication profiling: every address in `seen` had a fresh construction
-        // emitted by THIS materialize call (the top-level Ref slots plus every
-        // nested object reachable from them). Bumping a per-address counter across
-        // all materialize calls tells us how many distinct runtime objects one
-        // abstract object was realized as. >= 2 means a write to one copy is
-        // invisible to a read of another — the identity bug; `specialize_program`
-        // then escapes that object's creation site eagerly. (Aliased reuses go
-        // through the `seen.get` branch and emit a plain `Assign`, not a
-        // construction, so they are correctly not counted.)
-        if !seen.is_empty() {
-            let mut counts = self.dup_counts.borrow_mut();
-            for addr in seen.keys() {
-                *counts.entry(*addr).or_insert(0) += 1;
-            }
         }
     }
 
