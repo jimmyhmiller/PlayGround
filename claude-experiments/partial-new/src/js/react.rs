@@ -3285,7 +3285,10 @@ impl Js {
     /// its captures', then the class's (at `class`), when its methods may
     /// be read from its instances (`react_known_methods`).
     fn react_render_forms(&self, fid: usize, r: usize, captured: &[Abs], once: bool, heap: &Heap, class: usize) -> Vec<CapForm> {
-        let known = matches!(heap.get(&class), Some(HeapObj::Closure { fid: c, .. }) if self.react_known_methods(*c).is_some_and(|m| !m.is_empty()));
+        let known = match (heap.get(&class), self.react_class_methods(class, heap)) {
+            (Some(HeapObj::Closure { fid: c, .. }), Some(methods)) => self.react_known_methods(*c, &methods).is_some_and(|m| !m.is_empty()),
+            _ => false,
+        };
         self.cap_forms_and(fid, r, captured, once, heap, known.then_some(class))
     }
 
@@ -3310,14 +3313,34 @@ impl Js {
     /// `state`, ...); `None` when `this` may reach other code, or a method
     /// it calls on `this` may be none of these (nor React's `setState`,
     /// `forceUpdate`).
-    fn react_known_methods(&self, class: usize) -> Option<std::collections::BTreeSet<String>> {
+    fn react_known_methods(&self, class: usize, methods: &[(String, usize)]) -> Option<std::collections::BTreeSet<String>> {
         let react = self.react.as_ref()?;
         if react.method_off.borrow().contains(&class) || env_flag!("PE_NO_REACT_METHODS") {
             return None;
         }
-        let uses = self.instance_uses.get(class)?.as_ref()?;
+        // (A class's own code: its definition's; an ES5 class's, its
+        // constructor's, which first calls its parent's, and its methods'.)
+        let uses = match self.fn_kinds[class] {
+            FnKind::ClassCtor { .. } => self.instance_uses.get(class)?.clone()?,
+            FnKind::Normal => {
+                let mut u = self.instance_uses.get(class)?.clone()?;
+                u.parent_capture?;
+                for (_, m) in methods {
+                    let mu = self.instance_uses.get(*m)?.clone()?;
+                    if mu.parent.is_some() {
+                        return None;
+                    }
+                    u.written.extend(mu.written);
+                    u.called.extend(mu.called);
+                    u.bound.extend(mu.bound);
+                    u.written_otherwise.extend(mu.written_otherwise);
+                }
+                u
+            }
+            _ => return None,
+        };
         const REACTS: &[&str] = &["props", "state", "context", "refs", "updater", "render", "constructor", "setState", "forceUpdate", "isReactComponent"];
-        let known: std::collections::BTreeSet<String> = self.proto_methods[class]
+        let known: std::collections::BTreeSet<String> = methods
             .iter()
             .map(|(n, _)| n.clone())
             .filter(|n| !uses.written.contains(n) && !REACTS.contains(&n.as_str()))
@@ -3325,9 +3348,55 @@ impl Js {
         let callable = |n: &String| known.contains(n) || n == "setState" || n == "forceUpdate" || n == "render";
         // (A method bound to `this` is one of its prototype's, its own
         // property, if any, only that bound copy.)
-        let methods: std::collections::BTreeSet<&String> = self.proto_methods[class].iter().map(|(n, _)| n).collect();
-        let bindable = |n: &String| methods.contains(n) && !uses.written_otherwise.contains(n);
+        let names: std::collections::BTreeSet<&String> = methods.iter().map(|(n, _)| n).collect();
+        let bindable = |n: &String| names.contains(n) && !uses.written_otherwise.contains(n);
         (uses.called.iter().all(callable) && uses.bound.iter().all(bindable)).then_some(known)
+    }
+
+    /// The methods its prototype has of the class at `class` (its
+    /// definition's, or an ES5 class's own), by name, and their functions.
+    fn react_class_methods(&self, class: usize, heap: &Heap) -> Option<Vec<(String, usize)>> {
+        let Some(HeapObj::Closure { fid, .. }) = heap.get(&class) else { return None };
+        match self.fn_kinds[*fid] {
+            FnKind::ClassCtor { .. } => Some(self.proto_methods[*fid].clone()),
+            FnKind::Normal => Some(
+                self.es5_class_methods(class, heap)?
+                    .into_iter()
+                    .filter_map(|(n, v)| match v {
+                        Abs::Ref(m) => match heap.get(&m) {
+                            Some(HeapObj::Closure { fid, .. }) => Some((n, *fid)),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// When the closure at `addr` is an ES5 class whose prototype's
+    /// `render` is a root's: that render given the class while it is made
+    /// (see `react_method_root_fn`); what was set before, to restore.
+    pub(super) fn react_es5_render_root(&self, addr: usize, heap: &Heap) -> Option<Option<(usize, usize)>> {
+        let react = self.react.as_ref()?;
+        let Some(HeapObj::Closure { fid, .. }) = heap.get(&addr) else { return None };
+        if !matches!(self.fn_kinds[*fid], FnKind::Normal) {
+            return None;
+        }
+        let methods = self.es5_class_methods(addr, heap)?;
+        let (_, Abs::Ref(r)) = methods.iter().find(|(n, _)| n == "render")? else { return None };
+        let Some(HeapObj::Closure { fid: rf, .. }) = heap.get(r) else { return None };
+        if !react.methods.borrow().contains(rf) {
+            return None;
+        }
+        Some(react.method_root.replace(Some((*r, addr))))
+    }
+
+    pub(super) fn react_restore_method_root(&self, saved: Option<(usize, usize)>) {
+        if let Some(react) = &self.react {
+            react.method_root.set(saved);
+        }
     }
 
     /// `this.k` in the body of a class's `render` made as a root's: the
@@ -3343,7 +3412,21 @@ impl Js {
         }
         let begun = react.body_facts.borrow().get(&rfid).cloned()?;
         let kf = begun.get(&self.root_class_var(rfid))?.callee.clone()?;
-        if !self.react_known_methods(kf.fid)?.contains(k) {
+        // (The class's methods, as it is known here: each a variable whose
+        // facts say its code.)
+        let methods: Vec<(String, usize)> = kf
+            .methods
+            .iter()
+            .filter_map(|(n, v)| match v {
+                crate::facts::KnownVal::Expr(RExpr::Var(x)) => begun.get(x).and_then(|i| i.callee.as_ref()).map(|m| (n.clone(), m.fid)),
+                _ => None,
+            })
+            .collect();
+        let methods = match self.fn_kinds[kf.fid] {
+            FnKind::ClassCtor { .. } => self.proto_methods[kf.fid].clone(),
+            _ => methods,
+        };
+        if !self.react_known_methods(kf.fid, &methods)?.contains(k) {
             return None;
         }
         let (_, crate::facts::KnownVal::Expr(e)) = kf.methods.iter().find(|(n, _)| n == k)? else { return None };

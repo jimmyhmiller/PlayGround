@@ -272,6 +272,28 @@ fn this_reads_of(params: &[ast::Pat], body: &ArrowBody) -> Option<Vec<String>> {
 /// `super` method called with it), has a computed key written, or a
 /// non-static member has a computed key (it could be any method's).
 fn instance_uses_of(class: &ast::Class) -> Option<partial::js::InstanceUses> {
+    this_uses_of(UsesOf::Class(class))
+}
+
+/// How a plain function uses its own `this`, as `instance_uses_of` says of
+/// a class's code: what an ES5 class's constructor or method does with its
+/// instance. A first statement `X.apply(this, arguments)` (`X` a name)
+/// calls the class's parent with it (`InstanceUses::parent`).
+fn function_instance_uses(params: &[ast::Pat], body: &ArrowBody) -> Option<partial::js::InstanceUses> {
+    let stmts: &[ast::Stmt] = match body {
+        ArrowBody::Block(b) => b,
+        ArrowBody::BlockOwned(b) => b,
+        _ => return None,
+    };
+    this_uses_of(UsesOf::Function(params, stmts))
+}
+
+enum UsesOf<'a> {
+    Class(&'a ast::Class),
+    Function(&'a [ast::Pat], &'a [ast::Stmt]),
+}
+
+fn this_uses_of(of: UsesOf<'_>) -> Option<partial::js::InstanceUses> {
     use swc_ecma_visit::{Visit, VisitWith};
     #[derive(Default)]
     struct Uses {
@@ -446,6 +468,46 @@ fn instance_uses_of(class: &ast::Class) -> Option<partial::js::InstanceUses> {
         }
     }
     let mut u = Uses::default();
+    let mut parent: Option<String> = None;
+    let class = match of {
+        UsesOf::Class(c) => c,
+        UsesOf::Function(params, stmts) => {
+            for p in params {
+                p.visit_with(&mut u);
+            }
+            // (`X.apply(this, arguments)` first: the parent's constructor.)
+            let forwards = |st: &ast::Stmt| -> Option<String> {
+                let ast::Stmt::Expr(e) = st else { return None };
+                let ast::Expr::Call(c) = &*e.expr else { return None };
+                let ast::Callee::Expr(callee) = &c.callee else { return None };
+                let ast::Expr::Member(m) = &**callee else { return None };
+                let (ast::Expr::Ident(x), ast::MemberProp::Ident(f)) = (&*m.obj, &m.prop) else { return None };
+                let ok = &*f.sym == "apply"
+                    && matches!(&c.args[..], [a, b] if a.spread.is_none() && b.spread.is_none()
+                        && matches!(&*a.expr, ast::Expr::This(_))
+                        && matches!(&*b.expr, ast::Expr::Ident(i) if &*i.sym == "arguments"));
+                ok.then(|| x.sym.to_string())
+            };
+            let rest = match stmts.first().and_then(forwards) {
+                Some(x) => {
+                    parent = Some(x);
+                    &stmts[1..]
+                }
+                None => stmts,
+            };
+            for st in rest {
+                st.visit_with(&mut u);
+            }
+            return (!u.escape).then(|| partial::js::InstanceUses {
+                written: u.written.into_iter().collect(),
+                called: u.called.into_iter().collect(),
+                bound: u.bound.into_iter().collect(),
+                written_otherwise: u.written_otherwise.into_iter().collect(),
+                parent,
+                parent_capture: None,
+            });
+        }
+    };
     for m in &class.body {
         match m {
             ast::ClassMember::Constructor(c) => {
@@ -519,6 +581,8 @@ fn instance_uses_of(class: &ast::Class) -> Option<partial::js::InstanceUses> {
         called: u.called.into_iter().collect(),
         bound: u.bound.into_iter().collect(),
         written_otherwise: u.written_otherwise.into_iter().collect(),
+        parent,
+        parent_capture: None,
     })
 }
 
@@ -3169,6 +3233,9 @@ impl Compiler {
         // instance fields writes them on it.)
         let this_reads = if opts.ctor.as_ref().is_some_and(|c| c.has_init) { None } else { this_reads_of(params, &body) };
         let this_forward = if kind == FnKind::Normal { this_forward_of(&body) } else { None };
+        // (A plain function's: an ES5 class's constructor or method, see
+        // `function_instance_uses`.)
+        let instance_uses = if kind == FnKind::Normal { function_instance_uses(params, &body) } else { None };
         // free variables visible outside become captures (deterministic order),
         // each tagged with whether it is a boxed cell in the enclosing scope.
         let is_arrow = kind == FnKind::Arrow;
@@ -3305,7 +3372,10 @@ impl Compiler {
             script_entry: None,
             class_source: None,
             this_forward: this_forward.and_then(|x| captures.iter().position(|(n, _)| *n == x)),
-            instance_uses: None,
+            instance_uses: instance_uses.map(|mut u| {
+                u.parent_capture = u.parent.as_ref().and_then(|x| captures.iter().position(|(n, _)| n == x));
+                u
+            }),
             cell_captures: captures.iter().zip(&capture_mapped).map(|((_, boxed), m)| *boxed && m.is_none()).collect(),
             proto_methods: vec![],
             this_reads,

@@ -331,6 +331,11 @@ pub struct InstanceUses {
     /// Of `written`, those written otherwise than as `this.k =
     /// this.k.bind(this)` (an own property then holds what `bound` says).
     pub written_otherwise: Vec<String>,
+    /// A plain function's first statement `X.apply(this, arguments)`: `X`
+    /// (an ES5 class's constructor calling its parent's), and the index of
+    /// its capture.
+    pub parent: Option<String>,
+    pub parent_capture: Option<usize>,
 }
 
 pub struct FuncDef {
@@ -4726,7 +4731,8 @@ impl Js {
                         _ => None,
                     });
                     // (An ES5 class's: what its `prototype` holds.)
-                    let names: Vec<String> = match self.es5_methods(*a, heap) {
+                    let es5 = self.es5_methods(*a, heap).or_else(|| if self.react.is_some() { self.es5_class_methods(*a, heap) } else { None });
+                    let names: Vec<String> = match es5 {
                         Some(ms) => ms.into_iter().map(|(n, _)| n).collect(),
                         None => self.proto_methods[fid].iter().map(|(n, _)| n.clone()).collect(),
                     };
@@ -4786,8 +4792,22 @@ impl Js {
     /// its `prototype` (an own data property) inherits from that parent's
     /// `prototype` as read (a variable declared so).
     fn es5_methods(&self, addr: usize, heap: &Heap) -> Option<Vec<(String, Abs)>> {
-        let HeapObj::Closure { fid, captured, props, proto: Abs::Dyn(RExpr::Var(parent)), known: true, ident: None, .. } = heap.get(&addr)? else { return None };
-        let i = self.fn_this_forward[*fid]?;
+        let HeapObj::Closure { fid, .. } = heap.get(&addr)? else { return None };
+        self.es5_methods_forwarding(addr, heap, self.fn_this_forward[*fid]?)
+    }
+
+    /// `es5_methods` of an ES5 class whose constructor first calls its
+    /// parent's (`X.apply(this, arguments)`, `InstanceUses::parent`) and may
+    /// then do more with its instance: with React's model, its methods are
+    /// known (see `react_known_methods`).
+    pub(super) fn es5_class_methods(&self, addr: usize, heap: &Heap) -> Option<Vec<(String, Abs)>> {
+        let HeapObj::Closure { fid, .. } = heap.get(&addr)? else { return None };
+        let i = self.instance_uses[*fid].as_ref()?.parent_capture?;
+        self.es5_methods_forwarding(addr, heap, i)
+    }
+
+    fn es5_methods_forwarding(&self, addr: usize, heap: &Heap, i: usize) -> Option<Vec<(String, Abs)>> {
+        let HeapObj::Closure { captured, props, proto: Abs::Dyn(RExpr::Var(parent)), known: true, ident: None, .. } = heap.get(&addr)? else { return None };
         let forwarded = Js::final_cell_value(heap, &captured[i]).unwrap_or_else(|| captured[i].clone());
         if forwarded != Abs::Dyn(RExpr::Var(*parent)) {
             return None;
@@ -16416,6 +16436,22 @@ impl Js {
         out: &mut Vec<Op>,
         seen: &mut HashMap<usize, usize>,
     ) {
+        // (An ES5 class whose `render` is a root's: see `mat_obj`.)
+        let saved = self.react_es5_render_root(addr, heap);
+        self.mat_inline_obj_now(dst, addr, heap, out, seen);
+        if let Some(saved) = saved {
+            self.react_restore_method_root(saved);
+        }
+    }
+
+    fn mat_inline_obj_now(
+        &self,
+        dst: usize,
+        addr: usize,
+        heap: &Heap,
+        out: &mut Vec<Op>,
+        seen: &mut HashMap<usize, usize>,
+    ) {
         match &heap[&addr] {
             // A choice of objects: both sides, chosen at runtime.
             HeapObj::Choice { cond, a, b } => {
@@ -17080,9 +17116,15 @@ impl Js {
         seen: &mut HashMap<usize, usize>,
     ) {
         let closure = matches!(heap.get(&addr), Some(HeapObj::Closure { .. }));
+        // (An ES5 class whose `render` is a root's: that render given the
+        // class, see `react_method_root_fn`.)
+        let saved = self.react_es5_render_root(addr, heap);
         self.mat_obj_now(dst, addr, heap, shells, fills, seen);
         if closure {
             self.drain_mat_deferred(heap, shells, fills, seen);
+        }
+        if let Some(saved) = saved {
+            self.react_restore_method_root(saved);
         }
     }
 
