@@ -1246,40 +1246,6 @@ fn class_objects(heap: &Heap, c: usize) -> Option<Vec<(usize, HeapObj)>> {
 /// A loop's context (see `Js::loop_ctx`).
 type LoopCtx = (usize, bool, std::rc::Rc<[Skel]>);
 
-/// How much data a static loop may build before it is a runtime loop (see
-/// `Js::loop_diverges`).
-const LOOP_GROWTH_LIMIT: usize = 64;
-
-/// The data built from `seen` to `cand`: the elements and properties the
-/// objects in both heaps gained, and those of the objects made since.
-fn heap_growth(seen: &Heap, cand: &Heap) -> usize {
-    let mut n = 0;
-    for (addr, c) in cand.iter() {
-        let size = |o: &HeapObj| match o {
-            HeapObj::Array(a) => a.len(),
-            HeapObj::Object { props, .. } => props.len(),
-            _ => 0,
-        };
-        n += match seen.get(addr) {
-            Some(s) => size(c).saturating_sub(size(s)),
-            None => size(c),
-        };
-    }
-    n
-}
-
-/// The data `heap_growth` counts in `heap`: its arrays' elements and its
-/// objects' properties (a bound on the growth of any heap into it).
-fn heap_data(heap: &Heap) -> usize {
-    heap.iter()
-        .map(|(_, o)| match o {
-            HeapObj::Array(a) => a.len(),
-            HeapObj::Object { props, .. } => props.len(),
-            _ => 0,
-        })
-        .sum()
-}
-
 /// Drop the pending joins `s`'s control has left (see `PendingJoin`).
 fn prune_joins(s: &mut State) {
     let depth = s.frames.len();
@@ -3555,6 +3521,8 @@ pub struct Js {
     /// way): an object inheriting from one cannot be `Object.create` of it
     /// yet (see `mat_obj_now`).
     mat_pending: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// (`ESCAPE_DEBUG`: the callee of the call being made.)
+    debug_callee: std::cell::RefCell<Option<String>>,
     /// The objects of each class just defined (by its constructor's address:
     /// the constructor, its prototype, then its member functions), as its
     /// definition left them.
@@ -4412,6 +4380,7 @@ impl Js {
             mat_deferred: std::cell::RefCell::new(Vec::new()),
             mat_in_progress: std::cell::RefCell::new(std::collections::HashSet::new()),
             mat_pending: std::cell::RefCell::new(std::collections::HashSet::new()),
+            debug_callee: std::cell::RefCell::new(None),
             class_snapshots: std::cell::RefCell::new(HashMap::new()),
             shared_fn_objects: std::cell::RefCell::new(HashMap::new()),
             is_recursive,
@@ -7824,15 +7793,12 @@ fn compute_recursive(entries: &[usize], code: &[Instr], nfuncs: usize) -> Vec<bo
 pub struct JsCandFacts {
     /// `dynamically_controlled(cand)`.
     dynamic: bool,
-    /// The data `heap_growth` counts in the candidate's heap: with less
-    /// than `LOOP_GROWTH_LIMIT`, no earlier heap grew by that much into it.
-    data: usize,
 }
 
 impl Client for Js {
     type CandFacts = JsCandFacts;
     fn cand_facts(&self, cand: &State) -> JsCandFacts {
-        JsCandFacts { dynamic: self.dynamically_controlled(cand), data: heap_data(&cand.heap) }
+        JsCandFacts { dynamic: self.dynamically_controlled(cand) }
     }
     fn whistle_given(&self, seen: &State, cand: &State, facts: &JsCandFacts) -> bool {
         self.whistle_with(seen, cand, facts, true)
@@ -7866,11 +7832,11 @@ impl Client for Js {
         Some(h.finish())
     }
     /// `whistle_class(cand)`, unless it fires against any state (a dynamic
-    /// loop), may have grown enough data since one, or may be a loop only
-    /// its counters change (see `loop_diverges`).
+    /// loop) or may be a loop only its counters change (see
+    /// `loop_diverges`).
     fn cand_class(&self, cand: &State, facts: &JsCandFacts) -> Option<u64> {
         let counters = self.loop_counters.get(cand.top().pc).is_some_and(|c| !c.is_empty());
-        if facts.dynamic || facts.data >= LOOP_GROWTH_LIMIT || (cand.branched_since_head && counters) {
+        if facts.dynamic || (cand.branched_since_head && counters) {
             return None;
         }
         self.whistle_class(cand)
@@ -7962,17 +7928,19 @@ impl Js {
     /// with `differ`, that the two differ).
     fn whistle_with(&self, seen: &State, cand: &State, facts: &JsCandFacts, differ: bool) -> bool {
         let yielded = seen.frames.len() == cand.frames.len() && seen.top().yields != cand.top().yields;
-        let fired = (differ || seen != cand) && (yielded || facts.dynamic || self.loop_diverges(seen, cand, facts.data) || self.join_mergeable(seen, cand));
+        let fired = (differ || seen != cand) && (yielded || facts.dynamic || self.loop_diverges(seen, cand) || self.join_mergeable(seen, cand));
         if fired && env_flag!("FACTS_DEBUG") {
             eprintln!("[FACTS] pc={} same_but_facts={} seen={:?}\n        cand={:?}", cand.top().pc, same_but_facts(seen, cand), seen.facts, cand.facts);
         }
         if fired && env_flag!("WHISTLE_DEBUG") {
+            let frames: Vec<String> = cand.frames.iter().map(|f| self.names[f.func].to_string()).collect();
             eprintln!(
-                "[WHISTLE] pc={} dyn_ctl={} diverges={} instr={:?}",
+                "[WHISTLE] pc={} dyn_ctl={} diverges={} instr={:?} in {}",
                 cand.top().pc,
                 self.dynamically_controlled(cand),
-                self.loop_diverges(seen, cand, facts.data),
-                self.code.get(cand.top().pc)
+                self.loop_diverges(seen, cand),
+                self.code.get(cand.top().pc),
+                frames.join(" > ")
             );
         }
         fired
@@ -12539,7 +12507,7 @@ impl Js {
         differs && seen.globals == cand.globals && seen.heap == cand.heap
     }
 
-    fn loop_diverges(&self, seen: &State, cand: &State, cand_data: usize) -> bool {
+    fn loop_diverges(&self, seen: &State, cand: &State) -> bool {
         // Cheap structural checks first; the O(heap) `heap ==` is done LAST.
         if seen.frames.len() != cand.frames.len() {
             return false;
@@ -12549,15 +12517,6 @@ impl Js {
         let cf = &cand.frames[fi];
         if sf.pc != cf.pc || sf.locals.len() != cf.locals.len() || sf.ostack != cf.ostack {
             return false;
-        }
-        // A loop that has built LOOP_GROWTH_LIMIT elements or properties of
-        // data since an earlier visit (in the same calling context): even
-        // when bounded, unrolling it spells the data out element by element
-        // in the residual (a 1000-entry table as a 1000-element literal),
-        // where the loop itself is a few lines. It runs at runtime.
-        // (Growth is at most all the candidate's data: see `heap_data`.)
-        if cand_data >= LOOP_GROWTH_LIMIT && seen.frames[..fi] == cand.frames[..fi] && heap_growth(&seen.heap, &cand.heap) >= LOOP_GROWTH_LIMIT {
-            return true;
         }
         if self.counter_only_loop(seen, cand) {
             return true;
@@ -14120,6 +14079,21 @@ impl Js {
         let base = s.top().ostack.len() - nargs;
         let args: Vec<Abs> = s.top_mut().ostack.split_off(base);
         let callee = s.top_mut().ostack.pop().unwrap();
+        if env_flag!("ESCAPE_DEBUG") {
+            let d = match &callee {
+                Abs::Ref(a) => match s.heap.get(a) {
+                    Some(HeapObj::Closure { fid, .. }) => format!("closure {} (fid {fid})", self.names[*fid]),
+                    Some(o) => format!("{:?}", std::mem::discriminant(o)),
+                    None => "?".into(),
+                },
+                other => {
+                    let mut t = format!("{other:?}");
+                    t.truncate(160);
+                    t
+                }
+            };
+            *self.debug_callee.borrow_mut() = Some(d);
+        }
 
         // A Prepack intrinsic the environment defines.
         if let Some(name) = self.env_intrinsic(&callee) {
@@ -18172,10 +18146,13 @@ impl Js {
                 HeapObj::Choice { .. } => "Choice".to_string(),
                 HeapObj::Log { .. } => "Log".to_string(),
             };
+            let frames: Vec<String> = s.frames.iter().map(|f| self.names[f.func].to_string()).collect();
             eprintln!(
-                "[ESC] pc={pc} instr={:?} addr={addr} kind={kind} reach={}",
+                "[ESC] pc={pc} instr={:?} addr={addr} kind={kind} reach={} in {} (callee: {})",
                 self.code.get(pc),
-                reach.len()
+                reach.len(),
+                frames.join(" > "),
+                self.debug_callee.borrow().as_deref().unwrap_or("-")
             );
         }
         let heap = s.heap.clone();
