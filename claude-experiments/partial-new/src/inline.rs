@@ -295,6 +295,36 @@ pub fn rename_vars_in(prog: &mut Program<Op, Cond>, f: &dyn Fn(usize) -> usize) 
     }
 }
 
+/// `e` with each read of `v` replaced by `value`.
+pub fn substitute_all(e: &RExpr, v: usize, value: &RExpr) -> RExpr {
+    fn go(e: &mut RExpr, v: usize, value: &RExpr) {
+        if matches!(e, RExpr::Var(x) if *x == v) {
+            *e = value.clone();
+            return;
+        }
+        for c in children_mut(e) {
+            go(c, v, value);
+        }
+    }
+    let mut e = e.clone();
+    go(&mut e, v, value);
+    e
+}
+
+/// The direct subexpressions of `e`, mutably.
+fn children_mut(e: &mut RExpr) -> Vec<&mut RExpr> {
+    match e {
+        RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null | RExpr::This | RExpr::Var(_) | RExpr::Global(_) | RExpr::RegexLit(..) | RExpr::BigInt(_) | RExpr::NewFn { .. } | RExpr::Hole | RExpr::Verbatim(..) => vec![],
+        RExpr::Bin(_, a, b) | RExpr::Index(a, b) => vec![&mut **a, &mut **b],
+        RExpr::Get(o, _) | RExpr::Yield(o) | RExpr::Await(o) | RExpr::Delete(o) | RExpr::OwnMember { obj: o, .. } => vec![&mut **o],
+        RExpr::ClassSrc { parent, caps, .. } => parent.iter_mut().map(|p| &mut **p).chain(caps.iter_mut()).collect(),
+        RExpr::Opaque(_, xs) | RExpr::FnRef { caps: xs, .. } | RExpr::ArrayLit(xs) => xs.iter_mut().collect(),
+        RExpr::Call(c, xs) | RExpr::New(c, xs) => std::iter::once(&mut **c).chain(xs.iter_mut()).collect(),
+        RExpr::BoundMethod { func, recv } => vec![&mut **func, &mut **recv],
+        RExpr::ObjectLit(fs) => fs.iter_mut().map(|(_, x)| x).collect(),
+    }
+}
+
 /// The uses of each variable `prog` reads (anywhere, nested programs
 /// included).
 pub fn use_counts(prog: &Program<Op, Cond>) -> HashMap<usize, usize> {

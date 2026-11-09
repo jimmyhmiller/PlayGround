@@ -243,18 +243,50 @@ pub(super) struct React {
     /// The values an item version (by rfid) is given after those its
     /// closure passes: variables what is known of its captures names.
     item_imports: RefCell<HashMap<usize, Vec<RExpr>>>,
+    /// The item versions' functions (rfids), made or being made.
+    item_bodies: RefCell<std::collections::HashSet<usize>>,
 }
 
-/// A list `Array.prototype.map` made (see `Js::react_map_call`): in the
-/// body `body`, `method` (the receiver's `map`, read) called on `recv` with
-/// the callback's value `plain`; `item` the value of its item version.
+/// A list made of a callback's values (see `Js::react_map_call`): in the
+/// body `body`, by `how`, with the callback's value `plain`; `item` the
+/// value of its item version.
 #[derive(Clone, Debug)]
 pub(super) struct MappedList {
     body: usize,
-    method: RExpr,
-    recv: RExpr,
+    how: MappedBy,
     plain: RExpr,
     item: RExpr,
+}
+
+#[derive(Clone, Debug)]
+enum MappedBy {
+    /// `method` (the receiver's `map`, read) called on `recv`.
+    Map { method: RExpr, recv: RExpr },
+    /// The built-in `Array.from(items, callback)`.
+    ArrayFrom { items: RExpr },
+}
+
+impl MappedList {
+    /// The list made with the callback `f`.
+    fn made_with(&self, f: &RExpr) -> RExpr {
+        match &self.how {
+            MappedBy::Map { method, recv } => RExpr::Call(Box::new(RExpr::Get(Box::new(method.clone()), "call".into())), vec![recv.clone(), f.clone()]),
+            MappedBy::ArrayFrom { items } => RExpr::Call(Box::new(RExpr::Get(Box::new(RExpr::Global("Array".into())), "from".into())), vec![items.clone(), f.clone()]),
+        }
+    }
+
+    /// The list made with the item version where the callee is the built-in
+    /// that calls it as the item version is made for, else with the plain
+    /// callback.
+    fn made_with_item(&self) -> RExpr {
+        match &self.how {
+            MappedBy::Map { method, .. } => {
+                let builtin = RExpr::Get(Box::new(RExpr::Get(Box::new(RExpr::Global("Array".into())), "prototype".into())), "map".into());
+                RExpr::Opaque("?:".into(), vec![RExpr::Bin(Bop::Eq, Box::new(method.clone()), Box::new(builtin)), self.made_with(&self.item), self.made_with(&self.plain)])
+            }
+            MappedBy::ArrayFrom { .. } => self.made_with(&self.item),
+        }
+    }
 }
 
 /// An element type a root's body renders as an element (see
@@ -336,6 +368,7 @@ impl React {
             item_closure: std::cell::Cell::new(None),
             item_memo: RefCell::new(HashMap::new()),
             item_imports: RefCell::new(HashMap::new()),
+            item_bodies: RefCell::new(Default::default()),
         }
     }
 
@@ -359,6 +392,7 @@ impl React {
         self.mapped_uses.borrow_mut().clear();
         self.item_memo.borrow_mut().clear();
         self.item_imports.borrow_mut().clear();
+        self.item_bodies.borrow_mut().clear();
     }
 }
 
@@ -1056,7 +1090,14 @@ impl Js {
                     }
                     Abs::Ref(s.alloc(HeapObj::Builtin { kind: ELEMENT.into(), data: nd.into() }))
                 }
-                ROOT => return Some(self.call_root(s, args, Abs::Undef, pc, out, ret)),
+                // (A component is called with no `this`; a callback's item
+                // version calls it with its own, which `map` gives it or a
+                // `bind` of it bound: see `react_mapped_call`.)
+                ROOT => {
+                    let item = self.react_building.get().is_some_and(|r| react.item_bodies.borrow().contains(&r));
+                    let this = if item { s.top().this.clone() } else { Abs::Undef };
+                    return Some(self.call_root(s, args, this, pc, out, ret));
+                }
                 // (`r` when it is, at runtime, what React renders in place as
                 // it renders a component's value; else the element.)
                 // (An element `HAS_CHILDREN` holds: its children.)
@@ -2720,9 +2761,17 @@ impl Js {
     /// that version when the method is the built-in `map` (see
     /// `react_settle_mapped`); else as written.
     pub(super) fn react_map_call(&self, s: &mut State, callee: &Abs, this: &Abs, args: &[Abs], pc: usize, out: &mut Vec<Op>) -> Option<Step<Js>> {
-        let react = self.react.as_ref()?;
-        let body = self.react_building.get()?;
-        if self.facts_off || !self.pristine("Array") || args.len() != 1 || !s.handlers.is_empty() || self.probing.get() || env_flag!("TMP_NOMAP") {
+        self.react.as_ref()?;
+        self.react_building.get()?;
+        if self.facts_off || !self.pristine("Array") || !s.handlers.is_empty() || self.probing.get() || env_flag!("PE_NO_REACT_ITEMS") {
+            return None;
+        }
+        // (`Array.from(items, callback)`, the built-in.)
+        let from = matches!(callee, Abs::Dyn(RExpr::Get(o, m)) if m == "from" && matches!(&**o, RExpr::Global(g) if g == "Array"));
+        if from {
+            return self.react_mapped_call(s, None, &args[1..], args.first().cloned(), pc, out);
+        }
+        if args.len() != 1 {
             return None;
         }
         // (The method `recv.map`: read as written, pending, or read already
@@ -2741,8 +2790,35 @@ impl Js {
             }
             _ => return None,
         };
-        let Abs::Ref(cb) = &args[0] else { return None };
-        let cb = *cb;
+        self.react_mapped_call(s, Some((recv, read)), args, None, pc, out)
+    }
+
+    /// `react_map_call` of a callback `args[0]` (the only argument left):
+    /// `recv.map`'s (the receiver, and its `map` when read already), or,
+    /// with `items`, `Array.from`'s.
+    fn react_mapped_call(&self, s: &mut State, map: Option<(RExpr, Option<RExpr>)>, args: &[Abs], items: Option<Abs>, pc: usize, out: &mut Vec<Op>) -> Option<Step<Js>> {
+        let react = self.react.as_ref()?;
+        let body = self.react_building.get()?;
+        if args.len() != 1 {
+            return None;
+        }
+        // (The callback: a closure, or `f.bind(t)` of one that escaped as
+        // `f`, made in this block: its item version bound to `t` too.)
+        let (cb, bound) = match &args[0] {
+            Abs::Ref(cb) => (*cb, None),
+            Abs::Dyn(RExpr::Var(b)) if self.pristine("Function") => {
+                let def = out.iter().rev().find_map(|op| match op {
+                    Op::Eval { dst, expr } | Op::Assign { var: dst, expr } if dst == b => Some(expr.clone()),
+                    _ => None,
+                });
+                let Some(RExpr::Call(c, xs)) = def else { return None };
+                let RExpr::Get(f, m) = &*c else { return None };
+                let RExpr::Var(e) = &**f else { return None };
+                let addr = e.checked_sub(Js::escape_var(0)).filter(|a| m == "bind" && xs.len() == 1 && Js::escape_var(*a) == *e && s.escaped.contains(a))?;
+                (addr, Some((RExpr::Var(*b), xs[0].clone())))
+            }
+            _ => return None,
+        };
         let o = s.heap.get(&cb).cloned()?;
         let HeapObj::Closure { fid, captured, once, known: true, ident: None, .. } = o.clone() else { return None };
         // (Its item version, of a copy of the closure: the same captures.)
@@ -2759,31 +2835,46 @@ impl Js {
         }
         self.forbid_residual_in_try(s, "an unmodeled call");
         self.freeze_before_opaque_call(s, pc, out);
-        // (The receiver once, and its `map`, read as written.)
-        let recv = if matches!(recv, RExpr::Var(_) | RExpr::This) {
-            recv
-        } else {
-            let r = self.aux_var(66, pc, 0);
-            self.emit_temp(s, r, recv, pc, out);
-            RExpr::Var(r)
-        };
-        let f = match read {
-            Some(f) => f,
-            None => {
-                let f = self.aux_var(66, pc, 1);
-                self.emit_temp(s, f, RExpr::Get(Box::new(recv.clone()), "map".into()), pc, out);
-                RExpr::Var(f)
-            }
-        };
         let mut escaped = std::collections::HashSet::new();
-        let plain = self.operand_rexpr(s, &Abs::Ref(cb), &mut escaped, out);
+        let how = match (map, items) {
+            (Some((recv, read)), None) => {
+                // (The receiver once, and its `map`, read as written.)
+                let recv = if matches!(recv, RExpr::Var(_) | RExpr::This) {
+                    recv
+                } else {
+                    let r = self.aux_var(66, pc, 0);
+                    self.emit_temp(s, r, recv, pc, out);
+                    RExpr::Var(r)
+                };
+                let method = match read {
+                    Some(f) => f,
+                    None => {
+                        let f = self.aux_var(66, pc, 1);
+                        self.emit_temp(s, f, RExpr::Get(Box::new(recv.clone()), "map".into()), pc, out);
+                        RExpr::Var(f)
+                    }
+                };
+                MappedBy::Map { method, recv }
+            }
+            (None, Some(items)) => MappedBy::ArrayFrom { items: self.operand_rexpr(s, &items, &mut escaped, out) },
+            _ => unreachable!("a list is mapped by `map` or `Array.from`"),
+        };
+        let plain = match &bound {
+            Some((b, _)) => b.clone(),
+            None => self.operand_rexpr(s, &Abs::Ref(cb), &mut escaped, out),
+        };
         let saved = react.item_closure.replace(Some((copy, item)));
         let item_value = self.operand_rexpr(s, &Abs::Ref(copy), &mut escaped, out);
         react.item_closure.set(saved);
-        let call = RExpr::Get(Box::new(f.clone()), "call".into());
-        let v = self.runtime_call(s, call, vec![recv.clone(), plain.clone()], pc, out);
+        let item_value = match &bound {
+            Some((_, t)) => RExpr::Call(Box::new(RExpr::Get(Box::new(item_value), "bind".into())), vec![t.clone()]),
+            None => item_value,
+        };
+        let list = MappedList { body, how, plain: plain.clone(), item: item_value };
+        let RExpr::Call(callee, call_args) = list.made_with(&plain) else { unreachable!("a list is made by a call") };
+        let v = self.runtime_call(s, *callee, call_args, pc, out);
         let Abs::Dyn(RExpr::Var(m)) = v else { unreachable!("a runtime call's value is its variable") };
-        react.mapped.borrow_mut().insert(m, MappedList { body, method: f, recv, plain, item: item_value });
+        react.mapped.borrow_mut().insert(m, list);
         s.top_mut().pc += 1;
         s.top_mut().ostack.push(v);
         Some(Step::Continue)
@@ -2896,6 +2987,7 @@ impl Js {
                 .filter_map(|(v, i)| i.as_ref().map(|i| (inner[v], i.renamed(&|w| inner.get(&w).copied().unwrap_or(w)))))
                 .collect();
             self.react_building.set(Some(rfid));
+            react.item_bodies.borrow_mut().insert(rfid);
             react.building_ntake.set(ntake + imports.len());
             react.root.set(Some(fid));
             react.grew.set(false);
@@ -2956,9 +3048,7 @@ impl Js {
             let list = react.mapped.borrow()[&m].clone();
             let mut rewritten = false;
             if counts.get(&m).copied().unwrap_or(0) == 0 {
-                let call = |f: &RExpr| RExpr::Call(Box::new(RExpr::Get(Box::new(list.method.clone()), "call".into())), vec![list.recv.clone(), f.clone()]);
-                let builtin = RExpr::Get(Box::new(RExpr::Get(Box::new(RExpr::Global("Array".into())), "prototype".into())), "map".into());
-                let made = RExpr::Opaque("?:".into(), vec![RExpr::Bin(Bop::Eq, Box::new(list.method.clone()), Box::new(builtin)), call(&list.item), call(&list.plain)]);
+                let made = list.made_with_item();
                 for b in &mut body.blocks {
                     for op in &mut b.ops {
                         if matches!(op, Op::Eval { dst, .. } if *dst == m) {
@@ -2974,6 +3064,82 @@ impl Js {
         }
         if !back.is_empty() {
             crate::inline::rename_vars_in(body, &|v| back.get(&v).copied().unwrap_or(v));
+        }
+        // (A plain callback made in a variable by making a closure, or
+        // binding one made for it alone, both without effect: made where it
+        // is read, when that is once (the arm for another `map` than the
+        // built-in's), else not at all when nothing reads it now.)
+        let function = self.pristine("Function");
+        fn atom(e: &RExpr) -> bool {
+            matches!(e, RExpr::Var(_) | RExpr::This | RExpr::Num(_) | RExpr::Str(_) | RExpr::Bool(_) | RExpr::Undef | RExpr::Null)
+        }
+        fn closure(e: &RExpr) -> bool {
+            matches!(e, RExpr::FnRef { caps, .. } if caps.iter().all(atom))
+        }
+        let counts = crate::inline::use_counts(body);
+        let defs: HashMap<usize, RExpr> = body
+            .blocks
+            .iter()
+            .flat_map(|b| b.ops.iter())
+            .filter_map(|op| match op {
+                Op::Eval { dst, expr } | Op::Assign { var: dst, expr } => Some((*dst, expr.clone())),
+                _ => None,
+            })
+            .collect();
+        // (Its expression, and the variables made for it alone.)
+        let made_of = |b: usize| -> Option<(RExpr, Vec<usize>)> {
+            let e = defs.get(&b)?;
+            if closure(e) {
+                return Some((e.clone(), vec![b]));
+            }
+            let RExpr::Call(c, xs) = e else { return None };
+            let RExpr::Get(f, m) = &**c else { return None };
+            if !function || m != "bind" || !xs.iter().all(atom) {
+                return None;
+            }
+            match &**f {
+                f if closure(f) => Some((e.clone(), vec![b])),
+                RExpr::Var(t) if counts.get(t).copied() == Some(1) && defs.get(t).is_some_and(closure) => {
+                    Some((RExpr::Call(Box::new(RExpr::Get(Box::new(defs[t].clone()), "bind".into())), xs.clone()), vec![b, *t]))
+                }
+                _ => None,
+            }
+        };
+        let plains: Vec<usize> = react
+            .mapped
+            .borrow()
+            .values()
+            .filter(|l| l.body == rfid)
+            .filter_map(|l| match &l.plain {
+                RExpr::Var(b) if counts.get(b).copied().unwrap_or(0) <= 1 => Some(*b),
+                _ => None,
+            })
+            .collect();
+        let mut gone: Vec<usize> = Vec::new();
+        let mut inline: HashMap<usize, RExpr> = HashMap::new();
+        for b in plains {
+            // (Each made once, by one op.)
+            let once = body.blocks.iter().flat_map(|bl| bl.ops.iter()).filter(|op| matches!(op, Op::Eval { dst, .. } | Op::Assign { var: dst, .. } if *dst == b)).count() == 1;
+            let Some((e, made)) = made_of(b).filter(|_| once) else { continue };
+            if counts.get(&b).copied().unwrap_or(0) == 1 {
+                inline.insert(b, e);
+            }
+            gone.extend(made);
+        }
+        if gone.is_empty() {
+            return;
+        }
+        for bl in &mut body.blocks {
+            bl.ops.retain(|op| !matches!(op, Op::Eval { dst, .. } | Op::Assign { var: dst, .. } if gone.contains(dst)));
+            for op in &mut bl.ops {
+                for (b, e) in &inline {
+                    if let Op::Eval { expr, .. } | Op::Assign { expr, .. } = op {
+                        if rexpr_contains(expr, &|x| matches!(x, RExpr::Var(v) if v == b)) {
+                            *expr = crate::inline::substitute_all(expr, *b, e);
+                        }
+                    }
+                }
+            }
         }
     }
 
