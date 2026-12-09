@@ -1,6 +1,10 @@
 [workspace]
 
 resolver = "2"
+# Plugins only link as wasm32-wasip1 (they import host functions), so a bare
+# `cargo build`/`cargo run` builds just the native host. Use `cargo build-plugins`
+# and `cargo build-code-editor` for the plugins.
+default-members = ["editor"]
 members = [
     "editor",
     "framework",

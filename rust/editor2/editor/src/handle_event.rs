@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    io::Write,
+    io::{Read, Write},
     path::Path,
     str::from_utf8,
 };
@@ -303,16 +303,53 @@ impl Editor {
                 Event::StartProcess(process_id, widget_id, process_command) => {
 
                     println!("Starting process {}", process_command);
-                    let mut process = std::process::Command::new(process_command)
+                    let spawned = std::process::Command::new(&process_command)
                         .stdout(std::process::Stdio::piped())
                         .stdin(std::process::Stdio::piped())
                         .stderr(std::process::Stdio::piped())
-                        .spawn()
-                        .expect("failed to execute process");
+                        .spawn();
+                    let mut process = match spawned {
+                        Ok(process) => process,
+                        Err(err) => {
+                            // A plugin asking for a missing binary shouldn't take down the editor.
+                            eprintln!(
+                                "Failed to start process {} for widget {}: {}",
+                                process_command, widget_id, err
+                            );
+                            continue;
+                        }
+                    };
 
                     // grab stdout
-                    let stdout = process.stdout.take().unwrap();
-                    let stdout = NonBlockingReader::from_fd(stdout).unwrap();
+                    // Read stdout on its own thread so output wakes the event loop,
+                    // which otherwise sleeps until a window event arrives.
+                    let mut child_stdout = process.stdout.take().unwrap();
+                    let (stdout_sender, stdout) = std::sync::mpsc::channel();
+                    let wake = self.event_loop_proxy.as_ref().unwrap().clone();
+                    std::thread::spawn(move || {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            match child_stdout.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if stdout_sender.send(buf[..n].to_vec()).is_err() {
+                                        break;
+                                    }
+                                    if wake.send_event(()).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                                Err(err) => {
+                                    eprintln!(
+                                        "Failed reading stdout of process {}: {}",
+                                        process_id, err
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    });
                     let stderr: NonBlockingReader<std::process::ChildStderr> =
                         NonBlockingReader::from_fd(process.stderr.take().unwrap()).unwrap();
                     self.per_frame_actions
@@ -363,6 +400,7 @@ impl Editor {
                             stdin: process.stdin.take().unwrap(),
                             stderr,
                             output: String::new(),
+                            partial_stdout: Vec::new(),
                             process,
                             output_widget_id,
                             parent_widget_id,

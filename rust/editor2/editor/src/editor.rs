@@ -3,7 +3,6 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::ChildStdout,
     sync::mpsc::{Receiver, Sender},
     thread,
     time::{Duration, Instant},
@@ -59,11 +58,14 @@ struct SavedInput {
 
 pub struct Process {
     pub process_id: usize,
-    pub stdout: NonBlockingReader<ChildStdout>,
+    // Chunks read from the child's stdout by its reader thread.
+    pub stdout: Receiver<Vec<u8>>,
     pub stdin: std::process::ChildStdin,
     #[allow(dead_code)]
     pub stderr: NonBlockingReader<std::process::ChildStderr>,
     pub output: String,
+    // Bytes read from stdout that end partway through a UTF-8 character.
+    pub partial_stdout: Vec<u8>,
     // TODO: I could remove this and just allow
     // multiple widgets to be attached to a process.
     pub parent_widget_id: usize,
@@ -74,6 +76,27 @@ pub struct Process {
 impl Process {
     pub fn kill(&mut self) {
         self.process.kill().unwrap();
+    }
+
+    /// Takes whatever stdout the reader thread has delivered and returns the
+    /// complete UTF-8 text. A read can stop in the middle of a multi-byte
+    /// character; those bytes are held back and prepended to the next read.
+    fn read_stdout(&mut self) -> String {
+        for chunk in self.stdout.try_iter() {
+            self.partial_stdout.extend_from_slice(&chunk);
+        }
+        let valid_up_to = match std::str::from_utf8(&self.partial_stdout) {
+            Ok(_) => self.partial_stdout.len(),
+            // error_len() is None only when the input ends in an incomplete character.
+            Err(err) if err.error_len().is_none() => err.valid_up_to(),
+            Err(err) => panic!(
+                "process {} wrote invalid UTF-8 to stdout: {}",
+                self.process_id, err
+            ),
+        };
+        let rest = self.partial_stdout.split_off(valid_up_to);
+        let text = std::mem::replace(&mut self.partial_stdout, rest);
+        String::from_utf8(text).unwrap()
     }
 }
 
@@ -370,20 +393,7 @@ impl Editor {
             match action {
                 PerFrame::ProcessOutput { process_id } => {
                     if let Some(process) = self.processes.get_mut(process_id) {
-                        let stdout = &mut process.stdout;
-                        let max_attempts = 100;
-                        let mut i = 0;
-                        let mut buf = String::new();
-                        while !stdout.is_eof() {
-                            if i > max_attempts {
-                                break;
-                            }
-                            let length = stdout.read_available_to_string(&mut buf).unwrap();
-                            if length == 0 {
-                                break;
-                            }
-                            i += 1;
-                        }
+                        let buf = process.read_stdout();
                         // TODO: need to send stderr separately
                         // let stderr = &mut process.stderr;
                         // let max_attempts = 100;

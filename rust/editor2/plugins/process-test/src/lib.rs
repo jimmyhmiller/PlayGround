@@ -14,8 +14,13 @@ use lsp_types::{
     notification::{
         DidChangeTextDocument, DidOpenTextDocument, DidSaveTextDocument, Initialized, Notification,
     },
-    request::{Initialize, Request, SemanticTokensFullRequest, WorkspaceSymbolRequest},
+    request::{
+        DocumentSymbolRequest, Initialize, Request, SemanticTokensFullRequest,
+        WorkspaceSymbolRequest,
+    },
     ClientCapabilities, DidChangeTextDocumentParams, DidOpenTextDocumentParams,
+    DocumentSymbol, DocumentSymbolClientCapabilities, DocumentSymbolParams,
+    DocumentSymbolResponse, OneOf, WorkspaceSymbol,
     DidSaveTextDocumentParams, InitializeParams, InitializeResult, InitializedParams,
     MessageActionItemCapabilities, PartialResultParams, Position,
     PublishDiagnosticsClientCapabilities, Range, SemanticTokensParams,
@@ -32,6 +37,9 @@ use serde::{Deserialize, Serialize};
 struct TokenRequestMeta {
     path: String,
     document_version: usize,
+    // Which quiescent period the request was sent in (see ServerStatus::quiescent_generation).
+    #[serde(default)]
+    quiescent_generation: usize,
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -43,8 +51,6 @@ struct Tokens {
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
 struct Data {
-    state: State,
-    pending_tokens: Vec<(String, usize)>,
     message_type: HashMap<String, String>,
     last_request_id: usize,
     messages_by_type: HashMap<String, Vec<String>>,
@@ -56,15 +62,60 @@ struct Data {
     token_cache: HashMap<String, Tokens>,
 }
 
-#[derive(Copy, Clone, Deserialize, Serialize, PartialEq, Eq, Debug)]
-enum State {
-    Initializing,
-    Initialized,
+// Live state of one rust-analyzer process. Not persisted, like `processes`:
+// the servers are started fresh each run.
+#[derive(Default)]
+struct ServerStatus {
+    // Has been quiescent (done loading) at least once, so files are opened
+    // and requests get real answers.
+    initialized: bool,
+    quiescent: bool,
+    // Bumped every time the server becomes quiescent.
+    quiescent_generation: usize,
+    // Token requests to (re)send once the server is quiescent, keyed by path
+    // -> document version. rust-analyzer answers null while still loading.
+    tokens_to_retry: HashMap<String, usize>,
+    // A workspace/symbol result waiting on textDocument/documentSymbol for
+    // the full range of each symbol.
+    pending_symbols: Option<PendingSymbols>,
+}
+
+// rust-analyzer's workspace/symbol locations only cover a symbol's name. The
+// full extent (e.g. a whole function) comes from textDocument/documentSymbol,
+// where it is `range` and the name is `selectionRange`.
+struct PendingSymbols {
+    symbols: Vec<WorkspaceSymbol>,
+    // documentSymbol request id -> file it was for
+    outstanding: HashMap<String, Url>,
+    // (uri, name range) -> full range
+    full_ranges: HashMap<RangeKey, Range>,
+}
+
+type RangeKey = (String, u32, u32, u32, u32);
+
+fn range_key(uri: &Url, range: &Range) -> RangeKey {
+    (
+        uri.to_string(),
+        range.start.line,
+        range.start.character,
+        range.end.line,
+        range.end.character,
+    )
+}
+
+fn collect_full_ranges(uri: &Url, symbols: &[DocumentSymbol], out: &mut HashMap<RangeKey, Range>) {
+    for symbol in symbols {
+        out.insert(range_key(uri, &symbol.selection_range), symbol.range);
+        if let Some(children) = &symbol.children {
+            collect_full_ranges(uri, children, out);
+        }
+    }
 }
 
 struct ProcessSpawner {
     state: Data,
     processes: HashMap<String, u32>,
+    servers: HashMap<u32, ServerStatus>,
     remaining_message: String,
 }
 
@@ -96,8 +147,10 @@ struct TokensWithVersion {
 
 #[derive(Debug)]
 enum ParseError {
-    UseRemainingString(String),
-    InvalidJson,
+    // The header has no usable Content-Length. `consumed` skips past it.
+    InvalidHeader { header: String, consumed: usize },
+    // The body wasn't JSON. `consumed` skips past it.
+    InvalidJson { error: String, consumed: usize },
 }
 
 // TODO:
@@ -145,6 +198,7 @@ impl ProcessSpawner {
         // println!("Initializing rust analyzer");
         let process_id = self.start_process(find_rust_analyzer());
         self.processes.insert(root_path.clone(), process_id);
+        self.servers.insert(process_id, ServerStatus::default());
 
         #[allow(deprecated)]
         // Root path is deprecated, but I also need to specify it
@@ -233,10 +287,21 @@ impl ProcessSpawner {
                 version_support: Some(true),
                 ..PublishDiagnosticsClientCapabilities::default()
             }),
+            // Nested DocumentSymbols carry both the full range and the name range.
+            document_symbol: Some(DocumentSymbolClientCapabilities {
+                hierarchical_document_symbol_support: Some(true),
+                ..DocumentSymbolClientCapabilities::default()
+            }),
             ..TextDocumentClientCapabilities::default()
         };
 
         initialize_params.capabilities.text_document = Some(text_document);
+
+        // Ask rust-analyzer to tell us when it is actually ready (quiescent),
+        // rather than guessing from $/progress percentages.
+        initialize_params.capabilities.experimental = Some(json!({
+            "serverStatusNotification": true,
+        }));
 
         self.send_request(
             process_id,
@@ -306,12 +371,19 @@ impl ProcessSpawner {
     }
 
     fn request_tokens(&mut self, path: &str, document_version: usize) {
-        if self.state.state != State::Initialized {
-            self.state
-                .pending_tokens
-                .push((path.to_string(), document_version));
+        let Some(process_id) = self.find_process_id(path) else {
+            return;
+        };
+        let status = self.servers.get_mut(&process_id).unwrap();
+        if !status.initialized {
+            let version = status
+                .tokens_to_retry
+                .entry(path.to_string())
+                .or_insert(document_version);
+            *version = (*version).max(document_version);
             return;
         }
+        let quiescent_generation = status.quiescent_generation;
         let params: <SemanticTokensFullRequest as Request>::Params = SemanticTokensParams {
             text_document: TextDocumentIdentifier {
                 uri: Url::from_str(&format!("file://{}", path)).unwrap(),
@@ -320,21 +392,20 @@ impl ProcessSpawner {
             work_done_progress_params: WorkDoneProgressParams::default(),
         };
 
-        if let Some(process_id) = self.find_process_id(path) {
-            let token_request = self.send_request(
-                process_id,
-                SemanticTokensFullRequest::METHOD,
-                &serde_json::to_string(&params).unwrap(),
-            );
+        let token_request = self.send_request(
+            process_id,
+            SemanticTokensFullRequest::METHOD,
+            &serde_json::to_string(&params).unwrap(),
+        );
 
-            self.state.token_request_metadata.insert(
-                token_request,
-                TokenRequestMeta {
-                    path: path.to_string(),
-                    document_version,
-                },
-            );
-        }
+        self.state.token_request_metadata.insert(
+            token_request,
+            TokenRequestMeta {
+                path: path.to_string(),
+                document_version,
+                quiescent_generation,
+            },
+        );
     }
 
     fn update_document(&mut self, edits: &MultiEditWithPath) {
@@ -399,13 +470,98 @@ impl ProcessSpawner {
 
     fn initialized(&mut self, process_id: u32) {
         // TODO: Get list of initial open files
-        self.state.state = State::Initialized;
+        self.servers.get_mut(&process_id).unwrap().initialized = true;
         self.resolve_workspace_symbols(process_id);
-        // println!("Opening files: {:?}", self.state.files_to_open);
+        // Token requests for these were queued in tokens_to_retry, which the
+        // caller sends after this so each didOpen goes out first.
         for info in self.state.files_to_open.clone().iter() {
-            self.open_file(info);
-            self.request_tokens(&info.path, info.version);
+            if self.find_process_id(&info.path) == Some(process_id) {
+                self.open_file(info);
+            }
         }
+    }
+
+    fn resolve_symbol_ranges(&mut self, process_id: u32, symbols: Vec<WorkspaceSymbol>) {
+        let uris: HashSet<Url> = symbols
+            .iter()
+            .filter_map(|symbol| match &symbol.location {
+                OneOf::Left(location) => Some(location.uri.clone()),
+                OneOf::Right(_) => None,
+            })
+            .collect();
+        let mut outstanding = HashMap::new();
+        for uri in uris {
+            let params: <DocumentSymbolRequest as Request>::Params = DocumentSymbolParams {
+                text_document: TextDocumentIdentifier { uri: uri.clone() },
+                work_done_progress_params: WorkDoneProgressParams::default(),
+                partial_result_params: PartialResultParams::default(),
+            };
+            let id = self.send_request(
+                process_id,
+                DocumentSymbolRequest::METHOD,
+                &serde_json::to_string(&params).unwrap(),
+            );
+            outstanding.insert(id, uri);
+        }
+        // A newer workspace/symbol result replaces any still being resolved.
+        self.servers.get_mut(&process_id).unwrap().pending_symbols = Some(PendingSymbols {
+            symbols,
+            outstanding,
+            full_ranges: HashMap::new(),
+        });
+        self.publish_symbols_if_resolved(process_id);
+    }
+
+    fn on_document_symbols(&mut self, process_id: u32, id: &str, message: &serde_json::Value) {
+        let status = self.servers.get_mut(&process_id).unwrap();
+        let Some(pending) = status.pending_symbols.as_mut() else {
+            return;
+        };
+        // Stale: belongs to a workspace/symbol result that was replaced.
+        let Some(uri) = pending.outstanding.remove(id) else {
+            return;
+        };
+        if let Some(error) = message.get("error") {
+            println!("documentSymbol failed for {}: {}", uri, error);
+        } else {
+            match serde_json::from_value::<Option<DocumentSymbolResponse>>(message["result"].clone()) {
+                Ok(Some(DocumentSymbolResponse::Nested(symbols))) => {
+                    collect_full_ranges(&uri, &symbols, &mut pending.full_ranges);
+                }
+                // `[]` deserializes as Flat since the enum is untagged: the file has no symbols.
+                Ok(Some(DocumentSymbolResponse::Flat(symbols))) if symbols.is_empty() => {}
+                Ok(Some(DocumentSymbolResponse::Flat(_))) => panic!(
+                    "documentSymbol for {} returned flat symbols; we advertise hierarchicalDocumentSymbolSupport",
+                    uri
+                ),
+                Ok(None) => println!("documentSymbol returned null for {}", uri),
+                Err(err) => panic!("Malformed documentSymbol response for {} ({}): {}", uri, err, message),
+            }
+        }
+        self.publish_symbols_if_resolved(process_id);
+    }
+
+    fn publish_symbols_if_resolved(&mut self, process_id: u32) {
+        let status = self.servers.get_mut(&process_id).unwrap();
+        if !status.pending_symbols.as_ref().is_some_and(|p| p.outstanding.is_empty()) {
+            return;
+        }
+        let PendingSymbols { mut symbols, full_ranges, .. } = status.pending_symbols.take().unwrap();
+        let mut unresolved = 0;
+        for symbol in symbols.iter_mut() {
+            if let OneOf::Left(location) = &mut symbol.location {
+                match full_ranges.get(&range_key(&location.uri, &location.range)) {
+                    Some(full) => location.range = *full,
+                    None => unresolved += 1,
+                }
+            }
+        }
+        if unresolved > 0 {
+            // Macro-generated items (derives, thread_local!, app!) and crate roots have
+            // no documentSymbol entry; their workspace/symbol range is all there is.
+            println!("{} workspace symbols have no documentSymbol entry; keeping their original range", unresolved);
+        }
+        self.send_event("workspace/symbols", serde_json::to_string(&symbols).unwrap());
     }
 }
 
@@ -506,10 +662,13 @@ impl App for ProcessSpawner {
                 }
 
                 self.state.files_to_open.insert(info.clone());
-                self.request_tokens(&info.path, info.version);
-                if self.state.state == State::Initialized {
+                let server_ready = self
+                    .find_process_id(&info.path)
+                    .is_some_and(|process_id| self.servers[&process_id].initialized);
+                if server_ready {
                     self.open_file(&info);
                 }
+                self.request_tokens(&info.path, info.version);
             }
             "lith/save_file" => {
                 let path = event;
@@ -556,28 +715,26 @@ impl App for ProcessSpawner {
     }
 
     fn on_process_message(&mut self, process_id: u32, message: String) {
-        let mut message = format!("{}{}", self.remaining_message, message);
+        // Output arrives in arbitrary chunks, so a message can span calls.
+        self.remaining_message.push_str(&message);
+        let mut offset = 0;
         loop {
-            match properly_parse_json_rpc_message(&message) {
-                Ok((Some(value), rest)) => {
+            match parse_json_rpc_message(&self.remaining_message[offset..]) {
+                Ok(Some((value, consumed))) => {
+                    offset += consumed;
                     self.process_message(process_id, &value);
-                    message = rest;
                 }
-                Ok((None, rest)) => {
-                    self.remaining_message = rest;
-                    break;
-                }
-                Err(ParseError::UseRemainingString(rest)) => {
-                    self.remaining_message = rest;
-                    break;
-                }
-                Err(e) => {
-                    println!("Error parsing message: {:?}", e);
-                    println!("Message: {}", message);
-                    break;
+                Ok(None) => break,
+                Err(err) => {
+                    println!("Dropping malformed message from process {}: {:?}", process_id, err);
+                    offset += match err {
+                        ParseError::InvalidHeader { consumed, .. } => consumed,
+                        ParseError::InvalidJson { consumed, .. } => consumed,
+                    };
                 }
             }
         }
+        self.remaining_message.drain(..offset);
     }
 
     fn set_state(&mut self, state: String) {
@@ -612,8 +769,6 @@ impl ProcessSpawner {
     fn init() -> Self {
         ProcessSpawner {
             state: Data {
-                pending_tokens: Vec::new(),
-                state: State::Initializing,
                 message_type: HashMap::new(),
                 token_request_metadata: HashMap::new(),
                 open_files: HashSet::new(),
@@ -625,13 +780,15 @@ impl ProcessSpawner {
                 token_cache: HashMap::new(),
             },
             processes: HashMap::new(),
+            servers: HashMap::new(),
             remaining_message: String::new(),
         }
     }
 
     fn process_message(&mut self, process_id: u32, message: &serde_json::Value) {
         if let Some(id) = message["id"].as_str() {
-            if let Some(method) = self.state.message_type.get(id) {
+            // Each request gets exactly one response, so the entry can go.
+            if let Some(method) = self.state.message_type.remove(id) {
                 self.state
                     .messages_by_type
                     .entry(method.to_string())
@@ -639,8 +796,26 @@ impl ProcessSpawner {
                     .push(message.to_string());
 
                 if method == "textDocument/semanticTokens/full" {
-                    let meta = self.state.token_request_metadata.get(id).unwrap();
-                    let tokens = get_token_data(message.clone());
+                    let meta = self.state.token_request_metadata.remove(id).unwrap();
+                    let Some(tokens) = get_token_data(message) else {
+                        // Not ready yet (null) or rejected (e.g. content modified).
+                        // Retry for the newest version once the server is quiescent.
+                        let status = self.servers.get_mut(&process_id).unwrap();
+                        let version = status
+                            .tokens_to_retry
+                            .entry(meta.path.clone())
+                            .or_insert(meta.document_version);
+                        *version = (*version).max(meta.document_version);
+                        // If the server became ready after we sent this, it is worth asking
+                        // right away. Otherwise wait for the next quiescent transition so a
+                        // file the server won't handle can't cause a request loop.
+                        if status.quiescent
+                            && meta.quiescent_generation < status.quiescent_generation
+                        {
+                            self.retry_tokens(process_id);
+                        }
+                        return;
+                    };
                     self.state.token_cache.insert(
                         meta.path.clone(),
                         Tokens {
@@ -660,10 +835,15 @@ impl ProcessSpawner {
                     );
                 }
                 if method == "workspace/symbol" {
-                    self.send_event(
-                        "workspace/symbols",
-                        message.get("result").unwrap().to_string(),
-                    );
+                    match serde_json::from_value::<Option<Vec<WorkspaceSymbol>>>(message["result"].clone()) {
+                        Ok(Some(symbols)) => self.resolve_symbol_ranges(process_id, symbols),
+                        Ok(None) => println!("workspace/symbol returned null: {}", message),
+                        Err(err) => panic!("Malformed workspace/symbol response ({}): {}", err, message),
+                    }
+                }
+                if method == "textDocument/documentSymbol" {
+                    let id = id.to_string();
+                    self.on_document_symbols(process_id, &id, message);
                 }
                 if method == "initialize" {
                     let result = message.get("result").unwrap();
@@ -689,14 +869,21 @@ impl ProcessSpawner {
             let method = message["method"].as_str();
             if let Some(method) = method {
                 match method {
-                    "$/progress" => {
-                        if let Some(100) = message
-                            .get("params")
-                            .and_then(|x| x.get("value"))
-                            .and_then(|x| x.get("percentage"))
-                            .and_then(|x| x.as_u64())
-                        {
-                            self.initialized(process_id);
+                    "experimental/serverStatus" => {
+                        let params = &message["params"];
+                        if params["health"].as_str() != Some("ok") {
+                            println!("rust-analyzer status: {}", params);
+                        }
+                        let quiescent = params["quiescent"].as_bool().unwrap_or(false);
+                        let status = self.servers.get_mut(&process_id).unwrap();
+                        let became_quiescent = quiescent && !status.quiescent;
+                        status.quiescent = quiescent;
+                        if became_quiescent {
+                            status.quiescent_generation += 1;
+                            if !status.initialized {
+                                self.initialized(process_id);
+                            }
+                            self.retry_tokens(process_id);
                         }
                     }
                     "textDocument/publishDiagnostics" => {
@@ -711,6 +898,13 @@ impl ProcessSpawner {
                     _ => {}
                 }
             }
+        }
+    }
+
+    fn retry_tokens(&mut self, process_id: u32) {
+        let status = self.servers.get_mut(&process_id).unwrap();
+        for (path, version) in std::mem::take(&mut status.tokens_to_retry) {
+            self.request_tokens(&path, version);
         }
     }
 
@@ -759,14 +953,20 @@ fn _extract_tokens(path: String, message: &serde_json::Value) -> Vec<u8> {
     .into_bytes()
 }
 
-fn get_token_data(message: serde_json::Value) -> Vec<u64> {
-    // TODO: This can error
+// None when the server had no tokens for us: a `null` result (rust-analyzer
+// is still loading) or an error response (e.g. content modified).
+fn get_token_data(message: &serde_json::Value) -> Option<Vec<u64>> {
+    if let Some(error) = message.get("error") {
+        println!("Semantic token request failed: {}", error);
+        return None;
+    }
     let result = &message["result"];
-    let result = serde_json::from_value(result["data"].clone());
-    if let Ok(result) = result {
-        result
-    } else {
-        panic!("Failed to get tokens from {}", message);
+    if result.is_null() {
+        return None;
+    }
+    match serde_json::from_value(result["data"].clone()) {
+        Ok(data) => Some(data),
+        Err(err) => panic!("Malformed semantic tokens response ({}): {}", err, message),
     }
 }
 
@@ -792,44 +992,47 @@ fn find_rust_analyzer() -> String {
     "/Users/jimmyhmiller/Documents/Code/PlayGround/rust/lsp-inspector/target/debug/client".to_string()
 }
 
-fn get_slice(s: &str, range: std::ops::Range<usize>) -> Option<&str> {
-    if s.len() > range.start && s.len() >= range.end {
-        Some(&s[range])
-    } else {
-        None
+/// Parses one LSP base-protocol message (headers, blank line, JSON body)
+/// from the front of `buffer`. Returns the message and how many bytes it
+/// used, or `Ok(None)` if the message hasn't fully arrived yet.
+fn parse_json_rpc_message(
+    buffer: &str,
+) -> Result<Option<(serde_json::Value, usize)>, ParseError> {
+    let Some(header_end) = buffer.find("\r\n\r\n") else {
+        return Ok(None);
+    };
+    let header = &buffer[..header_end];
+    let body_start = header_end + 4;
+    let content_length = header.split("\r\n").find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("Content-Length") {
+            value.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    let Some(content_length) = content_length else {
+        return Err(ParseError::InvalidHeader {
+            header: header.to_string(),
+            consumed: body_start,
+        });
+    };
+    let body_end = body_start + content_length;
+    if buffer.len() < body_end {
+        return Ok(None);
     }
-}
-
-fn properly_parse_json_rpc_message(
-    message: &str,
-) -> Result<(Option<serde_json::Value>, String), ParseError> {
-    // TODO: Still have a bug here
-    let message = message.trim();
-    if message.len() < 16 || !message.contains("\r\n\r\n") {
-        return Ok((None, message.to_string()));
-    }
-    let content_length_start = message
-        .find("Content-Length")
-        .ok_or(ParseError::UseRemainingString(message.to_string()))?;
-    let content_length_end = message[content_length_start..]
-        .find("\r\n")
-        .ok_or(ParseError::UseRemainingString(message.to_string()))?;
-    let content_length: usize = message
-        [content_length_start + 16..content_length_start + content_length_end]
-        .trim()
-        .parse()
-        .map_err(|_| ParseError::UseRemainingString(message.to_string()))?;
-    let end_header = message[content_length_start..]
-        .find("\r\n\r\n")
-        .ok_or(ParseError::UseRemainingString(message.to_string()))?;
-    let content_start = end_header + 4;
-    if let Some(content) = get_slice(message, content_start..content_start + content_length) {
-        let rest = &message[content_start + content_length..];
-        let value = serde_json::from_str(content).map_err(|_| ParseError::InvalidJson)?;
-        Ok((value, rest.to_string()))
-    } else {
-        let rest = message;
-        Ok((None, rest.to_string()))
+    let Some(body) = buffer.get(body_start..body_end) else {
+        return Err(ParseError::InvalidHeader {
+            header: format!("{} (body does not end on a character boundary)", header),
+            consumed: body_start,
+        });
+    };
+    match serde_json::from_str(body) {
+        Ok(value) => Ok(Some((value, body_end))),
+        Err(err) => Err(ParseError::InvalidJson {
+            error: err.to_string(),
+            consumed: body_end,
+        }),
     }
 }
 
@@ -837,17 +1040,42 @@ app!(ProcessSpawner);
 
 #[test]
 fn parse_rpc() {
-    assert!(properly_parse_json_rpc_message("Content-Length: 2\r\n\r\n{}").is_ok());
-    assert!(properly_parse_json_rpc_message("Content-Length: 2\r\n\r\n{").is_ok());
-    assert!(properly_parse_json_rpc_message("Content-Length: 3\r\n\r\n{a}").is_err());
-    assert!(properly_parse_json_rpc_message("Content-Length: 8\r\n\r\n{\"a\": 1}").is_ok());
-    assert!(properly_parse_json_rpc_message("Content-Length: 8\r\n\r\n{\"a\": 1}\r\n\r\n").is_ok());
-    if let Ok((first, rest)) = properly_parse_json_rpc_message(
-        "Content-Length: 8\r\n\r\n{\"a\": 1}\r\n\r\nContent-Length: 8\r\n\r\n{\"a\": 1}",
-    ) {
-        assert!(first.is_some());
-        assert!(properly_parse_json_rpc_message(&rest).is_ok());
-    } else {
-        assert!(false);
-    }
+    let parse = |s: &str| parse_json_rpc_message(s).unwrap();
+
+    let (value, consumed) = parse("Content-Length: 2\r\n\r\n{}").unwrap();
+    assert_eq!(value, json!({}));
+    assert_eq!(consumed, 23);
+
+    // Incomplete: body, blank line, or header still arriving.
+    assert!(parse("Content-Length: 2\r\n\r\n{").is_none());
+    assert!(parse("Content-Length: 2\r\n\r\n").is_none());
+    assert!(parse("Content-Length: 2\r\n").is_none());
+    assert!(parse("Content-Le").is_none());
+
+    // Two messages back to back.
+    let two = "Content-Length: 8\r\n\r\n{\"a\": 1}Content-Length: 8\r\n\r\n{\"b\": 2}";
+    let (first, consumed) = parse(two).unwrap();
+    assert_eq!(first, json!({"a": 1}));
+    let (second, _) = parse(&two[consumed..]).unwrap();
+    assert_eq!(second, json!({"b": 2}));
+
+    // Other headers and header case are allowed.
+    let (value, _) = parse(
+        "content-length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}",
+    )
+    .unwrap();
+    assert_eq!(value, json!({}));
+
+    // Content-Length counts bytes, not chars.
+    let (value, _) = parse("Content-Length: 13\r\n\r\n{\"a\": \"éé\"}").unwrap();
+    assert_eq!(value, json!({"a": "éé"}));
+
+    assert!(matches!(
+        parse_json_rpc_message("Content-Length: 3\r\n\r\n{a}"),
+        Err(ParseError::InvalidJson { consumed: 24, .. })
+    ));
+    assert!(matches!(
+        parse_json_rpc_message("X: 1\r\n\r\n{}"),
+        Err(ParseError::InvalidHeader { consumed: 8, .. })
+    ));
 }

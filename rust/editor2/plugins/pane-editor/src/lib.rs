@@ -115,6 +115,14 @@ impl App for PaneEditor {
 
     fn set_state(&mut self, state: String) {
         *self = serde_json::from_str(&state).unwrap();
+
+        // The editor doesn't save our panes, only our state. On a fresh load
+        // (no refs yet) recreate the ones we had, like symbol-editor does.
+        if self.get_external_ids().is_empty() {
+            for widget in 0..self.widget_ref {
+                self.create_widget_ref(widget as u32, self.data.clone());
+            }
+        }
     }
 }
 

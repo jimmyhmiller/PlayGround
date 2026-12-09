@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap, error::Error, io::Write, path::Path, str::from_utf8, sync::Arc, thread,
+    collections::{HashMap, HashSet}, error::Error, io::Write, path::Path, str::from_utf8, sync::Arc, thread,
     time::Duration,
 };
 
@@ -70,6 +70,21 @@ pub enum OutPayload {
     Error(String),
     Reloaded,
     Update(Vec<Commands>),
+}
+
+impl OutPayload {
+    fn name(&self) -> &'static str {
+        match self {
+            OutPayload::DrawCommands(_) => "DrawCommands",
+            OutPayload::Saved(_) => "Saved",
+            OutPayload::ErrorPayload(_) => "ErrorPayload",
+            OutPayload::Complete => "Complete",
+            OutPayload::NeededValue(_, _) => "NeededValue",
+            OutPayload::Error(_) => "Error",
+            OutPayload::Reloaded => "Reloaded",
+            OutPayload::Update(_) => "Update",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -298,11 +313,23 @@ impl WasmManager {
                 Ok(out_messages) => {
                     for out_message in out_messages {
                         let result = if let Some(external_id) = out_message.external_id {
-                            self.other_senders
-                                .get_mut(&external_id)
-                                .unwrap()
-                                .1
-                                .start_send(out_message)
+                            match self.other_senders.get_mut(&external_id) {
+                                Some((_, sender)) => sender.start_send(out_message),
+                                None if self.instance.widget_requested(external_id)
+                                    && matches!(out_message.payload, OutPayload::DrawCommands(_)) =>
+                                {
+                                    // The plugin created this widget but the editor hasn't
+                                    // wired it up yet. Skip this frame's drawing: the new
+                                    // widget starts dirty and asks for a fresh draw.
+                                    continue;
+                                }
+                                None => panic!(
+                                    "Plugin {} sent a message for widget {} which it never created (payload: {})",
+                                    self.instance.path,
+                                    external_id,
+                                    out_message.payload.name(),
+                                ),
+                            }
                         } else {
                             self.sender.start_send(out_message)
                         };
@@ -543,6 +570,9 @@ struct State {
     external_id: Option<u32>,
     external_sender: std::sync::mpsc::Sender<Event>,
     process_id: u32,
+    // External widget ids this plugin has asked the editor to create. The
+    // editor wires each one up (NewSender) a frame or more later.
+    requested_widgets: HashSet<u32>,
 }
 
 impl State {
@@ -568,6 +598,7 @@ impl State {
             external_id: None,
             external_sender,
             process_id: 0,
+            requested_widgets: HashSet::new(),
             widget_id,
         }
     }
@@ -1084,6 +1115,7 @@ impl WasmInstance {
              height: f32,
              external_id: u32| {
                 let state = caller.data_mut();
+                state.requested_widgets.insert(external_id);
                 state
                     .external_sender
                     .send(Event::CreateWidget(
@@ -1115,6 +1147,10 @@ impl WasmInstance {
         let commands = state.draw_commands.clone();
         state.draw_commands.clear();
         Ok(commands)
+    }
+
+    fn widget_requested(&self, external_id: u32) -> bool {
+        self.store.data().requested_widgets.contains(&external_id)
     }
 
     pub fn get_and_clear_commands(&mut self) -> Vec<Commands> {
